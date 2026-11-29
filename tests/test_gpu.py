@@ -317,10 +317,13 @@ class GpuTriangleTest(unittest.TestCase):
         self.assertGreater(int(out["stale"]), lines["tri1"]["interior"] // 2)
 
 
-def dst_reads():
+def dst_reads(exact=True):
     """The destination-read modes to run a scenario under: the backend's default (the texture
-    barrier where the driver offers it) and the copy forced (CARNEVIL_GPU_DSTREAD=copy)."""
-    return (("default", {}), ("copy", {"CARNEVIL_GPU_DSTREAD": "copy"}))
+    barrier where the driver offers it) and the copy forced (CARNEVIL_GPU_DSTREAD=copy); with
+    exact, every blending or depth-testing draw on the exact shader-read path
+    (CARNEVIL_GPU_EXACT=1), else the default fast path (GL's blend and depth test, ruling R16)."""
+    base = {"CARNEVIL_GPU_EXACT": "1"} if exact else {}
+    return (("default", dict(base)), ("copy", dict(base, CARNEVIL_GPU_DSTREAD="copy")))
 
 
 class GpuBlendDepthTest(unittest.TestCase):
@@ -332,10 +335,12 @@ class GpuBlendDepthTest(unittest.TestCase):
     pix_draw_hd on it) probed for discontinuities, the tolerance of GpuTriangleTest. Each runs
     with the destination read both ways the backend has (dst_reads)."""
 
-    def run_stacked(self, scenario, min_interior):
+    def run_stacked(self, scenario, min_interior, exact=True):
+        """exact: the shader-read path (CARNEVIL_GPU_EXACT=1) and nearly every sample equal;
+        else the fast path, every sample within 2 a channel."""
         outs = []
-        for name, env in dst_reads():
-            with self.subTest(dst_read=name):
+        for name, env in dst_reads(exact):
+            with self.subTest(dst_read=name, exact=exact):
                 out = run_driver(self, scenario, 2, env)
                 self.assertEqual(out["cpu"], "800 512 1")
                 self.assertEqual(out["gpu"], out["cpu"])
@@ -348,7 +353,8 @@ class GpuBlendDepthTest(unittest.TestCase):
                 self.assertLessEqual(s["maxdiff"], 2)
                 self.assertGreater(s["interior"], min_interior)
                 self.assertLess(s["disc"], s["interior"] // 10)
-                self.assertGreater(s["exact"], s["interior"] * 9 // 10)
+                if exact:
+                    self.assertGreater(s["exact"], s["interior"] * 9 // 10)
                 # the stored depth and alpha, read back from the aux target, against the stack's
                 r, cmp, disc, exact, worst = map(int, out["aux"].split())
                 self.assertEqual(r, 0, "the aux target could not be read back")
@@ -375,6 +381,32 @@ class GpuBlendDepthTest(unittest.TestCase):
             self.assertGreater(fogdst, 0)
             for k in range(90):
                 self.assertGreater(tri_stats(out[f"tri{k}"])["interior"], 30, f"cell {k}")
+
+    def test_gpu_fast_path_blend_within_two(self):
+        """Ruling R16: the same blend set on the default fast path (GL's glBlendFuncSeparate
+        for every factor code with a GL equivalent; the shader-read path for code 15 and alpha
+        planes): coverage identical, every interior sample within 2 a channel of the CPU, the
+        stored depth and alpha as exact as before."""
+        for out in self.run_stacked("blend", 25000, exact=False):
+            fast, shader = map(int, out["paths"].split())
+            self.assertGreater(fast, shader)
+
+    def test_gpu_fast_path_depth_within_two(self):
+        """Ruling R16: the depth set on the default fast path (GL's depth test against the
+        depth attachment kept in step with the aux values): as test_gpu_depth_clip_masks_
+        match_cpu, colour within 2 a channel."""
+        for out in self.run_stacked("depth", 40000, exact=False):
+            fast, shader = map(int, out["paths"].split())
+            self.assertGreater(fast, shader)
+
+    def test_gpu_fast_path_census_modes(self):
+        """The census's blended, depth-tested words (alphaMode 0x40045119 / 0x00045119, fbzMode
+        0x000B4779, 0x000342F9, 0x000B43F9, 0x00034679, textured) all take the fast path: no
+        draw reads in the shader; and they are within 2 a channel of the CPU."""
+        for out in self.run_stacked("census", 2000, exact=False):
+            fast, shader = map(int, out["paths"].split())
+            self.assertEqual(shader, 0, "a census draw took the shader-read path")
+            self.assertEqual(fast, 18)
 
     def test_gpu_depth_clip_masks_match_cpu(self):
         """Stacks of a depth (or alpha-plane) writing triangle and one or two depth-tested
@@ -421,14 +453,18 @@ class GpuLfbMovieTest(unittest.TestCase):
         The coin line under it ("INSERT 2 COINS") is textured, blended triangles, whose
         float32 iteration parts from the CPU's double at the few samples sitting exactly on a
         bilinear weight step (Task 5's discontinuities): there fewer than 1% of the pixels may
-        differ. Skips with "no GL context" when the backend cannot start."""
+        differ on the exact path (CARNEVIL_GPU_EXACT=1), and fewer than 1% by more than 2 on
+        the default fast path, whose GL blend rounds where the card truncates (ruling R16).
+        Skips with "no GL context" when the backend cannot start."""
         exe = window_program()
         raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         frames = {}
-        for mode in ("2x", "gpu2x"):
-            w = os.path.join(d, mode)
+        runs = {"2x": ("2x", {}), "gpu2x": ("gpu2x", {"CARNEVIL_GPU_EXACT": "1"}),
+                "fast": ("gpu2x", {})}
+        for name, (mode, extra) in runs.items():
+            w = os.path.join(d, name)
             snap = os.path.join(w, "snap")
             os.makedirs(snap)
             try:
@@ -437,26 +473,33 @@ class GpuLfbMovieTest(unittest.TestCase):
                      "--window", "--unpaced", "--overlay", w + "/ov", "--nvram", w + "/nv"],
                     capture_output=True, text=True, timeout=900,
                     env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1", CARNEVIL_RENDER=mode,
-                             CARNEVIL_SNAP_DIR=snap))
+                             CARNEVIL_SNAP_DIR=snap, **extra))
             except subprocess.TimeoutExpired:
                 self.skipTest(f"no GL context: the windowed {mode} run did not finish in 900 s")
             self.assertEqual(res.returncode, 0, res.stderr[-2000:])
             if "GPU renderer unavailable" in res.stderr:
                 self.skipTest("no GL context: " + res.stderr.strip().splitlines()[-1])
             path = os.path.join(snap, MOVIE_FRAME)
-            self.assertTrue(os.path.exists(path), f"{mode}: no {MOVIE_FRAME}")
+            self.assertTrue(os.path.exists(path), f"{name}: no {MOVIE_FRAME}")
             with open(path, "rb") as f:
-                frames[mode] = f.read()
+                frames[name] = f.read()
         head = b"P6\n798 512\n255\n"
-        self.assertTrue(frames["2x"].startswith(head))
-        self.assertTrue(frames["gpu2x"].startswith(head))
-        cpu, gpu = frames["2x"][len(head):], frames["gpu2x"][len(head):]
+        for name in runs:
+            self.assertTrue(frames[name].startswith(head), name)
+        cpu = frames["2x"][len(head):]
         cut = MOVIE_ROWS * 798 * 3
+        band = (512 - MOVIE_ROWS) * 798 // 100
         self.assertGreater(sum(1 for v in cpu[:cut:3] if v), MOVIE_ROWS * 798 // 2,
                            "the movie picture is not on screen at 30 s")
-        self.assertEqual(gpu[:cut], cpu[:cut], "the movie's raw LFB pixels differ")
-        differ = sum(1 for i in range(cut, len(cpu), 3) if cpu[i:i + 3] != gpu[i:i + 3])
-        self.assertLess(differ, (512 - MOVIE_ROWS) * 798 // 100, "the coin line differs")
+        for name, slack in (("gpu2x", 0), ("fast", 2)):
+            # the exact path (CARNEVIL_GPU_EXACT=1): coin-line pixels differing at all; the
+            # default fast path (GL's blend, ruling R16): those differing by more than 2
+            gpu = frames[name][len(head):]
+            with self.subTest(path=name):
+                self.assertEqual(gpu[:cut], cpu[:cut], "the movie's raw LFB pixels differ")
+                differ = sum(1 for i in range(cut, len(cpu), 3)
+                             if max(abs(cpu[i + k] - gpu[i + k]) for k in range(3)) > slack)
+                self.assertLess(differ, band, "the coin line differs")
 
 
 class GpuLiveTraceTest(unittest.TestCase):

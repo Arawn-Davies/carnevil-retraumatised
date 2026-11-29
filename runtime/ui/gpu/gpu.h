@@ -19,6 +19,8 @@
  *     with the reason in err. CARNEVIL_GPU_FORCE_FAIL=1 makes it fail (a test's stand-in for a
  *     host without GL). CARNEVIL_GPU_DSTREAD=copy makes a draw read its destination through a
  *     copy even where the driver has a texture barrier (gpu.c; a test's way to cover both).
+ *     CARNEVIL_GPU_EXACT=1 takes the exact shader-read path for every draw that blends or
+ *     depth-tests, instead of GL's blend and depth test (gpu.c's fast path, ruling R16).
  *   gpu_replay: a batch's events in order. A VD_RESEED for the GPU (gpu 1, scale > 0) turns the
  *     backend on at that scale and seeds its targets from the reseed's copy of the card's memory
  *     and the texture cache (texcache.h) from its copy of the texture memory; any other
@@ -71,6 +73,9 @@ int gpu_texture_levels(const struct tmu_snapshot *s, int out[4]);
  * target's whole size, row 0 first, as the colour read-back), each the 16-bit depth or alpha it
  * holds. 0, or -1 when the backend is off or failed or the target is more than cap samples. */
 int gpu_aux_probe(uint16_t *out, int cap, int *w, int *h);
+/* A test hook (render thread): the pipeline draws so far that took the fast path (GL's depth
+ * test and blend, or neither needed; out[0]) and the shader-read path (out[1]) (gpu.c). */
+void gpu_draw_paths(unsigned long out[2]);
 /* A test hook (render thread): the texture cache's generation moved on by `writes`, as if that
  * many texture writes had landed outside every cached texture (texcache_age). */
 void gpu_texture_age(uint64_t writes);

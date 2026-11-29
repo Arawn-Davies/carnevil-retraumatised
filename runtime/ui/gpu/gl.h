@@ -96,7 +96,14 @@
     X(void, ColorMaski, (GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a))     \
     X(void, CopyTexSubImage2D, (GLenum target, GLint level, GLint xoffset, GLint yoffset,     \
                                 GLint x, GLint y, GLsizei width, GLsizei height))             \
-    X(const GLubyte *, GetStringi, (GLenum name, GLuint index))
+    X(const GLubyte *, GetStringi, (GLenum name, GLuint index))                               \
+    X(void, BlendFuncSeparate, (GLenum srgb, GLenum drgb, GLenum sa, GLenum da))              \
+    X(void, Enablei, (GLenum cap, GLuint index))                                              \
+    X(void, Disablei, (GLenum cap, GLuint index))                                             \
+    X(void, DepthFunc, (GLenum func))                                                         \
+    X(void, DepthMask, (GLboolean flag))                                                      \
+    X(void, Uniform4fv, (GLint location, GLsizei count, const GLfloat *value))               \
+    X(void, Uniform4f, (GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3))
 
 #define GL_MEMBER(ret, name, args) ret(APIENTRY *name) args;
 struct gl_table {

@@ -57,19 +57,26 @@
  * aux value (output 1) under bit 10 when the draw's aux buffer is the aux target, each by a
  * colour mask; a triangle with the colour write off still draws, writing only depth or alpha.
  *
- * The depth test and blending read the destination: the depth test compares, in the shader,
- * against the aux target's value at the sample (the 16-bit value as voodoo_pix.c's draw reads
- * it, depth or, under alpha planes, alpha); blending reads the colour target at the sample. No
- * GL depth buffer or fixed-function blending is used: the depth test's source may be zaColor
- * while the written value is the depth value, or the depth while alpha planes write alpha,
- * which one gl_FragDepth cannot be; the card's blend is (c * s + d * d') >> 8 with its +1
- * factors, which GL's normalised blending does not round alike; and the census's depth-tested
- * triangles all blend, so they read the destination anyway. A draw reads its own samples only,
- * each covered once by a triangle, so the colour and aux targets are bound as its textures while
- * attached (units 2 and 3) under the texture barrier's rule (gl.h): a barrier before a reading
- * draw whose rectangle meets one written since the last barrier (dirty_hits). Without a barrier
- * in the driver (or CARNEVIL_GPU_DSTREAD=copy), the draw's rectangle of each target is copied
- * into a texture first, one copy per reading draw.
+ * The depth test and blending take one of two paths (fast_path, ruling R16):
+ *   - The fast path, wherever GL can express the mode: GL's depth test (fbzMode's function as
+ *     glDepthFunc) against a GL_DEPTH_COMPONENT32F attachment shared by the colour targets and
+ *     kept in step with the aux target (every aux write, by a triangle, a fastfill, a raw LFB
+ *     depth write or the reseed, writes value / 65536 there too: exact in a float, so the test
+ *     is exact), the shader's gl_FragDepth the depth test's source; and GL's blend
+ *     (glBlendFuncSeparate, the factor codes' GL equivalents). GL's normalised blend rounds
+ *     where the card's (c * s + d * d') >> 8 with its +1 factors truncates: within 2 a channel
+ *     (1 measured). Nothing is read in the shader, so the draw costs no pass break.
+ *   - The shader-read path for the rest (factor code 15, alpha planes, a depth test without an
+ *     aux buffer or with the zaColor source while the depth is written), and for every
+ *     blending or depth-testing draw under CARNEVIL_GPU_EXACT=1: the shader compares against
+ *     the aux target's value at the sample and blends with the colour target's, exactly as
+ *     voodoo_pix.c's draw (the GL depth test then ALWAYS, the depth attachment still written).
+ *     A draw reads its own samples only, each covered once by a triangle, so the colour and aux
+ *     targets are bound as its textures while attached (units 2 and 3) under the texture
+ *     barrier's rule (gl.h): a barrier before a reading draw whose rectangle meets one written
+ *     since the last barrier (dirty_hits). Without a barrier in the driver (or
+ *     CARNEVIL_GPU_DSTREAD=copy), the draw's rectangle of each target is copied into a texture
+ *     first. Each reading draw costs Apple's GL a render-pass break (~0.14 ms at 2x).
  *
  * The read-back (design decision 4): at a VD_FRAME the displayed buffer's visible rectangle is
  * read with glReadPixels into one of two pixel buffer objects, and gpu_frame maps the other,
@@ -127,7 +134,7 @@ static struct {
     struct slot slot[2];
     int newest;   /* the slot the last VD_FRAME read into */
     uint32_t *stage; /* tw * th upload staging, 4 bytes a sample */
-    GLuint prog, vao, vbo, fogtex; /* the triangle program (shaders.c), its vertices, fog table */
+    GLuint prog, vao, fogtex; /* the triangle program (shaders.c), its empty vertex array, fog */
     GLuint notex;   /* a complete 1 x 1 texture on units 0, 2, 3 when a draw reads none there */
     GLint loc[U_COUNT];
     uint8_t fogtab[65][2];  /* the fog table fogtex holds */
@@ -136,6 +143,13 @@ static struct {
      * copies of the rectangle a draw covers into dcol and daux */
     int dst_copy;
     GLuint dcol, daux;
+    /* the depth attachment (every colour target's): the aux values / 65536, kept in step with
+     * the aux target by every write to it, for GL's depth test on the fast path; exact: the
+     * shader-read path for every draw that reads (CARNEVIL_GPU_EXACT=1); paths: draws taken
+     * by the fast path and by the shader-read path (gpu_draw_paths) */
+    GLuint depth;
+    int exact;
+    unsigned long paths[2];
     int dirty[MAX_DIRTY][4]; /* target-sample rectangles written since the last barrier */
     int ndirty, dirty_all;   /* dirty_all: something unbounded was (a seed, a clear) */
     /* the raw LFB pixels staged at 1x (lst: colour buffers 0 to 2, 0xFFRRGGBB written, 0 not;
@@ -144,7 +158,7 @@ static struct {
     uint32_t *lst[3];
     float *lsta;
     int ldirty[4][4];
-    GLuint lprog, lvao, lvbo, lcol, laux;
+    GLuint lprog, lcol, laux;
     GLint lloc[B_COUNT];
 } g;
 
@@ -195,6 +209,7 @@ static void drop_targets(void)
     }
     drop_tex(&g.dcol);
     drop_tex(&g.daux);
+    drop_tex(&g.depth);
     drop_tex(&g.lcol);
     drop_tex(&g.laux);
     free(g.stage);
@@ -244,14 +259,16 @@ static int make_target(struct target *t, GLint ifmt, GLenum fmt, GLenum type, ch
 }
 
 /* The aux target as every colour target's second attachment, so one draw writes a colour and
- * an aux value (shaders.h's outputs 0 and 1). */
+ * an aux value (shaders.h's outputs 0 and 1), and the depth attachment shared by all three. */
 static int attach_aux(char *err, size_t errlen)
 {
     static const GLenum draws[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    g.depth = make_tex(g.tw, g.th, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT);
     for (int i = 0; i < 3; i++) {
         GLenum status;
         gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[i].fbo);
         gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, g.aux.tex, 0);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g.depth, 0);
         gl.DrawBuffers(2, draws);
         gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
         status = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
@@ -338,6 +355,8 @@ static int build_targets(int scale, int clear, char *err, size_t errlen)
         gl.BindFramebuffer(GL_FRAMEBUFFER, i < 3 ? g.col[i].fbo : g.aux.fbo);
         gl.ClearBufferfv(GL_COLOR, 0, zero);
     }
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[0].fbo);
+    gl.ClearBufferfv(GL_DEPTH, 0, zero); /* the depth attachment, in step with the aux's 0 */
     gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
     return gl_ok("clearing the render targets", err, errlen);
 }
@@ -382,9 +401,14 @@ static void seed_target(const struct target *t, const uint16_t *fb, uint32_t bas
         }
     gl.BindTexture(GL_TEXTURE_2D, t->tex);
     gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    if (is_aux)
+    if (is_aux) {
         gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g.tw, g.th, GL_RED, GL_FLOAT, g.stage);
-    else
+        for (size_t k = 0; k < (size_t)g.tw * (size_t)g.th; k++) /* the depth: v / 65536 */
+            fstage[k] *= 1.0f / 65536.0f;
+        gl.BindTexture(GL_TEXTURE_2D, g.depth);
+        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g.tw, g.th, GL_DEPTH_COMPONENT, GL_FLOAT,
+                         g.stage);
+    } else
         gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g.tw, g.th, GL_BGRA,
                          GL_UNSIGNED_INT_8_8_8_8_REV, g.stage);
     gl.BindTexture(GL_TEXTURE_2D, 0);
@@ -503,6 +527,11 @@ static void clear_rect(const struct target *t, int64_t x0, int64_t x1, int64_t r
     gl.Scissor((GLint)(x0 * S), (GLint)(r0 * S), (GLsizei)((x1 - x0) * S),
                (GLsizei)((r1 - r0) * S));
     gl.ClearBufferfv(GL_COLOR, 0, value);
+    if (t == &g.aux) { /* the depth attachment kept in step: value / 65536 */
+        GLfloat d = value[0] * (1.0f / 65536.0f);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[0].fbo);
+        gl.ClearBufferfv(GL_DEPTH, 0, &d);
+    }
     gl.Disable(GL_SCISSOR_TEST);
     dirty_add((int)(x0 * S), (int)(r0 * S), (int)(x1 * S), (int)(r1 * S));
 }
@@ -535,27 +564,16 @@ static void fastfill(const struct vdraw_fill *fl)
 
 /* --- triangles ---------------------------------------------------------------------------- */
 
-/* The program, its vertex buffer and the fog table's texture (gpu_open, context current). */
+/* The program, its (empty) vertex array and the fog table's texture (gpu_open, context
+ * current). The vertices are uniforms (set_vertices), not a buffer: rewriting a vertex buffer
+ * the previous draw still holds costs Apple's GL a command buffer and a render pass a draw. */
 static int make_program(char *err, size_t errlen)
 {
     static const uint8_t zero[65 * 2];
-    static const struct {
-        GLint size;
-        size_t at;
-    } ATTR[SH_ATTRIBS] = {{2, 0}, {4, 2}, {2, 6}, {3, 8}};
     g.prog = shaders_build(g.ctx.glsl, g.loc, err, errlen);
     if (!g.prog)
         return -1;
     gl.GenVertexArrays(1, &g.vao);
-    gl.BindVertexArray(g.vao);
-    gl.GenBuffers(1, &g.vbo);
-    gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
-    gl.BufferData(GL_ARRAY_BUFFER, 3 * VERTEX_FLOATS * sizeof(float), NULL, GL_DYNAMIC_DRAW);
-    for (GLuint a = 0; a < SH_ATTRIBS; a++) {
-        gl.VertexAttribPointer(a, ATTR[a].size, GL_FLOAT, GL_FALSE, VERTEX_FLOATS * sizeof(float),
-                               (const void *)(ATTR[a].at * sizeof(float)));
-        gl.EnableVertexAttribArray(a);
-    }
     gl.GenTextures(1, &g.fogtex);
     gl.BindTexture(GL_TEXTURE_2D, g.fogtex);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -573,18 +591,10 @@ static int make_program(char *err, size_t errlen)
     gl.BindTexture(GL_TEXTURE_2D, 0);
     g.fog_loaded = 0;
     gl.Enable(GL_PROGRAM_POINT_SIZE); /* a pipeline LFB pixel's point is S samples wide */
-    /* the raw LFB pixels' program and its quad (four corners, a triangle strip) */
+    /* the raw LFB pixels' program (its quad's corners from a uniform, the same empty array) */
     g.lprog = shaders_build_lfb(g.ctx.glsl, g.lloc, err, errlen);
     if (!g.lprog)
         return -1;
-    gl.GenVertexArrays(1, &g.lvao);
-    gl.BindVertexArray(g.lvao);
-    gl.GenBuffers(1, &g.lvbo);
-    gl.BindBuffer(GL_ARRAY_BUFFER, g.lvbo);
-    gl.BufferData(GL_ARRAY_BUFFER, 8 * sizeof(float), NULL, GL_DYNAMIC_DRAW);
-    gl.VertexAttribPointer(SH_POS, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), NULL);
-    gl.EnableVertexAttribArray(SH_POS);
-    gl.BindVertexArray(0);
     return gl_ok("making the triangle program", err, errlen);
 }
 
@@ -684,32 +694,95 @@ static int draw_rect(const float *v, int stride, uint32_t fbz, uint32_t cliplr, 
     return r[0] < r[2] && r[1] < r[3];
 }
 
-/* One draw of the pipeline program (its vertices in g.vbo, its uniforms set) into colour target
+/* n vertices of VERTEX_FLOATS floats as the program's u_vtx (three vec4 a vertex: x, y, r, g;
+ * b, a, z, w; s, t, q, 0), which the vertex shader indexes by gl_VertexID. */
+static void set_vertices(const float *vb, int n)
+{
+    GLfloat u[3 * 12] = {0};
+    for (int v = 0; v < n; v++)
+        memcpy(u + 12 * v, vb + VERTEX_FLOATS * v, VERTEX_FLOATS * sizeof(float));
+    gl.Uniform4fv(g.loc[U_VTX], 3 * n, u);
+}
+
+/* One draw of the pipeline program (its vertices and uniforms set) into colour target
  * i, scissored to r: the destination made readable if the draw reads it (blending or the depth
  * test), the colour written under `colour` (fbzMode bit 9), the aux value under `aux` (bit 10,
  * the draw's aux buffer the aux target), `hasaux` saying whether its depth reads come from the
  * aux target (else 0, as the card's with no aux buffer). */
+/* Whether a draw goes the fast path (ruling R16): GL's depth test against the depth attachment
+ * and GL's blend, the shader reading nothing. Not for what GL cannot express: a blend factor
+ * code 15 (source saturate, destination colour-before-fog); alpha planes (fbzMode bit 18: the
+ * destination alpha is the aux value, and the aux written is the blended alpha) under a blend,
+ * a depth test or an aux write; a depth test with no aux buffer (the card compares with 0); or
+ * one whose source is zaColor (bit 20) while the depth value is written. The alpha-blend
+ * dither subtraction (bit 19) takes nothing from the path: the shadow renderers' destination is
+ * undithered, so it does nothing there (pix_draw_hd), and the census's 0x000B4779 sets it.
+ * Under CARNEVIL_GPU_EXACT=1 every draw that blends or depth-tests reads in the shader. */
+static int fast_path(const struct pix_modes *m, int aux, int hasaux)
+{
+    int blend = (m->alpha & 0x10u) != 0, dtest = (m->fbz & 0x10u) != 0;
+    if (!blend && !dtest)
+        return 1;
+    if (g.exact)
+        return 0;
+    if (blend && (((m->alpha >> 8) & 0xFu) == 15 || ((m->alpha >> 12) & 0xFu) == 15))
+        return 0;
+    if ((m->fbz & 0x40000u) && (blend || dtest || aux))
+        return 0;
+    if (dtest && (!hasaux || ((m->fbz & 0x100000u) && aux)))
+        return 0;
+    return 1;
+}
+
 static void draw_pipe(int i, const struct pix_modes *m, GLenum mode, GLsizei count,
                       const int r[4], int colour, int aux, int hasaux)
 {
-    int reads = (m->alpha & 0x10u) || (m->fbz & 0x10u);
-    GLboolean c = colour ? GL_TRUE : GL_FALSE, a = aux ? GL_TRUE : GL_FALSE;    dst_bind(i, r, reads);
+    /* GL's factor for each alphaMode code (blend_factor), as the source factor (the "colour" is
+     * the destination's) and the destination one (the source's). The destination alpha without
+     * alpha planes is 0xFF: code 3's (da + 1) / 256 is one, code 7's 1 / 256 about zero. */
+    static const GLenum SRC[8] = {GL_ZERO, GL_SRC_ALPHA, GL_DST_COLOR, GL_ONE,
+                                  GL_ONE,  GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_DST_COLOR,
+                                  GL_ZERO};
+    static const GLenum DST[8] = {GL_ZERO, GL_SRC_ALPHA, GL_SRC_COLOR, GL_ONE,
+                                  GL_ONE,  GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR,
+                                  GL_ZERO};
+    static const GLenum FUNC[8] = {GL_NEVER,   GL_LESS,     GL_EQUAL,  GL_LEQUAL,
+                                   GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
+    int blend = (m->alpha & 0x10u) != 0, dtest = (m->fbz & 0x10u) != 0;
+    int fast = fast_path(m, aux, hasaux), reads = !fast && (blend || dtest);
+    unsigned sf = (m->alpha >> 8) & 0xFu, df = (m->alpha >> 12) & 0xFu;
+    GLboolean c = colour ? GL_TRUE : GL_FALSE, a = aux ? GL_TRUE : GL_FALSE;
+    g.paths[!fast]++;
+    dst_bind(i, r, reads);
     gl.Uniform1i(g.loc[U_HASAUX], hasaux);
     gl.Uniform1i(g.loc[U_DSTREAD], reads);
+    gl.Uniform1i(g.loc[U_FAST], fast);
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[i].fbo);
     gl.Viewport(0, 0, g.tw, g.th);
     gl.ColorMaski(0, c, c, c, c);
     gl.ColorMaski(1, a, a, a, a);
+    /* the depth attachment: tested by GL on the fast path, written wherever the aux is */
+    gl.Enable(GL_DEPTH_TEST);
+    gl.DepthFunc(fast && dtest ? FUNC[(m->fbz >> 5) & 7u] : GL_ALWAYS);
+    gl.DepthMask(a);
+    if (fast && blend) {
+        gl.Enablei(GL_BLEND, 0);
+        gl.BlendFuncSeparate(sf < 8 ? SRC[sf] : GL_ZERO, df < 8 ? DST[df] : GL_ZERO, GL_ONE,
+                             GL_ZERO);
+    }
     gl.Enable(GL_SCISSOR_TEST);
     gl.Scissor(r[0], r[1], r[2] - r[0], r[3] - r[1]);
     gl.BindVertexArray(g.vao);
     gl.DrawArrays(mode, 0, count);
     gl.Disable(GL_SCISSOR_TEST);
+    gl.Disablei(GL_BLEND, 0);
+    gl.Disable(GL_DEPTH_TEST);
+    gl.DepthMask(GL_TRUE);
     gl.ColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gl.ColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     dst_bind(i, r, 0); /* the targets off the texture units again */
     gl.BindTexture(GL_TEXTURE_2D, 0);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    /* the framebuffer stays bound: unbinding it ends Apple's render pass at every draw */
     dirty_add(r[0], r[1], r[2], r[3]);
 }
 
@@ -804,8 +877,7 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
     set_modes(m, t->textured, tex);
     if (t->textured)
         tmu_uniforms(&t->tmu, levels);
-    gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
-    gl.BufferSubData(GL_ARRAY_BUFFER, 0, sizeof vb, vb);
+    set_vertices(vb, 3);
     draw_pipe(i, m, GL_TRIANGLES, 3, r, colour, aux, hasaux);
 }
 
@@ -842,8 +914,7 @@ static void lfb_pipeline(const struct vdraw_lfb *l)
     vb[8] = vb[9] = 0.0f, vb[10] = 1.0f;
     r[0] = in->x * S, r[1] = in->y * S, r[2] = r[0] + S, r[3] = r[1] + S;
     set_modes(m, 0, 0);
-    gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
-    gl.BufferSubData(GL_ARRAY_BUFFER, 0, sizeof vb, vb);
+    set_vertices(vb, 1);
     draw_pipe(i, m, GL_POINTS, 1, r, colour, aux, hasaux);
 }
 
@@ -897,7 +968,6 @@ static void lfb_flush(void)
         return;
     for (int k = 0; k < 4; k++) {
         int *d = g.ldirty[k], w = d[2] - d[0], h = d[3] - d[1];
-        float q[8];
         if (w <= 0 || h <= 0)
             continue;
         gl.ActiveTexture(GL_TEXTURE0);
@@ -914,11 +984,9 @@ static void lfb_flush(void)
                              g.lsta + 2 * ((size_t)d[1] * g.rowpixels + (size_t)d[0]));
         }
         gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        q[0] = (float)(d[0] * S), q[1] = (float)(d[1] * S);
-        q[2] = (float)(d[2] * S), q[3] = (float)(d[1] * S);
-        q[4] = (float)(d[0] * S), q[5] = (float)(d[3] * S);
-        q[6] = (float)(d[2] * S), q[7] = (float)(d[3] * S);
         gl.UseProgram(g.lprog);
+        gl.Uniform4f(g.lloc[B_RECT], (GLfloat)(d[0] * S), (GLfloat)(d[1] * S),
+                     (GLfloat)(d[2] * S), (GLfloat)(d[3] * S));
         gl.Uniform2f(g.lloc[B_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
         gl.Uniform1i(g.lloc[B_SCALE], S);
         gl.Uniform1i(g.lloc[B_AUX], k == 3);
@@ -926,14 +994,16 @@ static void lfb_flush(void)
         gl.Viewport(0, 0, g.tw, g.th);
         gl.ColorMaski(0, k < 3, k < 3, k < 3, k < 3);
         gl.ColorMaski(1, k == 3, k == 3, k == 3, k == 3);
-        gl.BindVertexArray(g.lvao);
-        gl.BindBuffer(GL_ARRAY_BUFFER, g.lvbo);
-        gl.BufferSubData(GL_ARRAY_BUFFER, 0, sizeof q, q);
+        gl.BindVertexArray(g.vao);
+        if (k == 3) { /* the aux blit writes the depth attachment too (its gl_FragDepth) */
+            gl.Enable(GL_DEPTH_TEST);
+            gl.DepthFunc(GL_ALWAYS);
+        }
         gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        gl.Disable(GL_DEPTH_TEST);
         gl.ColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         gl.ColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         gl.BindTexture(GL_TEXTURE_2D, 0);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
         dirty_add(d[0] * S, d[1] * S, d[2] * S, d[3] * S);
         for (int y = d[1]; y < d[3]; y++) {
             size_t at = (size_t)y * g.rowpixels + (size_t)d[0];
@@ -1017,7 +1087,9 @@ int gpu_open(int scale, char *err, size_t errlen)
         /* the destination read: the texture barrier where the driver has one, else copies
          * (CARNEVIL_GPU_DSTREAD=copy forces the copies, a test's way to cover them) */
         const char *dr = getenv("CARNEVIL_GPU_DSTREAD");
+        const char *ex = getenv("CARNEVIL_GPU_EXACT");
         g.dst_copy = !g.ctx.barrier || (dr && strcmp(dr, "copy") == 0);
+        g.exact = ex && strcmp(ex, "1") == 0;
     }
     /* the trial targets, so an incomplete framebuffer is found before the run relies on it */
     g.rowpixels = TRIAL_ROWPIXELS;
@@ -1209,6 +1281,11 @@ int gpu_aux_probe(uint16_t *out, int cap, int *w, int *h)
     return 0;
 }
 
+void gpu_draw_paths(unsigned long out[2])
+{
+    out[0] = g.paths[0], out[1] = g.paths[1];
+}
+
 void gpu_texture_age(uint64_t writes)
 {
     texcache_age(writes);
@@ -1227,8 +1304,6 @@ void gpu_close(void)
                 gl.DeleteBuffers(1, &g.slot[i].pbo);
         if (g.prog)
             gl.DeleteProgram(g.prog);
-        if (g.vbo)
-            gl.DeleteBuffers(1, &g.vbo);
         if (g.vao)
             gl.DeleteVertexArrays(1, &g.vao);
         if (g.fogtex)
@@ -1237,10 +1312,6 @@ void gpu_close(void)
             gl.DeleteTextures(1, &g.notex);
         if (g.lprog)
             gl.DeleteProgram(g.lprog);
-        if (g.lvbo)
-            gl.DeleteBuffers(1, &g.lvbo);
-        if (g.lvao)
-            gl.DeleteVertexArrays(1, &g.lvao);
     }
     gl_destroy(&g.ctx);
     free(g.stage);

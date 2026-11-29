@@ -54,6 +54,7 @@
  *   depth  the depth test (every function, depth value or zaColor source, Z, W, Z pseudo-float,
  *         bias), the depth and alpha writes, clipping and the colour write off, as stacks of
  *         two or three triangles a cell (build_depth)
+ *   census  the blend scenario's nine census cells alone (the fast path's census check)
  *   lfb   raw LFB colour and depth writes, pipeline LFB writes over them (depth-tested,
  *         blended), a fastfill between; compared pixel for pixel, as fill and seed are
  *
@@ -601,7 +602,8 @@ static int n_pairs, n_census, n_planes, n_fogdst, n_funcs[8], n_zfloat, n_wbufd,
 
 static int stacked(void)
 {
-    return strcmp(scenario, "blend") == 0 || strcmp(scenario, "depth") == 0;
+    return strcmp(scenario, "blend") == 0 || strcmp(scenario, "depth") == 0 ||
+           strcmp(scenario, "census") == 0;
 }
 
 /* A new case in the cell being built. */
@@ -707,7 +709,10 @@ static void build_blend(void)
     CELL_W = 40, CELL_H = 28;
     for (int i = 0; i < 90; i++) {
         int col = i % 10, row = i / 10, census = i >= 81, planes = !census && i % 3 == 0;
-        struct tri_case *a = stack_push(), *b;
+        struct tri_case *a, *b;
+        if (strcmp(scenario, "census") == 0 && !census)
+            continue; /* census: the census cells alone */
+        a = stack_push();
         a->t.yorigin = census ? 255u : 0u;
         place_big(a, col, row, census);
         common_target(&a->t);
@@ -1040,6 +1045,7 @@ struct tri_stats {
 /* the GPU's aux target as read back (stacked scenarios) */
 static uint16_t *gpu_aux;
 static int aux_w, aux_h, aux_ok = -1;
+static unsigned long gpu_paths[2]; /* gpu_draw_paths: fast, shader-read */
 
 /* One triangle's cell, CPU frame against GPU frame (drawn coordinates: target samples). */
 static void compare_tri(const struct tri_case *c, struct tri_stats *st)
@@ -1268,6 +1274,7 @@ static void print_stats(const char *name, const struct tri_stats *s)
  *                                           alpha planes, of destination 15 under fog
  *   depthcover F0..F7 Z W ZFLOAT BIAS ZASRC COLOROFF CLIP EQUAL PLANES AUXOFF   cells of each
  *       depth function, depth source and form, and of each mask and clip form
+ *   paths FAST SHADER          the GPU's draws on the fast path and the shader-read path
  *   aux R CMP DISC EXACT MAX   the GPU's aux target (gpu_aux_probe, R its result) against the
  *       stack's aux value, at samples more than one sample from every edge: compared, left
  *       out as discontinuous (compare_aux), exactly equal, the largest difference */
@@ -1282,7 +1289,9 @@ static int tris_report(void)
     if (strcmp(scenario, "tris") == 0)
         printf("features %d %d %d %d %d %d %d %d\n", n_bilinear, n_point, n_persp, n_fog, n_flip,
                n_wbuf, n_flat, n_gouraud);
-    if (strcmp(scenario, "blend") == 0)
+    if (stacked())
+        printf("paths %lu %lu\n", gpu_paths[0], gpu_paths[1]);
+    if (strcmp(scenario, "blend") == 0 || strcmp(scenario, "census") == 0)
         printf("blendcover %d %d %d %d\n", n_pairs, n_census, n_planes, n_fogdst);
     if (strcmp(scenario, "depth") == 0)
         printf("depthcover %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", n_funcs[0],
@@ -1336,6 +1345,7 @@ static void *render_thread(void *arg)
         gpu_n = gpu_frame(gpu_px, CAP, &gpu_w, &gpu_h);
         if (stacked())
             aux_ok = gpu_aux_probe(gpu_aux, CAP, &aux_w, &aux_h);
+        gpu_draw_paths(gpu_paths);
         return NULL;
     }
     if (strcmp(scenario, "cpuswitch") == 0) {
@@ -1622,7 +1632,8 @@ int main(int argc, char **argv)
     if (argc != 3 || (strcmp(argv[1], "fill") != 0 && strcmp(argv[1], "seed") != 0 &&
                       strcmp(argv[1], "cpuswitch") != 0 && strncmp(argv[1], "tex", 3) != 0 &&
                       strcmp(argv[1], "tris") != 0 && strcmp(argv[1], "blend") != 0 &&
-                      strcmp(argv[1], "depth") != 0 && strcmp(argv[1], "lfb") != 0)) {
+                      strcmp(argv[1], "depth") != 0 && strcmp(argv[1], "lfb") != 0 &&
+                      strcmp(argv[1], "census") != 0)) {
         fprintf(stderr, "usage: gpu_driver fill|seed|lfb|cpuswitch|tris|texdraw|blend|depth|"
                         "texdecodeF|texrewrite|texage|texlru|texlevels SCALE\n");
         return 2;
@@ -1649,7 +1660,7 @@ int main(int argc, char **argv)
             return 2;
         if (strcmp(scenario, "tris") == 0)
             build_tris();
-        else if (strcmp(scenario, "blend") == 0)
+        else if (strcmp(scenario, "blend") == 0 || strcmp(scenario, "census") == 0)
             build_blend();
         else if (strcmp(scenario, "depth") == 0)
             build_depth();

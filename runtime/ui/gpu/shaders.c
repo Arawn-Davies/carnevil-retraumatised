@@ -37,21 +37,20 @@
 #include <stdio.h>
 
 static const char VS[] =
-    "layout(location = 0) in vec2 a_pos;\n"
-    "layout(location = 1) in vec4 a_col;\n"
-    "layout(location = 2) in vec2 a_zw;\n"
-    "layout(location = 3) in vec3 a_stw;\n"
+    "uniform vec4 u_vtx[9];\n" /* the vertices, three vec4 each (shaders.h) */
     "uniform vec2 u_size;\n"
     "uniform int u_scale;\n"
     "noperspective out vec4 v_col;\n"
     "noperspective out vec2 v_zw;\n"
     "noperspective out vec3 v_stw;\n"
     "void main() {\n"
-    "    v_col = a_col;\n"
-    "    v_zw = a_zw;\n"
-    "    v_stw = a_stw;\n"
+    "    vec4 p0 = u_vtx[3 * gl_VertexID], p1 = u_vtx[3 * gl_VertexID + 1];\n"
+    "    vec4 p2 = u_vtx[3 * gl_VertexID + 2];\n"
+    "    v_col = vec4(p0.zw, p1.xy);\n"
+    "    v_zw = p1.zw;\n"
+    "    v_stw = p2.xyz;\n"
     "    gl_PointSize = float(u_scale);\n" /* a pipeline LFB pixel: its S x S samples */
-    "    gl_Position = vec4(a_pos / u_size * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    gl_Position = vec4(p0.xy / u_size * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
 static const char FS[] =
@@ -61,7 +60,7 @@ static const char FS[] =
     "layout(location = 0) out vec4 o_color;\n"
     "layout(location = 1) out vec4 o_aux;\n"
     "uniform int u_scale;\n"
-    "uniform int u_hasaux, u_dstread;\n"
+    "uniform int u_hasaux, u_dstread, u_fast;\n"
     "uniform sampler2D u_dst, u_dstaux;\n"
     "uniform uint u_fbz, u_cp, u_alpha, u_fog, u_zacolor, u_color0, u_color1, u_chromakey;\n"
     "uniform uint u_fogcolor, u_stipple;\n"
@@ -375,29 +374,33 @@ static const char FS[] =
     "    int destdepth = 0;\n"
     "    if (u_dstread != 0 && u_hasaux != 0)\n"
     "        destdepth = int(texelFetch(u_dstaux, sp, 0).r) & 0xFFFF;\n"
-    "    if (bit(u_fbz, 4)) {\n"
-    "        int src = bit(u_fbz, 20) ? int(u_zacolor & 0xFFFFu) : dv;\n"
-    "        if (!depth_test(destdepth, src)) discard;\n"
-    "    }\n"
+    "    int zsrc = bit(u_fbz, 20) ? int(u_zacolor & 0xFFFFu) : dv;\n"
+    "    if (u_fast == 0 && bit(u_fbz, 4) && !depth_test(destdepth, zsrc)) discard;\n"
     "    ivec4 tx = u_textured != 0 ? texel() : ivec4(0);\n"
     "    ivec4 color;\n"
     "    if (!combine_color(iter, tx, z12, wf, color)) discard;\n"
     "    if (bit(u_alpha, 0) && !alpha_test(color.a, fld(u_alpha, 24, 8))) discard;\n"
     "    ivec4 prefog = color;\n"
     "    if (bit(u_fog, 0)) color = apply_fog(color, wfl, z12, wf, iter.a);\n"
-    "    if (bit(u_alpha, 4)) {\n"
+    "    if (u_fast == 0 && bit(u_alpha, 4)) {\n"
     "        ivec4 dst = ivec4(round(texelFetch(u_dst, sp, 0) * 255.0));\n"
     "        color = alpha_blend(color, dst, destdepth, prefog);\n"
     "    }\n"
-    "    o_color = vec4(vec3(color.rgb) / 255.0, 0.0);\n"
-    "    o_aux = vec4(float(bit(u_fbz, 18) ? color.a : dv), 0.0, 0.0, 0.0);\n"
+    "    int auxv = bit(u_fbz, 18) ? color.a : dv;\n"
+    "    o_color = vec4(color) / 255.0;\n" /* alpha: the source alpha GL's blend reads */
+    "    o_aux = vec4(float(auxv), 0.0, 0.0, 0.0);\n"
+    /* the depth attachment: the aux value written (exact as a float), or on the fast path the
+     * depth test's source (gpu.c makes them the same whenever the depth is written) */
+    "    gl_FragDepth = float(u_fast != 0 && bit(u_fbz, 4) ? zsrc : auxv) * (1.0 / 65536.0);\n"
     "}\n";
 
 static const char LFB_VS[] =
-    "layout(location = 0) in vec2 a_pos;\n"
     "uniform vec2 u_size;\n"
+    "uniform vec4 u_rect;\n" /* x0, y0, x1, y1: the quad's corners by gl_VertexID (a strip) */
     "void main() {\n"
-    "    gl_Position = vec4(a_pos / u_size * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    vec2 p = vec2((gl_VertexID & 1) != 0 ? u_rect.z : u_rect.x,\n"
+    "                  (gl_VertexID & 2) != 0 ? u_rect.w : u_rect.y);\n"
+    "    gl_Position = vec4(p / u_size * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
 static const char LFB_FS[] =
@@ -410,6 +413,7 @@ static const char LFB_FS[] =
     "    if ((u_aux == 0 ? t.a : t.g) == 0.0) discard;\n"
     "    o_color = vec4(t.rgb, 0.0);\n"
     "    o_aux = vec4(t.r, 0.0, 0.0, 0.0);\n"
+    "    gl_FragDepth = t.r * (1.0 / 65536.0);\n" /* the aux blit keeps the depth in step */
     "}\n";
 
 static const char *const NAMES[U_COUNT] = {
@@ -418,10 +422,10 @@ static const char *const NAMES[U_COUNT] = {
     "u_textured",  "u_texon",      "u_sendcfg",   "u_texmode",    "u_lodbase",  "u_lodmin",
     "u_lodmax",    "u_lodbias",    "u_lodmask",   "u_wmask",      "u_hmask",    "u_detailmax",
     "u_detailbias", "u_detailscale", "u_level0",  "u_level1",     "u_tex",      "u_fogtab",
-    "u_hasaux",    "u_dstread",    "u_dst",       "u_dstaux",
+    "u_hasaux",    "u_dstread",    "u_dst",       "u_dstaux",   "u_fast",     "u_vtx",
 };
 
-static const char *const LFB_NAMES[B_COUNT] = {"u_size", "u_scale", "u_aux", "u_src"};
+static const char *const LFB_NAMES[B_COUNT] = {"u_size", "u_scale", "u_aux", "u_src", "u_rect"};
 
 static GLuint compile(GLenum kind, const char *glsl, const char *body, char *err, size_t errlen)
 {
