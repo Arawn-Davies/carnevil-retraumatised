@@ -15,9 +15,12 @@
  * the rest). The range is [lodmin, lodmax] in whole levels, one more at the top under the
  * odd/even split (the fetch moves an absent level to the next one), capped at LOD 8.
  *
- * Invalidation. The texture memory is kept as 64-byte pages, each with the texture generation
- * of the last write into it (a VD_TEX_WRITE's tex_gen). An entry records the bytes each of its
- * levels reads (tmu_decode_level's range) and the generation it was last known current at;
+ * Invalidation. The copy counts its own generations: one a texture write, 64 bits wide, so
+ * they never wrap (the card's 32-bit tex_gen would, after 2^32 writes, and an entry unused
+ * for 2^31 of them would then look current: review finding, fix round 1). The texture memory
+ * is kept as 64-byte pages, each with the generation of the last write into it. An entry
+ * records the bytes each of its levels reads (tmu_decode_level's range) and the generation it
+ * was last known current at;
  * at a get, if any write has come since, its pages are looked at, and if any of them was
  * written after that generation the texture is decoded again. A write to a page an entry's
  * range only shares, outside the range itself, rebuilds it too: a wasted decode, never a stale
@@ -36,6 +39,9 @@
 #define SEND_CONFIG (1u << 18) /* trexInit1: the TMU sends its configuration word */
 #define LAYOUT_BITS 0xF1FC0000u /* tLOD bits 18 to 24 and 28 to 31 */
 #define MAX_TEXELS (256 * 256)
+/* The copy's generations: a count of the writes it has taken, wide enough never to wrap. */
+typedef uint64_t gen_t;
+#define NEWER(a, b) ((a) > (b))
 
 struct key {
     uint32_t base[4];
@@ -48,15 +54,15 @@ struct entry {
     struct key k;
     uint64_t hash;
     GLuint tex;
-    uint32_t checked;        /* the generation the texture was last known current at */
+    gen_t checked;           /* the copy's generation the texture was last known current at */
     uint32_t range[9][2];    /* the bytes level lo + i reads: first, count */
     int bnext, prev, next;   /* the bucket's chain; the LRU list (prev: more recent) */
 };
 
 static struct {
     uint8_t *tex, *known;    /* the copy of the texture memory (NULL: no reseed yet) */
-    uint32_t *page_gen;
-    uint32_t gen;            /* the generation of the copy: the last write's, or the reseed's */
+    gen_t *page_gen;         /* each page's generation: the copy's at its last write */
+    gen_t gen;               /* the copy's generation: the writes it has taken since made */
     uint8_t *stage;          /* one level's texels for the upload */
     struct entry e[TEXCACHE_ENTRIES];
     int bucket[BUCKETS];
@@ -175,7 +181,7 @@ static int dirty(const struct entry *e)
         uint32_t n = ((e->range[l][0] & (PAGE_BYTES - 1u)) + e->range[l][1] + PAGE_BYTES - 1u) >>
                      PAGE_SHIFT;
         for (uint32_t j = 0; j < n && j < PAGES; j++)
-            if ((int32_t)(c.page_gen[(first + j) & (PAGES - 1u)] - e->checked) > 0)
+            if (NEWER(c.page_gen[(first + j) & (PAGES - 1u)], e->checked))
                 return 1;
     }
     return 0;
@@ -240,9 +246,9 @@ int texcache_reseed(const uint8_t *tex, const uint8_t *known, uint32_t tex_gen)
         memset(c.tex, 0, TMU_TEX_BYTES);
         memset(c.known, 0, TMU_TEX_BYTES / 8);
     }
-    c.gen = tex_gen;
-    for (uint32_t p = 0; p < PAGES; p++)
-        c.page_gen[p] = tex_gen;
+    (void)tex_gen; /* the copy counts its own generations (below) */
+    c.gen = 0;
+    memset(c.page_gen, 0, PAGES * sizeof *c.page_gen);
     return 0;
 }
 
@@ -254,9 +260,9 @@ void texcache_write(const struct vdraw_tex *tw)
         uint32_t a = (tw->addr + i) & (TMU_TEX_BYTES - 1u);
         c.tex[a] = tw->bytes[i];
         c.known[a / 8] |= (uint8_t)(1u << (a % 8));
-        c.page_gen[a >> PAGE_SHIFT] = tw->tex_gen;
+        c.page_gen[a >> PAGE_SHIFT] = c.gen + 1;
     }
-    c.gen = tw->tex_gen;
+    c.gen++;
 }
 
 GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen)
@@ -273,9 +279,10 @@ GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen)
             break;
     if (i != NONE) {
         struct entry *e = &c.e[i];
-        /* tex_gen, the generation the draw saw, is the copy's own while the events are
-         * replayed in order; either differing from the entry's means a write may have come */
-        if (e->checked != tex_gen || e->checked != c.gen) {
+        /* the copy's own generation, not tex_gen (the card's 32-bit count, which would wrap
+         * under a long run's uploads): unchanged since the entry was checked, no write came */
+        (void)tex_gen;
+        if (e->checked != c.gen) {
             if (dirty(e) && build(e, s) != 0) {
                 drop(i);
                 return 0;
@@ -301,6 +308,11 @@ GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen)
         return 0;
     }
     return c.e[i].tex;
+}
+
+void texcache_age(uint64_t writes)
+{
+    c.gen += (gen_t)writes;
 }
 
 void texcache_stats(unsigned long *builds, unsigned long *entries)

@@ -200,6 +200,19 @@ class GpuTextureTest(unittest.TestCase):
         self.assertGreater(int(old2), n // 2)  # the stale texture would differ almost everywhere
         self.assertEqual(out["phase3"].split()[:2], ["2", "0"])
 
+    def test_texture_rewrite_after_generation_wrap(self):
+        """As test_texture_rewrite_invalidates, with the cache's generation moved 3 * 2^31
+        writes on (gpu_texture_age) between the texture's build and the rewrite of its memory:
+        a generation past 2^32 (a 32-bit count would have wrapped to 2^31 past the entry's,
+        and a signed comparison then calls every newer write older) must still rebuild it
+        (review finding, fix round 1)."""
+        out = run_driver(self, "texage", 1)
+        self.assertEqual(out["phase1"].split()[:2], ["1", "0"])
+        b2, new2, old2 = out["phase2"].split()
+        self.assertEqual((b2, new2), ("2", "0"))
+        self.assertGreater(int(old2), 256 * 256 // 2)
+        self.assertEqual(out["phase3"].split()[:2], ["2", "0"])
+
     def test_texture_cache_bounded_lru(self):
         """600 distinct textures: the cache holds at most 512, the least recently used one goes
         first (asking for the first texture again builds it again), and the most recent one is

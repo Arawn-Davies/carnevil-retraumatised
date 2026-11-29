@@ -31,6 +31,9 @@
  *         texels; frame 3's writes one word 1 MB away. After each frame the draw's state is
  *         asked for again: `phaseK B NEW OLD`, the builds so far and the level-0 texels that
  *         differ from tmu_texel's samples after that frame's writes (NEW) and before (OLD)
+ *   texage  texrewrite, with the cache's generation moved on 3 * 2^31 writes (gpu_texture_age)
+ *         between frame 1's get and frame 2's batch: the same output (a wrapped generation must
+ *         not hide the rewrite)
  *   texlru  600 one-texel textures at distinct bases asked for in turn (`filled B E`, builds
  *         and entries held), then the first again (`first B E`), then the last (`last B E`)
  *
@@ -312,6 +315,13 @@ static size_t diff_texels(const uint8_t *a, const uint8_t *b, size_t n)
     return d;
 }
 
+/* texrewrite, or texage: texrewrite with the cache's generation moved 3 * 2^31 writes on between
+ * frame 1's get and frame 2's rewrite (past 2^32, and 2^31 past it mod 2^32) */
+static int rewrite_scenario(void)
+{
+    return strcmp(scenario, "texrewrite") == 0 || strcmp(scenario, "texage") == 0;
+}
+
 static void replay_one(void)
 {
     struct vdraw_batch *b = vdraw_queue_pop();
@@ -326,8 +336,10 @@ static void *tex_thread(void *arg)
     int w, h;
     unsigned long st[2] = {0, 0};
     (void)arg;
-    if (strcmp(scenario, "texrewrite") == 0) {
+    if (rewrite_scenario()) {
         for (int k = 0; k < 3; k++) {
+            if (k == 1 && strcmp(scenario, "texage") == 0)
+                gpu_texture_age(3ull << 31);
             replay_one();
             if (gpu_texture_probe(&snaps[k], 0, phase_px[k], &w, &h, phase_stats[k]) != 0)
                 phase_stats[k][0] = 9999;
@@ -367,7 +379,7 @@ static int tex_main(void)
         return 2;
     tmu_reset();
     vdraw_set_sink(vdraw_batch_sink, NULL); /* the texture writes' VD_TEX_WRITE events */
-    if (strcmp(scenario, "texrewrite") == 0) {
+    if (rewrite_scenario()) {
         tex_format = 10;
         tex_regs(0, 8);
         lcg = 1;
@@ -416,7 +428,7 @@ static int tex_main(void)
         return 2;
     pthread_join(th, NULL);
     gpu_close();
-    if (strcmp(scenario, "texrewrite") == 0) {
+    if (rewrite_scenario()) {
         for (int k = 0; k < 3; k++)
             printf("phase%d %lu %zu %zu\n", k + 1, phase_stats[k][0],
                    diff_texels(phase_px[k], want[k], LEVEL_TEXELS),
@@ -444,7 +456,7 @@ int main(int argc, char **argv)
     size_t mismatch = 0, first = 0;
     if (argc != 3 || (strcmp(argv[1], "fill") != 0 && strcmp(argv[1], "seed") != 0 &&
                       strcmp(argv[1], "cpuswitch") != 0 && strncmp(argv[1], "tex", 3) != 0)) {
-        fprintf(stderr, "usage: gpu_driver fill|seed|cpuswitch|texdecodeF|texrewrite|texlru "
+        fprintf(stderr, "usage: gpu_driver fill|seed|cpuswitch|texdecodeF|texrewrite|texage|texlru "
                         "SCALE\n");
         return 2;
     }

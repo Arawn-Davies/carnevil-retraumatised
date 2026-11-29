@@ -54,5 +54,8 @@ void gpu_close(void);
  * the backend is off or failed, or the cache has no texture for s or no such level. */
 int gpu_texture_probe(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int *w, int *h,
                       unsigned long stats[2]);
+/* A test hook (render thread): the texture cache's generation moved on by `writes`, as if that
+ * many texture writes had landed outside every cached texture (texcache_age). */
+void gpu_texture_age(uint64_t writes);
 
 #endif

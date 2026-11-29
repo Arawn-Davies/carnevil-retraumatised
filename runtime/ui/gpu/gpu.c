@@ -551,6 +551,11 @@ int gpu_texture_probe(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int 
     return 0;
 }
 
+void gpu_texture_age(uint64_t writes)
+{
+    texcache_age(writes);
+}
+
 void gpu_close(void)
 {
     char err[256];
