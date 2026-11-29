@@ -175,6 +175,7 @@ Closing the window, or *quit* in the menu, ends the run the same clean way a sig
 
 - `CARNEVIL_SOUND_LOG=1`: one line per second of game time with the sound stream's traffic, plus every sound-board reset, file open and disk wait. Redirect stderr to a file and play.
 - `CARNEVIL_DCS_TRACE=1`: every command and reply between the game and the sound board (verbose).
+- `CARNEVIL_INPUT_RECORD=FILE` and `CARNEVIL_INPUT_REPLAY=FILE`: record everything you do in a window run (gun, coin and Start, cheats), frame by frame, then replay it headless and get exactly the same game, down to the trace and the NVRAM. Input reaches the game once per frame, at the retrace, which is what makes this exact. A replay must start from the same disk image, NVRAM and overlay as the recording did, so copy those two files before you record. This is how a bug far into a game becomes a run that anyone can repeat (add `--sound-rom`, `--trace` or `CARNEVIL_SOUND_LOG` to the replay as needed).
 - `CARNEVIL_INPUT_SCRIPT="coin@11,coin@11.6,start@13"`: press coin, Start or `fire` at fixed game times, each held a quarter of a second, in a headless `--wav` run, so a run reaches a game reproducibly.
 
 ## 8. Run the tests

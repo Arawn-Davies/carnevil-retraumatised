@@ -211,8 +211,11 @@ class WindowSdlTest(unittest.TestCase):
 
     def test_window_same_trace(self):
         """A 20 s --window --unpaced run writes the same trace bytes as a 20 s headless run: the
-        window's frame read-out and its thread change nothing the guest does or the trace holds
-        (the trace times count the CPU's work, not host time)."""
+        window's frame read-out, audio drain and thread change nothing the guest does or the
+        trace holds (the trace times count the CPU's work, not host time). The window's one
+        intended write to the guest, the per-frame gun calibration (carnevil.c,
+        inject_gun_calib), is switched off for the comparison: it changes the game's calibration
+        check, which is its purpose (test_input_replay_same_trace covers it)."""
         exe = window_program()
         raw = work_path("carnevil.raw")
         d = tempfile.mkdtemp()
@@ -226,13 +229,67 @@ class WindowSdlTest(unittest.TestCase):
         self.assertEqual(r1.returncode, 0, r1.stderr[-2000:])
         r2 = subprocess.run([exe, *base, "--window", "--unpaced", "--overlay", b + "/ov",
                              "--nvram", b + "/nv", "--trace", b + "/t"], capture_output=True,
-                            text=True, timeout=1200, env=DUMMY)
+                            text=True, timeout=1200, env=dict(DUMMY, CARNEVIL_GUN_NOCALIB="1"))
         self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
         with open(a + "/t", "rb") as f:
             trace_headless = f.read()
         with open(b + "/t", "rb") as f:
             trace_window = f.read()
         self.assertEqual(trace_headless, trace_window)
+
+    def test_input_replay_same_trace(self):
+        """A windowed run with input arriving on the UI thread's own wall-clock schedule (the
+        synthetic keyboard and mouse of CARNEVIL_KB_TEST and CARNEVIL_GUN_SWEEP: coins, Start, a
+        pause and resume, aim sweeps, fire and reload), recorded with CARNEVIL_INPUT_RECORD, then
+        replayed headless with CARNEVIL_INPUT_REPLAY from the same blank files, ends the same way
+        and writes the same trace and NVRAM bytes: input reaches the game only at the per-frame
+        latch, so the recording is the whole of what the window did to the game."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        w, r = os.path.join(d, "w"), os.path.join(d, "r")
+        os.makedirs(w)
+        os.makedirs(r)
+        rec = os.path.join(d, "input.txt")
+        base = ["--disk", raw, "--seconds", "40", "--quiet"]
+        r1 = subprocess.run([exe, *base, "--window", "--unpaced", "--overlay", w + "/ov",
+                             "--nvram", w + "/nv", "--trace", w + "/t"], capture_output=True,
+                            text=True, timeout=1200,
+                            env=dict(DUMMY, CARNEVIL_KB_TEST="1", CARNEVIL_GUN_SWEEP="1",
+                                     CARNEVIL_INPUT_RECORD=rec))
+        # without a sound ROM the stand-in board may stop once a coin reaches the game (exit 3);
+        # either way the replay must end the same way
+        self.assertIn(r1.returncode, (0, 3), r1.stderr[-2000:])
+        with open(rec) as f:
+            lines = [ln for ln in f if not ln.startswith("#")]
+        self.assertGreater(len(lines), 1, "the synthetic input never reached the recording")
+        r2 = subprocess.run([exe, *base, "--overlay", r + "/ov", "--nvram", r + "/nv",
+                             "--trace", r + "/t"], capture_output=True, text=True, timeout=1200,
+                            env=dict(os.environ, CARNEVIL_INPUT_REPLAY=rec))
+        self.assertEqual(r2.returncode, r1.returncode, r2.stderr[-2000:])
+        for name in ("t", "nv"):
+            with open(os.path.join(w, name), "rb") as f:
+                recorded = f.read()
+            with open(os.path.join(r, name), "rb") as f:
+                replayed = f.read()
+            self.assertEqual(recorded, replayed, f"{name} differs between the window and replay")
+
+    def test_input_replay_refused_with_window(self):
+        """CARNEVIL_INPUT_REPLAY replays headless: given with --window it is refused, exit 2."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        rec = os.path.join(d, "input.txt")
+        with open(rec, "w") as f:
+            f.write("0 00000000 0000 00\n")
+        res = subprocess.run([exe, "--disk", raw, "--seconds", "1", "--quiet", "--window",
+                              "--overlay", d + "/ov", "--nvram", d + "/nv"],
+                             capture_output=True, text=True, timeout=600,
+                             env=dict(DUMMY, CARNEVIL_INPUT_REPLAY=rec))
+        self.assertEqual(res.returncode, 2, res.stderr[-2000:])
+        self.assertIn("CARNEVIL_INPUT_REPLAY", res.stderr)
 
     def test_window_quit(self):
         """A quit (here SIGINT, which a windowed run takes as a quit) injected while the run is

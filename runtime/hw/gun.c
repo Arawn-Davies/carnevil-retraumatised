@@ -11,11 +11,13 @@
  *
  * SPIKE (mouse light-gun, exploratory, out-of-milestone -- NOT part of any milestone, no
  * oracle): gun_set_aim() lets the UI thread inject a P1 aim position and trigger/reload. The
- * machine thread reads it in gun_read. The shared state is a single atomic word, written by
- * the UI (SDL event) thread and read by the machine thread, so there is no data race (the same
- * discipline as carnevil.c's quit flag). Until the UI sets an aim at least once the reads
- * return the measured no-input values byte for byte, so a headless run (window_none.c never
- * calls gun_set_aim) is unchanged.
+ * machine thread reads it in gun_read. The UI (SDL event) thread writes a pending atomic word;
+ * the machine thread copies it to the live state, which gun_read uses, once per frame at the
+ * retrace (gun_latch, from carnevil.c's frame hook), so the game sees an input change at the same
+ * point of its run every time: that is what lets an input recording replay exactly
+ * (CARNEVIL_INPUT_RECORD / CARNEVIL_INPUT_REPLAY; a replay sets the live state with gun_set_live).
+ * Until an aim is set at least once the reads return the measured no-input values byte for
+ * byte, so a headless run (window_none.c never calls gun_set_aim) is unchanged.
  *
  * Register encoding, reverse-engineered from the measured no-input bytes so that aim = centre
  * (0x80,0x80), trigger off reproduces them exactly (MAME seattle.cpp carnevil_gun_r form):
@@ -53,12 +55,24 @@ static const uint8_t NO_INPUT[8] = {0x00, 0x48, 0x00, 0x02, 0x00, 0x48, 0x00, 0x
 #define G_ONSCREEN (1u << 23)
 #define G_ACTIVE (1u << 24)
 
-static _Atomic uint32_t gun_state; /* 0 = never set: reads give the measured no-input values */
+static _Atomic uint32_t gun_pending; /* UI thread's latest aim, 0 = never set */
+static uint32_t gun_live;            /* machine thread only: what the game reads, 0 = no input */
 
-/* The trigger bit inside the X-high register, read once from the environment. Set by the UI
- * thread before the first store; published to the machine thread by that store's release. */
+/* The trigger bit inside the X-high register, read once from the environment, on the thread
+ * that first needs it (the UI's first aim, or the machine's first replayed one); a UI-side read
+ * is published to the machine thread by the pending store's release. */
 static unsigned trig_mask = 0x10u;
 static int cfg_read;
+
+static unsigned env_u(const char *name, unsigned dflt);
+
+static void gun_config(void)
+{
+    if (!cfg_read) {
+        trig_mask = env_u("CARNEVIL_GUN_TRIGGER_MASK", 0x10u) & 0xFFu;
+        cfg_read = 1;
+    }
+}
 
 static unsigned env_u(const char *name, unsigned dflt)
 {
@@ -79,10 +93,7 @@ void gun_set_aim(int screen_x, int screen_y, int onscreen, int trigger)
 {
     uint32_t v, xf, yf;
     int xraw, yraw;
-    if (!cfg_read) {
-        trig_mask = env_u("CARNEVIL_GUN_TRIGGER_MASK", 0x10u) & 0xFFu;
-        cfg_read = 1;
-    }
+    gun_config();
     if (screen_x < 1) screen_x = 1; else if (screen_x > 400) screen_x = 400;
     if (screen_y < 1) screen_y = 1; else if (screen_y > 256) screen_y = 256;
     xraw = screen_x * GUN_CAL_SCL_X; /* raw ADC units = screen * scale (matches the injected calib) */
@@ -98,10 +109,25 @@ void gun_set_aim(int screen_x, int screen_y, int onscreen, int trigger)
         v |= G_ONSCREEN;
     /* Release so trig_mask (set once above, before the first store) is published to the machine
      * thread's acquire-load in gun_read: a load that observes G_ACTIVE synchronises-with this. */
-    atomic_store_explicit(&gun_state, v, memory_order_release);
+    atomic_store_explicit(&gun_pending, v, memory_order_release);
     if (getenv("CARNEVIL_GUN_DEBUG"))
         fprintf(stderr, "carnevil: SPIKE GUN set screen=(%d,%d) raw=(0x%03X,0x%03X) on=%d trig=%d\n",
                 screen_x, screen_y, (unsigned)xf, (unsigned)yf, onscreen, trigger ? 1 : 0);
+}
+
+/* gun_latch: the machine thread, once per frame, takes the UI's latest aim as what the game reads
+ * from now on, and returns it (the packed word, for an input recording). */
+uint32_t gun_latch(void)
+{
+    gun_live = atomic_load_explicit(&gun_pending, memory_order_acquire);
+    return gun_live;
+}
+
+/* gun_set_live: the machine thread sets what the game reads directly (an input replay). */
+void gun_set_live(uint32_t packed)
+{
+    gun_config();
+    gun_live = packed;
 }
 
 /* Fill regs[0..7] (P1 X-low,X-high,Y-low,Y-high, P2 x4) from a packed injected state. */
@@ -130,7 +156,7 @@ uint32_t gun_read(cpu_t *c, uint32_t off, int size)
     if (size != 1 || (off & 3u))
         hw_stop(c, GUN_PHYS + off, size, 0, 0, "the gun is read with lbu at its eight word "
                 "addresses only (hardware-usage.md, \"CarnEvil gun\")");
-    v = atomic_load_explicit(&gun_state, memory_order_acquire);
+    v = gun_live;
     if (v & G_ACTIVE) {
         uint8_t regs[8];
         /* Debug: the machine thread logs each time the injected trigger/off-screen state it

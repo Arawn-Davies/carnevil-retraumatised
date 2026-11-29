@@ -395,6 +395,10 @@ void gun_write(cpu_t *c, uint32_t off, int size, uint32_t value);
 #define GUN_CAL_SCL_X 10
 #define GUN_CAL_SCL_Y 4
 void gun_set_aim(int screen_x, int screen_y, int onscreen, int trigger);
+/* machine thread, once per frame: take the UI's latest aim as the live one; returns it packed */
+uint32_t gun_latch(void);
+/* machine thread: set the live aim directly (an input replay) */
+void gun_set_live(uint32_t packed);
 
 /* --- the sound FIFO and 0x17F00000 (misc.c) --------------------------------------------- */
 
