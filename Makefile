@@ -95,7 +95,7 @@ SDL_CFLAGS := -DHAVE_WINDOW $(shell "$(SDL_CONFIG)" --cflags)
 # the carnevil link already passes -lm; drop sdl2-config's copy so ld gets no duplicate
 SDL_LIBS := $(filter-out -lm,$(shell "$(SDL_CONFIG)" --static-libs))
 endif
-UI_SRCS := $(ROOT)/runtime/ui/window.c $(ROOT)/runtime/ui/audio.c
+UI_SRCS := $(ROOT)/runtime/ui/window.c $(ROOT)/runtime/ui/audio.c $(ROOT)/runtime/ui/dither_filter.c
 else
 UI_SRCS := $(ROOT)/runtime/ui/window_none.c
 endif

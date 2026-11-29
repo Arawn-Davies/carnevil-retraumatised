@@ -22,6 +22,7 @@
 #include "ui.h"
 
 #include "../hw/hw.h" /* gun_set_aim (no SDL here, so test_no_sdl_outside_ui holds) */
+#include "dither_filter.h"
 
 /* The window's keyboard drives coins/Start through this (runtime/loader/dev_ioasic.c),
  * thread-safely (atomic). Forward-declared rather than pulling loader.h into the UI layer. */
@@ -50,6 +51,11 @@ static struct {
     uint32_t *buf; /* the latest frame, 0x00RRGGBB, buf_w by buf_h */
     int buf_w, buf_h;
     int have_frame;
+    unsigned frame_seq;        /* ui_frame counts the frames it hands over (under the lock) */
+    uint32_t *copy, *filtered; /* present()'s copy of buf and its dither-filtered version */
+    int copy_n;                /* pixels both hold */
+    unsigned shown_seq;        /* the frame_seq present() last uploaded (UI thread) */
+    int shown_dither;          /* the filter setting that upload used */
     void (*quit_fn)(void);
     int quit_sent;
     SDL_GameController *pad; /* optional DualShock-style controller, opened on connect */
@@ -222,6 +228,7 @@ void ui_frame(const uint32_t *xrgb, int width, int height)
     if (w.buf && w.buf_w == width && w.buf_h == height) {
         memcpy(w.buf, xrgb, n * sizeof *w.buf);
         w.have_frame = 1;
+        w.frame_seq++;
     }
     SDL_UnlockMutex(w.lock);
 }
@@ -407,7 +414,19 @@ static int text_w(const char *str, int s)
 
 /* --- the Esc options menu ------------------------------------------------------------------ */
 enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_CHEATS,
-       MI_FULLSCREEN, MI_QUIT, MI_COUNT };
+       MI_DITHER, MI_FULLSCREEN, MI_QUIT, MI_COUNT };
+
+/* DITHER FILTER (display only, dither_filter.c): smooth the Voodoo's ordered dither on the way
+ * to the screen. On unless CARNEVIL_DITHER_FILTER=0. UI thread only. */
+static int dither_on = -1;
+static int dither_filter_on(void)
+{
+    if (dither_on < 0) {
+        const char *s = getenv("CARNEVIL_DITHER_FILTER");
+        dither_on = !(s && s[0] == '0');
+    }
+    return dither_on;
+}
 /* The CHEATS page: BACK returns to the options; each other item toggles one UI_CHEAT_* bit. */
 enum { CI_BACK, CI_HEALTH, CI_AMMO, CI_RELOAD, CI_COUNT };
 static const unsigned CHEAT_BIT[CI_COUNT] = {0, UI_CHEAT_HEALTH, UI_CHEAT_AMMO, UI_CHEAT_RELOAD};
@@ -442,6 +461,7 @@ static void menu_item_text(int i, char *buf, size_t n)
     case MI_XHAIR:      snprintf(buf, n, "CROSSHAIR: < %s >", XHAIR_NAMES[xhair_style]); break;
     case MI_PADSPEED:   snprintf(buf, n, "PAD AIM SPEED: < %d >", pad_speed); break;
     case MI_CHEATS:     snprintf(buf, n, "CHEATS >"); break;
+    case MI_DITHER:     snprintf(buf, n, "DITHER FILTER: %s", dither_filter_on() ? "ON" : "OFF"); break;
     case MI_FULLSCREEN: snprintf(buf, n, "FULLSCREEN: %s", is_fullscreen() ? "ON" : "OFF"); break;
     default:            snprintf(buf, n, "QUIT"); break;
     }
@@ -494,18 +514,44 @@ static void draw_menu(void)
     draw_text(px + (pw - text_w("ESC / PS: BACK", s)) / 2, py + ph - lh, s, "ESC / PS: BACK");
 }
 
-/* Present the latest frame: upload it (under the lock), then draw it nearest-neighbour, whole
+/* Present the latest frame: copy it (under the lock), smooth its dither unless the filter is
+ * off (outside the lock, so the machine thread's ui_frame never waits on it), upload it, then
+ * draw it nearest-neighbour, whole
  * factor, into the largest 4:3 rectangle that fits the window, centred on black, and overlay our
  * reticle (and a paused hint). */
 static void present(void)
 {
-    int ow = 0, oh = 0, bw, bh, have, unit;
+    int ow = 0, oh = 0, bw, bh, have, unit, fresh;
     SDL_Rect dst;
     SDL_LockMutex(w.lock);
     have = w.have_frame;
     bw = w.buf_w;
     bh = w.buf_h;
-    if (have) {
+    /* only a new frame (or a changed filter setting) is copied, filtered and uploaded; between
+     * frames the loop just redraws the texture it has, with the overlays */
+    fresh = have && (w.frame_seq != w.shown_seq || dither_filter_on() != w.shown_dither ||
+                     !w.tex || w.tex_w != bw || w.tex_h != bh);
+    w.shown_seq = w.frame_seq;
+    if (fresh && w.copy_n != bw * bh) {
+        uint32_t *c = realloc(w.copy, (size_t)bw * (size_t)bh * sizeof *c);
+        uint32_t *f = c ? realloc(w.filtered, (size_t)bw * (size_t)bh * sizeof *f) : NULL;
+        if (c)
+            w.copy = c;
+        if (f)
+            w.filtered = f;
+        w.copy_n = (c && f) ? bw * bh : 0;
+    }
+    if (fresh && w.copy_n == bw * bh)
+        memcpy(w.copy, w.buf, (size_t)bw * (size_t)bh * sizeof *w.copy);
+    SDL_UnlockMutex(w.lock);
+
+    if (fresh && w.copy_n == bw * bh) {
+        const uint32_t *pix = w.copy;
+        w.shown_dither = dither_filter_on();
+        if (w.shown_dither) {
+            dither_filter(w.copy, w.filtered, bw, bh);
+            pix = w.filtered;
+        }
         if (!w.tex || w.tex_w != bw || w.tex_h != bh) {
             if (w.tex)
                 SDL_DestroyTexture(w.tex);
@@ -518,9 +564,8 @@ static void present(void)
             }
         }
         if (w.tex)
-            SDL_UpdateTexture(w.tex, NULL, w.buf, bw * (int)sizeof *w.buf);
+            SDL_UpdateTexture(w.tex, NULL, pix, bw * (int)sizeof *pix);
     }
-    SDL_UnlockMutex(w.lock);
 
     SDL_SetRenderDrawColor(w.ren, 0, 0, 0, 255);
     SDL_RenderClear(w.ren);
@@ -983,6 +1028,7 @@ static void menu_change(int dir)
             pad_speed = 1;
         pad_speed = pad_speed < 1 ? 1 : (pad_speed > 10 ? 10 : pad_speed);
         break;
+    case MI_DITHER: dither_on = !dither_filter_on(); break;
     case MI_FULLSCREEN:
         if (w.win)
             SDL_SetWindowFullscreen(w.win, is_fullscreen() ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
