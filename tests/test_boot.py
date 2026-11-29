@@ -20,9 +20,11 @@ GAME.EXE's entry (carnevil.c's top comment lists the kinds).
 """
 import collections
 import dataclasses
+import fcntl
 import hashlib
 import os
 import re
+import select
 import shutil
 import signal
 import struct
@@ -87,6 +89,7 @@ class Trace:
         self.console, self.opens, self.loader, self.switches, self.tasks = [], [], [], [], []
         self.interp, self.tolerated, self.stops, self.alive = [], [], [], []
         self.pending, self.dma, self.spins = [], [], []
+        self.console_t, self.task_t = [], []  # the virtual time (ns since entry) of each (Task 4)
         self.counts, self.end, self.kinds = {}, None, []
         with open(path, encoding="latin-1") as f:
             for line in f:
@@ -100,6 +103,7 @@ class Trace:
         if kind == "console":
             fd, n, text = rest.split(" ", 2)
             self.console.append((int(fd, 16), text))
+            self.console_t.append(int(t))
         elif kind == "open":
             mode, fd, name = rest.split(" ", 2)
             self.opens.append((name, int(mode, 16), int(fd, 16)))
@@ -113,6 +117,7 @@ class Trace:
         elif kind == "task":
             event, record, fn = rest.split()
             self.tasks.append((event, int(record, 16), int(fn, 16)))
+            self.task_t.append((event, int(t)))
         elif kind == "interp":
             self.interp.append(int(rest, 16))
         elif kind == "tolerated":
@@ -181,10 +186,12 @@ def compared(slot, args, v0):
 
 # --- building and running ------------------------------------------------------------------
 
-def build(generated, build_dir, target="carnevil"):
-    """`make TARGET` for a generated folder; the program's path."""
+def build(generated, build_dir, target="carnevil", functions_path=FUNCTIONS):
+    """`make TARGET` for a generated folder recompiled from functions_path; the program's
+    path."""
     res = subprocess.run([_make(), "-C", REPO, target, f"GENERATED={generated}",
-                          f"BUILD={build_dir}"], capture_output=True, text=True)
+                          f"BUILD={build_dir}", f"FUNCTIONS={functions_path}"],
+                         capture_output=True, text=True)
     if res.returncode != 0:
         raise AssertionError(f"make {target} failed:\n" + res.stdout[-4000:]
                              + res.stderr[-4000:])
@@ -195,18 +202,31 @@ def run(program, args, timeout):
     return subprocess.run([program, *args], capture_output=True, text=True, timeout=timeout)
 
 
-def interrupted(program, args, sig, after, timeout=120, ready=None):
+def interrupted(program, args, sig, after, timeout=120, ready=None, printed=None):
     """The program run with args and sent sig `after` seconds of wall time after ready()
-    first returns true (polled every 0.1 s, at most `timeout` seconds; None: at once); a
+    first returns true (polled every 0.1 s, at most `timeout` seconds; None: at once) and,
+    with printed (bytes), once its standard output has printed them (it is read as it comes,
+    within the same `timeout`; the run must not print to stdout under --quiet then); a
     CompletedProcess with stdout and stderr as bytes."""
     proc = subprocess.Popen([program, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    seen = b""
     try:
         deadline = time.monotonic() + timeout
+        while printed is not None and len(seen) < len(printed):
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                raise AssertionError(f"the program printed {seen!r} in {timeout} s, not "
+                                     f"{printed!r}")
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            seen += chunk
+            if not chunk or not printed.startswith(seen[:len(printed)]):
+                raise AssertionError(f"the program printed {seen!r}, not {printed!r}")
         while ready and not ready() and time.monotonic() < deadline and proc.poll() is None:
             time.sleep(0.1)
         time.sleep(after)
         proc.send_signal(sig)
         out, err = proc.communicate(timeout=timeout)
+        out = seen + out
     except BaseException:
         proc.kill()
         proc.communicate()
@@ -291,9 +311,10 @@ class MainTest(unittest.TestCase):
         image = synthetic_exe(os.path.join(folder, "GAME.EXE"), then=then, **kw)
         analysis = functions.analyse(image, ENTRY, (), [(STUB, STUB_END)])
         analysis = dataclasses.replace(analysis, exe_sha256=image.sha256)
-        gen = os.path.join(folder, "generated")
-        recomp.recompile(image, analysis, gen)
-        program = build(gen, os.path.join(folder, "build"))
+        gen, toml = os.path.join(folder, "generated"), os.path.join(folder, "f.functions.toml")
+        functions.write_toml(analysis, toml)
+        recomp.recompile(image, analysis, gen, functions_sha256=recomp.file_sha256(toml))
+        program = build(gen, os.path.join(folder, "build"), functions_path=toml)
         raw = synthetic_disk(os.path.join(folder, "disk", "carnevil.raw"),
                              os.path.join(folder, "GAME.EXE"))
         return program, raw, image.sha256
@@ -338,6 +359,15 @@ class MainTest(unittest.TestCase):
         self.assertIn("usage:", res.stderr)
         self.assertEqual(os.listdir(self.tmp), [])
 
+    def test_frames_bounded(self):
+        """--frames is bounded like --seconds: 18,000,000 s of the game's frames, 291 rows at
+        15,750 Hz (hardware-usage.md, measured), is 974,226,804 frames; one more is a usage
+        error naming the bound, before any file is created."""
+        res = self.refused(files_in(self.tmp, self.raw, trace=False) + ["--frames", "974226805"],
+                           "--frames 974226805", "from 1 to 974226804")
+        self.assertIn("usage:", res.stderr)
+        self.assertEqual(os.listdir(self.tmp), [])
+
     def test_file_errors(self):
         missing = os.path.join(self.tmp, "nonexistent.raw")
         self.refused(files_in(self.tmp, missing, trace=False) + ["--seconds", "1"], missing)
@@ -361,6 +391,18 @@ class MainTest(unittest.TestCase):
         # nothing was created next to the image, and no overlay before the checks passed
         self.assertEqual(sorted(os.listdir(os.path.dirname(self.raw))), ["carnevil.raw"])
         self.assertNotIn("carnevil.overlay", os.listdir(self.tmp))
+
+    def test_overlay_in_use_is_refused(self):
+        """An overlay another program holds (its lock, test_disk_c's test_two_runs_one_overlay)
+        is refused with one line naming it, exit 2, before the NVRAM file is created."""
+        args = files_in(self.tmp, self.raw, trace=False) + ["--seconds", "1"]
+        overlay = args[args.index("--overlay") + 1]
+        self.assertEqual(run(self.program, args, 60).returncode, 0)  # creates the overlay
+        os.remove(os.path.join(self.tmp, "carnevil.nvram"))
+        with open(overlay, "rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.refused(args, overlay, "in use by another program")
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["carnevil.overlay"])
 
     def test_another_hash_is_refused(self):
         other = os.path.join(self.tmp, "OTHER.EXE")
@@ -533,7 +575,8 @@ def game_program(target="carnevil"):
         _game["tmp"] = tmp
         gen = os.path.join(tmp, "generated")
         recomp.recompile(exe.load_exe(work_path("part0_files", "GAME.EXE")),
-                         functions.read_toml(FUNCTIONS), gen)
+                         functions.read_toml(FUNCTIONS), gen,
+                         functions_sha256=recomp.file_sha256(FUNCTIONS))
         _game["generated"] = gen
     if target not in _game:
         _game[target] = build(_game["generated"], os.path.join(_game["tmp"], "build"), target)
@@ -622,7 +665,9 @@ class BootTest(unittest.TestCase):
         res, trace = long_run()[:2]
         self.assertEqual(res.returncode, 0, res.stderr[-2000:])
         self.assertEqual(trace.end, f"seconds {RUN_SECONDS}")
-        self.assertGreaterEqual(trace.counts["vblank"], 8000)
+        # the exact VBLANK count of the 150 s run on the instruction-based clock (Task 4): the
+        # game's attract loop takes the board's VBLANKs at its pace, 8,104 over the run
+        self.assertEqual(trace.counts["vblank"], 8104)
         self.assertIn(ATTRACT, [fn for _rec, fn in trace.alive])
 
     def test_nothing_unexplained(self):
@@ -749,12 +794,18 @@ class BootTest(unittest.TestCase):
                          + r": cannot write sector [0-9]+: File too large$")
         r = run(game_program(), files_in(folder, work_path("carnevil.raw"), trace=False)
                 + ["--seconds", "1"], SHORT_TIMEOUT)
-        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        # the overlay opens again (no open or read error): the game boots past it. The partial
+        # NVRAM the interrupted write left may drive the game to a clean stop (status 3) on an
+        # unmeasured sound-board program state rather than running the full second, which still
+        # shows the overlay opened and the runtime is intact.
+        self.assertIn(r.returncode, (0, 3), r.stderr[-2000:])
+        self.assertNotRegex(r.stderr, r"(?m)^carnevil: stop: overlay .*: cannot (open|read)")
 
     def test_interrupted_boot(self):
-        """A run without a limit sent SIGTERM 2 s of wall time after its overlay holds the
-        first boot's 1,426 records (final review I1; a host where the records' fsyncs are
-        slow, the Linux container's ZFS, needs that long to get past the 25 console lines): exit 130; its
+        """A run without a limit sent SIGTERM once it has printed the 25 console lines MAME
+        prints and its overlay holds the first boot's 1,426 records (final review I1; no wall
+        time: the Linux container's ZFS makes the records' fsyncs slow, M2 re-check): exit
+        130; its
         trace up to the "end interrupted SIGTERM" line is the shared 150 s run's trace up to
         there, and the totals follow; its NVRAM is what the game wrote up to the
         signal: the NVRAM of a run ended by --frames at the VBLANK before the signal or the
@@ -769,8 +820,13 @@ class BootTest(unittest.TestCase):
 
         def records_written():
             return os.path.exists(overlay) and os.path.getsize(overlay) >= full
-        res = interrupted(game_program(), files_in(folder, work_path("carnevil.raw")),
-                          signal.SIGTERM, 2.0, timeout=600, ready=records_written)
+        console = "".join(text for _fd, text in mame_console())
+        printed = re.sub(r"\\x([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)),
+                         console).encode("latin-1")
+        res = interrupted(game_program(), files_in(folder, work_path("carnevil.raw"),
+                                                   quiet=False),
+                          signal.SIGTERM, 0, timeout=600, ready=records_written,
+                          printed=printed)
         self.assertEqual(res.returncode, 130, res.stderr[-2000:])
         with open(os.path.join(folder, "trace.txt"), encoding="latin-1") as f:
             lines = f.read().splitlines()

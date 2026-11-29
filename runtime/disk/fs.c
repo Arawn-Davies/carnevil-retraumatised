@@ -31,9 +31,11 @@
  * A handle keeps the length it saw, so two handles on one file do not see each other's
  * growth. Handles opened before img_open are closed by it (fs_unmount).
  */
+#include <stdlib.h>
 #include <string.h>
 
 #include "disk.h"
+#include "le.h"
 
 #define FS_PARTITION 1
 #define HOME_SECTOR 2u
@@ -81,21 +83,12 @@ static struct handle handles[FS_HANDLES];
 static uint8_t dirbuf[BLOCK], databuf[BLOCK];
 static uint8_t seen[(MAX_BLOCKS + 7) / 8]; /* one bit per block, for the walks that check */
 
-static uint32_t get32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
 
-static void put32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)(v >> 16);
-    p[3] = (uint8_t)(v >> 24);
-}
+static void scache_reset(void);
 
 void fs_unmount(void)
 {
+    scache_reset();
     fs.mounted = 0;
     memset(handles, 0, sizeof handles);
 }
@@ -108,7 +101,7 @@ static int mount(void)
     if (img_partition(FS_PARTITION, &start, &count) != 0 || count < BASE_SECTOR + 4 * SPB)
         return -1;
     uint8_t home[IMG_SECTOR];
-    if (img_read(start + HOME_SECTOR, home, 1) != 0 || get32(home) != HOME_MAGIC)
+    if (img_read(start + HOME_SECTOR, home, 1) != 0 || le32(home) != HOME_MAGIC)
         return -1;
     if (img_read(start + FAT_SECTOR, fs.fat, FAT_SECTORS) != 0)
         return -1;
@@ -134,14 +127,13 @@ static uint32_t fat_get(uint32_t b)
     if (!data_block(b))
         return END;
     uint32_t at = 2 * (b - FIRST_BLOCK);
-    return (uint32_t)fs.fat[at] | (uint32_t)fs.fat[at + 1] << 8;
+    return le16(fs.fat + at);
 }
 
 static void fat_set(uint32_t b, uint32_t v)
 {
     uint32_t at = 2 * (b - FIRST_BLOCK);
-    fs.fat[at] = (uint8_t)v;
-    fs.fat[at + 1] = (uint8_t)(v >> 8);
+    put_le16(fs.fat + at, (uint16_t)v);
     fs.dirty[at / IMG_SECTOR] = 1;
 }
 
@@ -196,9 +188,90 @@ static uint32_t chain_valid(uint32_t first, uint32_t want)
     return n;
 }
 
+/* The loader's sector cache, for timing only (loader-services.md section 4, "Caches the game
+ * could observe"): 4 lines of 256 sectors (128 KB) aligned to 256-sector boundaries of the
+ * absolute LBA, LRU by counters (0x80007538); every partition read goes through it and a miss
+ * reads the whole line from the IDE. The data comes from the image either way -- this only
+ * counts the line misses a read causes, which the read slot turns into IDE time (slots.c). */
+#define SCACHE_LINES 4u
+#define SCACHE_SECTORS 256u
+static struct { uint32_t line[SCACHE_LINES], age[SCACHE_LINES], clock, misses; int valid[SCACHE_LINES]; } sc;
+/* only a file's data reads go through the sector cache here: the loader keeps directory and
+ * partial blocks in its 4 KB block cache (0x800079F8), so an open's directory scan does not
+ * evict the data lines (loader-services.md section 4) */
+static int scache_data;
+
+static void scache_touch(uint32_t lba, uint32_t count)
+{
+    for (uint32_t s = lba / SCACHE_SECTORS; s <= (lba + count - 1) / SCACHE_SECTORS; s++) {
+        uint32_t i, victim = 0;
+        for (i = 0; i < SCACHE_LINES; i++)
+            if (sc.valid[i] && sc.line[i] == s)
+                break;
+        if (i == SCACHE_LINES) { /* miss: fill the least recently used (or an empty) line */
+            for (i = 0; i < SCACHE_LINES; i++) {
+                if (!sc.valid[i]) { victim = i; break; }
+                if (sc.age[i] < sc.age[victim])
+                    victim = i;
+            }
+            i = victim;
+            sc.valid[i] = 1;
+            sc.line[i] = s;
+            sc.misses++;
+        }
+        sc.age[i] = ++sc.clock;
+    }
+}
+
+static void scache_reset(void)
+{
+    memset(&sc, 0, sizeof sc);
+}
+
+uint32_t fs_take_cache_misses(void)
+{
+    uint32_t m = sc.misses;
+    sc.misses = 0;
+    return m;
+}
+
 static int read_block(uint32_t b, uint8_t *buf)
 {
-    return data_block(b) ? img_read(fs.start + BASE_SECTOR + b * SPB, buf, SPB) : -1;
+    if (!data_block(b))
+        return -1;
+    if (scache_data) {
+        scache_touch(fs.start + BASE_SECTOR + b * SPB, SPB);
+    } else {
+        /* a directory block: through the loader's block cache first; a miss there fills
+         * through the sector cache (every partition read does). Its size is not documented;
+         * 32 4 KB blocks holds the directory, which with the line cost below reproduces both
+         * MAME's boot timing and its Umlaut-spiral load (slots.c). CARNEVIL_BCACHE_BLOCKS
+         * overrides it. */
+        static int nb = -1;
+        static uint32_t blk[64], bage[64], bclock;
+        static int bval[64];
+        int i, v = 0;
+        if (nb < 0) {
+            const char *e = getenv("CARNEVIL_BCACHE_BLOCKS");
+            nb = e ? atoi(e) : 32;
+            if (nb < 0) nb = 0;
+            if (nb > 64) nb = 64;
+        }
+        for (i = 0; i < nb; i++)
+            if (bval[i] && blk[i] == b)
+                break;
+        if (i < nb) {
+            bage[i] = ++bclock;
+        } else {
+            for (i = 0; i < nb; i++) {
+                if (!bval[i]) { v = i; break; }
+                if (bage[i] < bage[v]) v = i;
+            }
+            if (nb) { bval[v] = 1; blk[v] = b; bage[v] = ++bclock; }
+            scache_touch(fs.start + BASE_SECTOR + b * SPB, SPB);
+        }
+    }
+    return img_read(fs.start + BASE_SECTOR + b * SPB, buf, SPB);
 }
 
 static int write_block(uint32_t b, const uint8_t *buf)
@@ -274,7 +347,7 @@ static int dir_scan(const char *key, struct where *found, struct where *free_slo
                 *found = (struct where){b, s};
         }
         *last = b;
-        uint32_t next = get32(dirbuf + DIR_LINK);
+        uint32_t next = le32(dirbuf + DIR_LINK);
         if (next == 0)
             return 0;
         b = next;
@@ -303,9 +376,9 @@ static int entry_update(const struct handle *f)
     if (read_block(f->dir_block, dirbuf) != 0)
         return -1;
     uint8_t *e = dirbuf + f->slot * DIR_ENTRY;
-    put32(e + 12, f->length);
-    put32(e + 16, FS_DATE << 16 | FS_TIME);
-    put32(e + 20, f->first);
+    put_le32(e + 12, f->length);
+    put_le32(e + 16, FS_DATE << 16 | FS_TIME);
+    put_le32(e + 20, f->first);
     return write_block(f->dir_block, dirbuf);
 }
 
@@ -329,7 +402,7 @@ static int create(const char *key, struct where *at)
         memset(dirbuf, 0, BLOCK);
         if (write_block(b, dirbuf) != 0 || fat_sync() != 0 || read_block(last, dirbuf) != 0)
             return -1;
-        put32(dirbuf + DIR_LINK, b);
+        put_le32(dirbuf + DIR_LINK, b);
         if (write_block(last, dirbuf) != 0)
             return -1;
         *at = (struct where){b, 0};
@@ -339,7 +412,7 @@ static int create(const char *key, struct where *at)
     uint8_t *e = dirbuf + at->slot * DIR_ENTRY;
     memset(e, 0, DIR_ENTRY);
     store_key(e, key);
-    put32(e + 16, FS_DATE << 16 | FS_TIME);
+    put_le32(e + 16, FS_DATE << 16 | FS_TIME);
     return write_block(at->block, dirbuf) == 0 && fat_sync() == 0 ? 0 : -1;
 }
 
@@ -351,8 +424,8 @@ int fs_find(const char *name, struct fs_stat *st)
     if (find(name, &w) != 0 || read_block(w.block, dirbuf) != 0)
         return -1;
     const uint8_t *e = dirbuf + w.slot * DIR_ENTRY;
-    uint32_t dt = get32(e + 16);
-    st->size = get32(e + 12) * 4;
+    uint32_t dt = le32(e + 16);
+    st->size = le32(e + 12) * 4;
     st->attr = 0;
     st->time = (uint16_t)dt;
     st->date = (uint16_t)(dt >> 16);
@@ -389,7 +462,7 @@ int fs_open(const char *name, int mode)
     if (read_block(w.block, dirbuf) != 0)
         return -1;
     const uint8_t *e = dirbuf + w.slot * DIR_ENTRY;
-    struct handle f = {1, flags[mode], w.block, w.slot, get32(e + 20), get32(e + 12), 0, 0, 0,
+    struct handle f = {1, flags[mode], w.block, w.slot, le32(e + 20), le32(e + 12), 0, 0, 0,
                        0};
     if (f.length > MAX_WORDS)
         return -1;
@@ -433,7 +506,7 @@ static uint32_t walk(struct handle *f, uint32_t index)
     return b;
 }
 
-int fs_read(int h, void *buf, uint32_t n)
+static int fs_read_data(int h, void *buf, uint32_t n)
 {
     struct handle *f = handle(h);
     if (!f || !(f->mode & 1))
@@ -552,6 +625,15 @@ int fs_write(int h, const void *buf, uint32_t n)
     return ok ? (int)n : -1;
 }
 
+int fs_read(int h, void *buf, uint32_t n)
+{
+    int r;
+    scache_data = 1;
+    r = fs_read_data(h, buf, n);
+    scache_data = 0;
+    return r;
+}
+
 long fs_seek_words(int h, long off_bytes, int whence)
 {
     struct handle *f = handle(h);
@@ -585,7 +667,7 @@ int fs_unlink(const char *name)
     if (read_block(w.block, dirbuf) != 0)
         return -1;
     uint8_t *e = dirbuf + w.slot * DIR_ENTRY;
-    uint32_t first = get32(e + 20);
+    uint32_t first = le32(e + 20);
     /* Freeing (final review I5 a): the entry first, then the chain table; a kill between
      * leaks the file's blocks, and no entry is left reaching free ones. */
     memset(e, 0, 4);

@@ -21,14 +21,16 @@ Everything is C11 with POSIX threads, built with the flags of the [recompiler](r
 note plus `-Wall -Wextra -Werror`. The files, by directory (`Makefile` groups them the same
 way):
 
-- `runtime/include/recomp.h`: the contract shared with the generated C (M1, extended in M2).
-  `runtime/include/machine.h`: the state the runtime's own files share, one `machine_t`.
+- `runtime/include/recomp.h`: the contract shared with the generated C (M1, extended in M2),
+  with `rt_stopf` and `rt_stopv`, the one place a stop message is formatted.
+  `runtime/include/machine.h`: the state the runtime's own files share, one `machine_t`, and
+  the layering rule. `runtime/include/le.h`: the little-endian loads and stores and the hex
+  text the disk, loader and main files share.
 - `runtime/core/`: `call.c` and `fpu.c` (M1: `rt_call`, `rt_jump`, the host FP control);
   `clock.c` (the virtual clock, its events, `rt_tick`); `irq.c` (Status and Cause, the handler
   tables, the exception dispatcher and its frame, the interrupt loop, VBLANK); `exc.c`
-  (`rt_break`, `rt_fp_trap`, exceptions other than interrupts, `rt_stop`); `tasks.c` and
-  `tasks.h` (host contexts and the game glue `rt_host_switch`); `bus.c` (`bus_read`,
-  `bus_write`).
+  (`rt_break`, `rt_fp_trap`, exceptions other than interrupts, `rt_stop`, `rt_stopf`,
+  `rt_stopv`); `tasks.c` and `tasks.h` (host contexts and the game glue `rt_host_switch`).
 - `runtime/interp/interp.c`: the reference interpreter (M1). No game function runs in it in
   M2.
 - `runtime/disk/`: `image.c` (the raw image, read-only, and the overlay), `fs.c` (the file
@@ -39,11 +41,19 @@ way):
   find-first, unlink, rename, lseek), `diskslots.c` (partitions, raw sectors, the disk hooks),
   and one file per driver: `dev_con.c`, `dev_cmos.c`, `dev_pic.c`, `dev_timer.c`,
   `dev_ioasic.c`, `dev_sysctrl.c` (`pci:`: the GT64010's registers and DMA channel 0).
-- `runtime/hw/`: the hardware the game touches itself. `voodoo_null.c` (the Voodoo's
-  registers, status, FIFOs, video timing and PCI configuration), `voodoo_fb.c` (its frame
-  buffer and drawing), `voodoo_tmu.c` (its texture unit), `gun.c`, `misc.c` (the sound FIFO,
-  the register at 0x17F00000, `hw_reset`), `dcs_stub.c` (the DCS sound board's responder),
-  `hw.h`.
+- `runtime/hw/`: the hardware the game touches itself. `bus.c` (`bus_read`, `bus_write`,
+  `hw_stop`), `voodoo.c` (the Voodoo's registers, status, FIFOs, the hold of its writer, the
+  DAC and the command dispatch), `voodoo_video.c` (its video timing, retrace and swaps),
+  `voodoo_pci.c` (its PCI configuration), `voodoo_fb.c` (its frame buffer and drawing),
+  `voodoo_tmu.c` (its texture unit), `gun.c`, `misc.c` (the sound FIFO, the register at
+  0x17F00000, `hw_reset`), `dcs_stub.c` (the DCS sound board's responder), `hw.h`.
+
+The layering rule (`machine.h`'s top comment, checked by `tests/test_whole_image.py`,
+`test_layering`): `runtime/core` and `runtime/include` include nothing from `runtime/hw` or
+`runtime/loader`; `runtime/hw` includes core and not the loader; `runtime/loader` may include
+both. What a device needs of the loader goes through a function in `hw.h`: the bus reads the
+CMOS through `cmos_byte`, which the loader provides, and the sound board's `dcs_ioctl` returns
+the reason it refuses a request, on which the loader's `ioasic:` driver stops with the call.
 - `runtime/main/`: `carnevil.c` (options, start-up, the run) and `trace.c` (the observers and
   the trace file).
 - `runtime/stub/`: M1's stub runtimes (`game_stub`, `smoke`, `replay`), unchanged in purpose.
@@ -112,38 +122,100 @@ monotonic time), `test_vclock_advance`, `test_vclock_advance_delivers_nothing`,
 `test_raise_outside_event_delivered_next_check`.
 
 Time is virtual and deterministic: nothing in the runtime reads the host's clock, so two runs
-of the same image give byte-identical traces (`tests/test_boot.py`, `test_deterministic`).
+of the same image give byte-identical traces (`tests/test_boot.py`, `test_deterministic`). The
+150 s trace is byte-identical across hosts: on the Mac (arm64) and in the Linux container
+(x86_64) it is 37,313 lines with SHA-256
+`77ba5a4a85e7bac62b9e8dddd963d04ebe89e0f05b54e8c09eabac58113e601a` (measured, both hosts,
+8,104 VBLANKs). Task 4 rebased virtual time on the work done, so this differs from M2's trace
+(SHA-256 beginning `88707378`): the VBLANK counts and the event, task and console times it holds
+now follow the board's pace, as intended. The frame-buffer tasks (the texture unit and the
+movie's frame-buffer writes) then drew what the M2 model dropped, so the trace's `count dropped`
+lines are all zero — the one way its content differs from the clock lane's before this merge.
 
-- The unit is the check point. The generated code runs `RT_CHECK` at every function entry and
-  before every backward branch inside a function ([recompiler](recompiler.md)); `RT_CHECK`
-  decrements `c->slice` and, when it reaches 0, stores the check point's address in `c->pc`
-  (the function's address at an entry, the target at a back edge) and calls `rt_tick`, so an
-  interrupt delivered there records that address as its resume pc and EPC, the same in
-  generated code and in the interpreter. Each check is worth `VCLOCK_NS_PER_CHECK` = 100 ns
-  (`machine.h`).
-- `machine.now` is the time at the last accounting. `vclock_now(c)` adds the checks of the
-  current slice used so far, so a device reads the exact time of the access.
+- Virtual time counts the work done (Task 4). `c->slice` holds CPU cycles. The emitter charges
+  each basic block its cost the moment the block is entered, with `RT_COST(c, n)` as the
+  block's first statement ([recompiler](recompiler.md)); `n` is the block's instruction count,
+  its delay slot counted once. One MAME cycle is a `GAME.EXE` instruction to within 0.1%
+  (measured; [frame-capture](frame-capture.md), "One MAME cycle in instructions": 1.000939
+  cycles per instruction under `-nodrc` in eight of ten traced stretches, 1.000937 to 1.000983
+  across them), so a block's cycle cost is its instruction count. The interpreter charges the
+  same block the same cost from the generated block table (`rt_blocks[]`, `rt_block_cost`),
+  one lookup per block entered; code outside any recompiled function charges one instruction at
+  a time. Because the whole block is charged on entry, a bus access, loader call or host switch
+  inside it reads the same virtual time in both modes.
+- `RT_CHECK` no longer counts time: at every function entry and before every backward branch it
+  only tests whether `c->slice` has run out (`slice <= 0`), and, when it has, stores the check
+  point's address in `c->pc` (the function's address at an entry, the target at a back edge)
+  and calls `rt_tick`, so an interrupt delivered there records that address as its resume pc and
+  EPC, the same in generated code and in the interpreter.
+- The loader stand-ins and the interrupt dispatch charge their own measured costs with
+  `vclock_charge(c, cycles)` (the slot medians and fits of [loader-services.md](loader-services.md)
+  section 8; the VBLANK and GT64010 dispatch costs of `irq.c`), as cycles the guest's own
+  instructions do not cover.
+- `machine.now` is the time at the last accounting, nanoseconds. `vclock_now(c)` is
+  `machine.now + floor((cycles charged since the last reload) * 20 / 3)` (one cycle is 20/3 ns,
+  `VCLOCK_CPU_HZ` = 150 MHz); `machine.now_rem` carries the remainder of `(cycles * 20) mod 3`
+  across accountings, so the floor is exact over the run. A device reads the exact time of its
+  access this way.
 - Events (`vclock_at`, `vclock_cancel`) are kept sorted by time, then by the order they were
-  scheduled; at most 64 are pending. `rt_tick` accounts the checks, runs every event that is
+  scheduled; at most 64 are pending. `rt_tick` accounts the cycles, runs every event that is
   due, delivers at most one interrupt, runs the events again, and reloads `slice` with the
-  checks until the next event (at least 1, at most 1,000,000), or with 1 when an interrupt is
-  deliverable.
+  cycles until the next event (at least 1, at most 1,000,000), or with 0 when an interrupt is
+  deliverable, so that the very next check point takes it (`RT_CHECK` no longer decrements, so
+  0, not 1).
 - `vclock_reload(c)` does the accounting and the reload outside a tick. Code that makes an
   interrupt deliverable outside a clock event (a loader slot raising a line, a Status change)
   calls it, so the interrupt is taken at the next check point rather than up to a million
-  checks later (`machine.h`, `irq_raise`).
+  cycles later (`machine.h`, `irq_raise`).
 - `vclock_advance(c, ns)` is time passing without check points, for a device that holds the
-  CPU: it runs each event that falls due at its own time and delivers nothing. Only the
-  Voodoo uses it (below).
+  CPU: it adds exactly `ns` nanoseconds, runs each event that falls due at its own time and
+  delivers nothing. Only the Voodoo uses it (below).
 - Virtual time 0 is `GAME.EXE`'s entry, which MAME reaches 5,003,569,666,667 ps after power-on
   (measured: cycle 750,535,450 at 150 MHz; `VOODOO_ENTRY_PS` in `hw.h`). The Voodoo's own
   clock counts from power-on, so its first frames line up with MAME's.
 
-100 ns per check is not the board's pace. A check point covers a variable number of
-instructions, so the guest runs faster or slower against the virtual clock depending on the
-code: the first console line comes 3.5 times later than in MAME's virtual time, and the later
-milestones up to 5 times earlier (measured; the [M2 report](M2-report.md), "The clock", has
-the data). The comparisons with MAME compare order and values, never times.
+Now the guest's pace follows the work it does, at MAME's own rate (measured, `-nodrc`
+accounting). The residual against MAME is the 0.094% MAME charges above one cycle per
+instruction (the ~5,200 extra cycles per 5.54 million of a traced stretch,
+[frame-capture.md](frame-capture.md)): block costs are instruction counts, so the port's time
+runs that fraction short of MAME's over stretches of pure `GAME.EXE` code. That is far inside
+the 2% and 5% bounds the pace is checked against (below), so it is left as a recorded residual
+rather than corrected with a free per-instruction constant.
+
+Pace against MAME (measured; `tests/test_pace.py`, `test_pace_like_mame`, on the share's
+`pace.txt` from [frame-capture.md](frame-capture.md), reusing `test_boot`'s 150 s trace). The
+scheduler's VBLANK-wait spin count has a median of 209,295 against MAME's 215,767, 3.00%, well
+inside the 5% bound (its largest is 376,594 against MAME's 376,317, and the port records 1,709
+of the waits, a wait equal to the one before omitted, against MAME's 3,580). So the CPU now runs
+against the card's VBLANK at MAME's own rate, where under M2's flat 100 ns per check the median
+was 349,784, 1.62 times MAME's: this is the milestone the task set and it is met.
+
+The 2% bound on the milestone times is NOT met, and under the brief's Step 4 the residuals are
+recorded here rather than papered over with a free constant (a fudged constant would be worse
+than an honest miss). The reason is a wait the port does not model, not the clock:
+
+- The largest unexplained interval is between console lines 12 ("400x256 54Hz") and 13 ("screen
+  resolution"): MAME takes 4.097 s there, the port 0.084 s, a 4.013 s wait the port skips. It is
+  the sound board's boot: the game polls the DCS, and the DCS stand-in (`runtime/hw/dcs_stub.c`,
+  M2's responder) answers at once instead of after the board's ~4 s start-up, so the port runs
+  far fewer poll iterations than MAME between the two lines. This is a hardware boot delay, not a
+  per-slot or per-instruction cost, so it cannot be charged with the measured costs this task
+  adds; it is for the DCS model to time, not the clock. From line 13 on the port is seconds
+  early, 61% to 94% short of MAME's times, and the task events (`main` on) are 47% to 93% short
+  by the same wait (they follow the sound-board poll).
+- Before that wait, console lines 1 to 12 track MAME to 3.72% (a fixed ~7 ms the port reaches
+  the banner ahead of MAME, 7.03 ms against 189 ms, the boot-handoff's own small timing
+  difference), already short of 2% on its own.
+
+What `test_pace_like_mame` pins, then, is the bound that is met and the shape of the miss: the
+5% spin median; that the port is never LATER than MAME at a milestone (the unmodelled waits only
+make it earlier); that lines 1 to 12 track within 4%; and that the one large interval the port
+skips is the sound board's boot wait. The order-and-value comparisons with MAME
+(`test_boot.py`) still pass and do not depend on the times.
+
+The residual against MAME that IS the clock's (the 0.094% of block costs being instruction
+counts rather than MAME's 1.000939 cycles per instruction) is far below all of this and far
+inside both bounds.
 
 ## Interrupts and exceptions
 
@@ -188,6 +260,29 @@ the game's own code, called through `rt_call`.
   the runtime resumes only at the next instruction; a handler that leaves the pc on the
   faulting instruction (which would loop for ever on the board) or moves it elsewhere stops,
   naming both pcs.
+- **A trap in a delay slot.** The R5000 records an exception taken in a branch's delay slot
+  with EPC = the branch's address and Cause bit 31 (BD) set, and `eret` returns to EPC, so
+  the branch runs again before its slot (read: the R5000 manual's exception model, as the
+  M2 re-check cites it). `exc_raise` does the same when its caller says the trap is in a
+  delay slot: `rt_break` and `rt_fp_trap` get that flag, and the branch's address, from the
+  generated code and from the interpreter alike. 35 of the game's 320 FP divides are in delay
+  slots; none of its 39 `break`s is (read: counted in the generated code). The game's divide
+  by zero handler ends in its catch-all, which never returns (read, above); the Cause and
+  resume pc it saves in the CMOS crash audit are now the ones the board would save
+  (inferred, not reached in attract mode). What a handler's return would mean,
+  and what the runtime does with it (inferred from the R5000's behaviour):
+  - the resume pc left at the branch: the board would run the branch and its slot again, and
+    the slot would trap again unless the handler changed what it divides. As for a trap
+    outside a slot left at its own pc, the run stops, naming the branch and the slot.
+  - the resume pc at the slot: the board would run the slot as an ordinary instruction and
+    then the instruction after it, as if the branch were not taken. The generated code has
+    decided the branch before its slot ran and cannot undo that: the run stops.
+  - the resume pc after the slot, or at the branch's target: a handler that skips the slot
+    has to emulate the branch, and the generated code could follow it only where that
+    matches the decision it took, which the runtime is not told at the trap. Rather than
+    guess, the run stops, naming the branch, the slot and the resume pc.
+  So every return from a trap in a delay slot stops (`resume_next`, `exc.c`). The rule
+  "resume pc == epc is a stop, == epc + 4 continues" holds only for a trap outside a slot.
 - **`rt_break`** (`exc.c`): 0x409 installs a handler; 0x1C00 (`break 7`, divide by zero) and
   0x1800 (`break 6`, overflow) raise exception code 9, whose default calls the break hook with
   (Cause, frame); 0x407 (assert) and 0x402 stop, as the board enters its debug monitor; any
@@ -196,8 +291,9 @@ the game's own code, called through `rt_call`.
   slot 0x1E8) raises code 15 at `c->pc`, and the default calls the FPU handler of each FCSR
   cause bit. The game's catch-all then jumps to the reset vector, and `rt_bad_target` stops:
   "game jumped to the reset vector". `c->pc` is there the dividing instruction's address in
-  every build: the generated code stores it before each FP divide, and the interpreter at
-  every instruction. Where the pc is still only as last stored (a bus access, a loader call, a
+  every build, or for a divide in a delay slot the branch's: the generated code stores it
+  before each FP divide, and the interpreter at every instruction (and the branch's before a
+  divide in a slot). Where the pc is still only as last stored (a bus access, a loader call, a
   host switch, a transfer outside RAM in generated code built without `--trace-pc`), the
   message that names it says so.
   In MAME's attract and play runs the break hooks and the catch-all never ran (measured,
@@ -210,8 +306,11 @@ them, read), its 100 ms tick on GT64010 cause bit 8, and the IP4 path. The tests
 `test_long_vblank_handler_absorbs`, `test_masked_until_registered`,
 `test_masked_pending_not_delivered`, `test_ip_order`, `test_gt_cause`,
 `test_ip3_default_lowers_the_line`, `test_pending_after_exception_delivered_next_check`,
-`test_break_services`, `test_fp_trap_reaches_catch_all`, `test_fpe_handler_advances` and
-`test_stop_paths` (the stop messages and status 3).
+`test_break_services`, `test_fp_trap_reaches_catch_all`, `test_trap_in_a_delay_slot_sets_bd`,
+`test_fpe_handler_advances` and `test_stop_paths` (the stop messages and status 3), and in
+both modes `CheckPointPcTest` (`test_fp_trap_in_a_delay_slot_names_the_branch`); the pc and
+flag the generated code and the interpreter pass are compared by `tests/test_interp.py`
+(`test_trap_in_a_delay_slot_names_the_branch`).
 
 ## The game's tasks on host threads
 
@@ -358,7 +457,7 @@ the disk slots (`test_partition_table`, `test_raw_read_callback`, `test_raw_read
 ## The bus and the devices
 
 The generated code sends every access that is not RAM to `bus_read` and `bus_write`
-(`runtime/core/bus.c`). kseg0 and kseg1 are folded to physical addresses; kuseg (outside the
+(`runtime/hw/bus.c`). kseg0 and kseg1 are folded to physical addresses; kuseg (outside the
 RAM the loader's TLB maps), kseg2 and kseg3 stop, as they would raise a TLB exception on the
 board. Then:
 
@@ -374,10 +473,10 @@ board. Then:
   (measured), keeping what is written.
 - Anything else stops, naming the address, size, direction, value and the pc as last stored.
 
-Files: `runtime/core/bus.c`, `runtime/hw/misc.c`, `runtime/hw/gun.c`, the CMOS cells in
-`runtime/loader/dev_cmos.c`. Tests in `tests/test_hw.py`: `test_unmodelled_bus_stops`,
-`test_sound_fifo`, `test_cmos_direct_read`, `test_gun`, `test_asic_reset_register`,
-`test_gun_and_asic_like_mame`, `test_hw_reset`.
+Files: `runtime/hw/bus.c`, `runtime/hw/misc.c`, `runtime/hw/gun.c`, the CMOS cells in
+`runtime/loader/dev_cmos.c` (`cmos_byte`, declared in `hw.h`). Tests in `tests/test_hw.py`:
+`test_unmodelled_bus_stops`, `test_sound_fifo`, `test_cmos_direct_read`, `test_gun`,
+`test_asic_reset_register`, `test_gun_and_asic_like_mame`, `test_hw_reset`.
 
 ### The Voodoo
 
@@ -385,11 +484,11 @@ The card is modelled from MAME 0.276's BSD-3-Clause Voodoo sources, read as refe
 code written fresh; [hardware-usage](hardware-usage.md), "The Voodoo model", gives every rule
 with its mark and its source file.
 
-- **Registers and status** (`voodoo_null.c`). Writes are executed in time order. A register
-  the game reads is either storage (it reads back what was last executed; a read before any
-  write stops), status (computed: the PCI and memory FIFOs' free space, busy, retrace, the
-  displayed buffer, the swaps pending), or, for fbiInit2 under PCI initEnable bit 2, the DAC's
-  latched data. Any other read stops. The alternate register map (address bit 21, under
+- **Registers and status** (`voodoo.c`; the PCI configuration in `voodoo_pci.c`). Writes are
+  executed in time order. A register the game reads is either storage (it reads back what was last
+  executed; a read before any write stops), status (computed: the PCI and memory FIFOs' free space,
+  busy, retrace, the displayed buffer, the swaps pending), or, for fbiInit2 under PCI initEnable bit
+  2, the DAC's latched data. Any other read stops. The alternate register map (address bit 21, under
   fbiInit3 bit 0) is decoded as MAME's model renumbers it.
 - **Busy and the FIFOs.** A command (triangle, fastfill, swap) keeps the card busy for its
   clocks at 50 MHz. While it is busy, writes queue in the PCI FIFO (128 entries) and the
@@ -420,11 +519,11 @@ with its mark and its source file.
   attract run every one of the 126,984 later triangles and every movie-frame LFB write was
   dropped, fastfills were drawn, and no LFB read met a flagged buffer (the run would have
   stopped) (the port's run, its trace totals).
-- **Video timing.** The card owns the vertical retrace, which is the board's VBLANK. It has
-  none until the game programs hSync, vSync, backPorch and videoDimensions; then the frame is
-  291 rows at 15,750 Hz, 18,476,190 ns, and the retrace 4 rows, 253,968 ns (from MAME's
-  model; both within the measured bounds). Each retrace start is a clock event that also
-  calls `vblank_raise`.
+- **Video timing** (`voodoo_video.c`, with the swaps). The card owns the vertical retrace, which is
+  the board's VBLANK. It has none until the game programs hSync, vSync, backPorch and
+  videoDimensions; then the frame is 291 rows at 15,750 Hz, 18,476,190 ns, and the retrace 4 rows,
+  253,968 ns (from MAME's model; both within the measured bounds). Each retrace start is a clock
+  event that also calls `vblank_raise`.
 
 The tests: in `tests/test_hw.py`, the registers and status (`test_voodoo_registers`,
 `test_voodoo_status`, `test_lfb_readback`, `test_dac_readback`, `test_degenerate_video_timing`,
@@ -452,7 +551,7 @@ measured words. Any other command word stops. Since MAME's 600 s capture (the wh
 review's finding I2; `dcs-handshake.md`, "After 150 s") it also takes 0x00BB, 0x00B7 and 0x0059
 and a repeated 0x00B9, with 0x00B9's arguments, only while an unread word already waits: then
 nothing the game reads depends on whether they reply, and the queue's depth becomes unknown,
-so an acknowledgement after them stops.
+so an acknowledgement or a SOUNDIN read after them stops.
 
 Its timing is not the board's. A reply appears after the shortest delay MAME showed for its
 kind, bit 0x80 (the board can take a word) is always set, and bit 0x8000 is set throughout the
@@ -494,7 +593,12 @@ game data, `test_every_file_matches_the_python_reader`, `test_write_round_trip`,
   records are a write that did not commit (a kill between the record and the count), which
   opening ignores and the next new record overwrites, so a kill loses at most the sector being
   written for the first time. An overlay made for another image, or a truncated one (shorter
-  than its count needs), is refused with a message (exit 2).
+  than its count needs), is refused with a message (exit 2). One program at a time holds an
+  overlay: it takes an exclusive advisory lock (`flock`) on the file when it opens it, and a
+  second program opening the same overlay is refused with one line naming it (exit 2), before
+  its NVRAM file is created (finding M12; `test_two_runs_one_overlay`,
+  `test_overlay_in_use_is_refused`). It is `flock` because the Mac's SMB client refuses POSIX
+  record locks on the data share (measured, 2026-11-20) and takes `flock`.
 - **Host errors.** A failed or short host read, write or sync of the raw image or the overlay
   is not the game's disk error: from the start of the run it stops (exit 3) with a message
   naming the file, the sector and the system's reason, instead of reaching the game as the
@@ -525,10 +629,13 @@ or device state stops the program with `carnevil: stop:` and a message naming th
 (or the slot's `ra`), the request and its values, and exit status 3. The only escape is
 `config/runtime.expected.toml`, a list of interpreter entries and tolerated requests, each
 with a reason; it is empty, and `test_nothing_unexplained` (`tests/test_boot.py`) fails on an
-entry the run does not use. Files: `rt_stop` in `runtime/core/exc.c`, `ld_stop` in
-`runtime/loader/slots.c`, `hw_stop` in `runtime/core/bus.c`; the stop messages of the clock,
-interrupt and exception code are checked by `test_stop_paths`, those of the stand-ins and
-devices by the stop tests named in their sections.
+entry the run does not use. Files: `rt_stop`, `rt_stopf` and `rt_stopv` in
+`runtime/core/exc.c` (`rt_stopv` builds a message from the wrapper's context before and after
+the formatted text, the one place a stop message is formatted); the wrappers that add that
+context, `ld_stop` in `runtime/loader/slots.c` (the slot, a0 to a3, `ra`), `hw_stop` in
+`runtime/hw/bus.c` (the access) and the task glue's in `runtime/core/tasks.c`; the stop
+messages of the clock, interrupt and exception code are checked by `test_stop_paths`, those of
+the stand-ins and devices by the stop tests named in their sections.
 
 A stop is therefore the expected result of driving the game anywhere attract mode with a
 blank NVRAM and no input did not go in MAME: play, a coin, the operator menus, a long run

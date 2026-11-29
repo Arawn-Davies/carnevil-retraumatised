@@ -3,6 +3,12 @@
  * the exception dispatcher, the interrupt loop and VBLANK) and exc.c (break, FP traps,
  * exceptions other than interrupts, transfers outside RAM, stopping).
  *
+ * The layering rule (M2 review M6; tests/test_whole_image.py, test_layering checks it):
+ * runtime/core, with this folder (runtime/include), includes nothing from runtime/hw or
+ * runtime/loader; runtime/hw includes core and not the loader; runtime/loader may include
+ * both. A device that needs something of the loader (its call context, its globals) gets it
+ * through a function declared in runtime/hw/hw.h, which the loader provides or calls.
+ *
  * Everything here follows docs/analysis/loader-services.md section 6, "Interrupts and
  * exceptions as the game sees them": the resident loader's dispatcher is replaced by C that
  * writes the same frame and calls the game's registered handlers the same way.
@@ -20,10 +26,12 @@
 
 /* --- the clock (clock.c) ---------------------------------------------------------------- */
 
-/* The virtual time one check point stands for. */
-#define VCLOCK_NS_PER_CHECK 100u
-/* rt_tick reloads slice with the check points until the next event, at least 1 and at most
- * this. */
+/* The CPU's clock, as MAME accounts it (docs/analysis/frame-capture.md): 150 MHz, so one
+ * cycle is 1e9 / 150e6 = 20/3 ns. The slice counts cycles; vclock_now is floor(cycles * 20 / 3).
+ * One measured MAME cycle is a GAME.EXE instruction to within 0.1% (frame-capture.md, "One MAME
+ * cycle in instructions"), so a basic block's cycle cost is its instruction count. */
+#define VCLOCK_CPU_HZ 150000000u
+/* rt_tick reloads slice with the cycles until the next event, at least 1 and at most this. */
 #define VCLOCK_MAX_SLICE 1000000
 #define VCLOCK_MAX_EVENTS 64
 
@@ -35,6 +43,11 @@
 uint64_t vclock_now(cpu_t *c);
 void vclock_at(uint64_t t_ns, void (*fn)(void *), void *arg);
 void vclock_cancel(void (*fn)(void *), void *arg);
+/* vclock_charge: charge cycles to the slice, as RT_COST does for a basic block, for a loader
+ * stand-in or the interrupt dispatch to account its own measured cost. It only decrements the
+ * slice; the next check point converts it to time (a stand-in that then makes an interrupt
+ * deliverable also calls vclock_reload, as the slots do). */
+void vclock_charge(cpu_t *c, uint32_t cycles);
 /* vclock_advance: time passing with no check point, for a device that holds the CPU (the
  * Voodoo holding a store at its FIFO's water marks): accounts the checks used so far, moves
  * the time forward by exactly ns, running every event that falls due on the way in time order
@@ -49,6 +62,7 @@ void vclock_advance(cpu_t *c, uint64_t ns);
 #define ST_EXL 0x00000002u
 #define ST_CU1 0x20000000u
 #define ST_POWER_ON 0x30010401u /* docs/analysis/boot-handoff.md: CU1, CU0, DE, IM2, IE */
+#define CAUSE_BD 0x80000000u    /* Cause bit 31: the exception is in a branch's delay slot */
 
 /* The exception stack and frame of the loader's dispatcher (section 6, "The frame"). */
 #define EXC_FRAME 0x80014328u
@@ -103,13 +117,16 @@ void exc_set_handler(int code, uint32_t fn);
 void exc_set_fpe(int cause, uint32_t fn);
 void exc_set_break_hook(int which, uint32_t fn);
 
-/* exc_raise: the exception code (0 for an interrupt) at epc, dispatched as the loader does:
- * the frame at EXC_FRAME is written, EXL set, the handlers called through rt_call on
+/* exc_raise: the exception code (0 for an interrupt) at epc, dispatched as the loader does.
+ * With in_delay_slot set the exception is in a branch's delay slot: epc is the branch's
+ * address and Cause bit 31 (BD) is set, as on the R5000, and the caller judges the resume pc
+ * against the branch (exc.c). The frame at EXC_FRAME is written, EXL set, the handlers called
+ * through rt_call on
  * EXC_STACK, then every register but k0, Status and FCSR come back from the frame, c->pc
  * becomes the resume pc and the slice is reloaded (vclock_reload). Returns the resume pc
  * (frame + 0x110), which the caller must honour or refuse; the caller never resumes anywhere
  * else. An exception while EXL is set stops (the board reboots). */
-uint32_t exc_raise(uint8_t *ram, cpu_t *c, int code, uint32_t epc);
+uint32_t exc_raise(uint8_t *ram, cpu_t *c, int code, uint32_t epc, int in_delay_slot);
 
 /* exc_hook_call: fn(arg) with ra = ra, as the loader's IDE completion path calls the disk
  * hooks (the completion callback of slot 0x1D8 and the wake hook of slot 0x220) from its
@@ -124,9 +141,12 @@ uint32_t exc_raise(uint8_t *ram, cpu_t *c, int code, uint32_t epc);
  * handler. A call with EXL already set stops. A line that becomes pending meanwhile is
  * delivered at the next check point after the call. */
 void exc_hook_call(uint8_t *ram, cpu_t *c, uint32_t fn, uint32_t arg, uint32_t ra);
+/* irq_set_ide_service: the IP4 default work (the loader's IDE completion service, run at
+ * the exception level by the dispatcher); NULL stops the run on an IP4, as before. */
+void irq_set_ide_service(void (*fn)(uint8_t *ram, cpu_t *c));
 
 /* vblank_raise: the start of the Voodoo's vertical retrace, which is the board's VBLANK
- * source (runtime/hw/voodoo_null.c drives it from the card's video timing): raises IP6 if
+ * source (runtime/hw/voodoo_video.c drives it from the card's video timing): raises IP6 if
  * the board's VBLANK enable is set (loader-services.md section 1, slot 0x200). */
 void vblank_raise(void);
 /* irq_set_vblank_hook: fn (or NULL) is called at every vblank_raise that raises IP6, after
@@ -183,7 +203,8 @@ typedef struct machine {
     uint8_t *ram;           /* the guest RAM, as rt_tick or rt_break last saw it */
     /* the clock */
     uint64_t now;           /* virtual time at the last accounting, ns */
-    int32_t slice_loaded;   /* slice as the runtime last left it: checks since are unaccounted */
+    uint32_t now_rem;       /* remainder of (accounted cycles * 20) mod 3, carried for the floor */
+    int32_t slice_loaded;   /* slice as the runtime last left it: cycles since are unaccounted */
     struct vclock_event events[VCLOCK_MAX_EVENTS]; /* sorted by (t, seq) */
     int n_events;
     uint64_t event_seq;

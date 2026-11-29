@@ -21,6 +21,18 @@ void machine_reset(void)
 /* The loader's line map 0x800146C0: the line of each IP bit, -1 for none (IP0, IP1, IP7). */
 static const int IP_LINE[8] = {-1, -1, 1, 3, 2, 4, 0, -1};
 
+/* The dispatcher's measured cost in CPU cycles (docs/analysis/frame-capture.md, "Interrupts",
+ * and loader-services.md section 6): from the exception vector to the game handler's first
+ * instruction (the entry cost, charged before the handler) and from its return to the
+ * loader's eret (the exit cost, after). The VBLANK handler 0x800C6030 (line 0, 7,887 times)
+ * takes 301 cycles to it and 178 from it; the GT64010 handler 0x8014FDF0 (3,580 times, one per
+ * DMA chain) 400 and 660 every time. Other lines and exception codes are rare; their dispatch
+ * cost is not charged (frame-capture.md measured only these). */
+#define IRQ_VBLANK_IN 301u
+#define IRQ_VBLANK_OUT 178u
+#define IRQ_GT_IN 400u
+#define IRQ_GT_OUT 660u
+
 #define IP_BIT(n) (0x100u << (n))
 
 /* --- Status and Cause ------------------------------------------------------------------- */
@@ -263,6 +275,14 @@ void exc_hook_call(uint8_t *ram, cpu_t *c, uint32_t fn, uint32_t arg, uint32_t r
     vclock_reload(c);
 }
 
+/* The IP4 default work: the loader's IDE completion service, set by the loader stand-in. */
+static void (*ide_service)(uint8_t *ram, cpu_t *c);
+
+void irq_set_ide_service(void (*fn)(uint8_t *ram, cpu_t *c))
+{
+    ide_service = fn;
+}
+
 /* The loader's default work 0x80005368 for IP bit n, after its line handler returned
  * non-zero or when there is none. */
 static void default_work(uint8_t *ram, cpu_t *c, int n)
@@ -274,7 +294,7 @@ static void default_work(uint8_t *ram, cpu_t *c, int n)
         irq_clear(6);
         return;
     case 3:
-        /* IOASIC: clears INTCTL bit 0. The IOASIC model's IP3 level (runtime/hw/dcs_stub.c,
+        /* IOASIC: clears INTCTL bit 0. The IOASIC model's IP3 level (runtime/hw/dcs.c,
          * dcs_irq_update) needs INTCTL bit 0, so with it clear the line follows the model
          * low. It rises again when the level becomes true: the game setting bit 0 with an
          * enabled source pending, or an enabled source becoming pending while bit 0 is set. */
@@ -294,8 +314,10 @@ static void default_work(uint8_t *ram, cpu_t *c, int n)
                 continue;
             machine.gt_cause &= ~(1u << b);
             if (machine.gt_fn[b]) {
+                vclock_charge(c, IRQ_GT_IN); /* measured GT64010 dispatch entry */
                 c->r[4] = 1;
                 exc_call(ram, c, machine.gt_fn[b]);
+                vclock_charge(c, IRQ_GT_OUT); /* measured GT64010 dispatch exit */
             } else if (b < 8 || b > 11) {
                 fprintf(stderr, "carnevil: GT INT: cause bit %d has no handler\n", b);
             }
@@ -304,6 +326,12 @@ static void default_work(uint8_t *ram, cpu_t *c, int n)
         return;
     }
     default: /* 4 */
+        /* IDE: the loader's completion service 0x80012158 (loader-services.md section 4,
+         * "Transfer mechanism"), which the loader installs (diskslots.c) */
+        if (ide_service) {
+            ide_service(ram, c);
+            return;
+        }
         rt_stop(RT_STOP_STATUS, "IP4 (IDE) default interrupt work, the loader's disk "
                 "completion service 0x80012158, is not modelled yet (interrupted pc 0x%08X)",
                 (unsigned)frame_r32(ram, 0x110));
@@ -324,8 +352,12 @@ static void irq_loop(uint8_t *ram, cpu_t *c, uint32_t cause)
                     (unsigned)frame_r32(ram, 0x110));
         fn = machine.line_fn[IP_LINE[n]];
         if (fn) {
+            if (IP_LINE[n] == 0)
+                vclock_charge(c, IRQ_VBLANK_IN); /* measured VBLANK dispatch entry */
             c->r[4] = bit; /* a1 is not set: the frame on the first call, then left over */
             ret = exc_call(ram, c, fn);
+            if (IP_LINE[n] == 0)
+                vclock_charge(c, IRQ_VBLANK_OUT); /* measured VBLANK dispatch exit */
         }
         if (ret)
             default_work(ram, c, n);
@@ -333,18 +365,23 @@ static void irq_loop(uint8_t *ram, cpu_t *c, uint32_t cause)
     }
 }
 
-uint32_t exc_raise(uint8_t *ram, cpu_t *c, int code, uint32_t epc)
+uint32_t exc_raise(uint8_t *ram, cpu_t *c, int code, uint32_t epc, int in_delay_slot)
 {
     uint32_t cause, resume;
     if (code < 0 || code > 31)
         rt_stop(RT_STOP_STATUS, "exc_raise: no exception code %d (pc 0x%08X)", code,
                 (unsigned)epc);
-    if (machine.status & ST_EXL)
-        rt_stop(RT_STOP_STATUS, "exception inside a handler: code %d at pc 0x%08X (the board "
-                "prints \"Exception while in exeption handler\" and reboots)", code,
-                (unsigned)epc);
+    if (machine.status & ST_EXL) {
+        char note[96] = "";
+        if (in_delay_slot)
+            snprintf(note, sizeof note, " (the branch; the instruction that raised it is in "
+                     "its delay slot at 0x%08X)", (unsigned)(epc + 4));
+        rt_stop(RT_STOP_STATUS, "exception inside a handler: code %d at pc 0x%08X%s (the "
+                "board prints \"Exception while in exeption handler\" and reboots)", code,
+                (unsigned)epc, note);
+    }
     machine.ram = ram;
-    cause = machine.cause_ip | (uint32_t)code << 2;
+    cause = machine.cause_ip | (uint32_t)code << 2 | (in_delay_slot ? CAUSE_BD : 0);
     machine.status |= ST_EXL;
     frame_save(ram, c, cause, epc);
     machine.intctl &= ~INTCTL_AFTER_EXCEPTION;

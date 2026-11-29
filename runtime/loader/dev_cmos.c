@@ -14,6 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../hw/hw.h" /* cmos_byte, which the bus reads the CMOS through, and CMOS_SIZE */
 #include "loader.h"
 #include "machine.h"
 

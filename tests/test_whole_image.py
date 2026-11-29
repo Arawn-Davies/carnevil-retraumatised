@@ -105,5 +105,131 @@ class WholeImageTest(unittest.TestCase):
         self.assertEqual(ours, [])
 
 
+RUNTIME = os.path.join(charness.REPO, "runtime")
+# The layer of each folder under runtime/ (machine.h's top comment): runtime/include holds
+# core's interface, so it is core's.
+LAYER = {"core": "core", "include": "core", "hw": "hw", "loader": "loader"}
+# What each layer must not include.
+FORBIDDEN = {"core": {"hw", "loader"}, "hw": {"loader"}, "loader": set()}
+# The helpers runtime/include/le.h holds, which no other file defines again (M2 review M5).
+LE_HELPERS = ("get32", "put32", "word_at", "hex")
+
+
+def runtime_sources():
+    """(path relative to runtime/, text) of every .c and .h file under runtime/."""
+    for folder, _dirs, names in sorted(os.walk(RUNTIME)):
+        for name in sorted(names):
+            if name.endswith((".c", ".h")):
+                path = os.path.join(folder, name)
+                with open(path, encoding="utf-8") as f:
+                    yield os.path.relpath(path, RUNTIME), f.read()
+
+
+def function_bodies(text):
+    """(name, body) of each function definition in the runtime's style: a header line ending
+    in ")", then "{" and "}" alone at the start of their lines."""
+    for m in re.finditer(r"^[A-Za-z_][^\n;]*?\b(\w+)\([^;{]*\)\n\{\n(.*?)^\}", text, re.M | re.S):
+        yield m.group(1), m.group(2)
+
+
+def layering_violations():
+    """Each break of the layering rule (machine.h's top comment) and each private copy of a
+    shared helper or stop wrapper, as one line."""
+    found = []
+    for rel, text in runtime_sources():
+        layer = LAYER.get(rel.split(os.sep)[0])
+        here = os.path.dirname(os.path.join(RUNTIME, rel))
+        for inc in re.findall(r'^#include "([^"]+)"', text, re.M):
+            path = os.path.join(here, inc)
+            if not os.path.exists(path):
+                path = os.path.join(RUNTIME, "include", inc)
+            target = LAYER.get(os.path.relpath(os.path.normpath(path), RUNTIME).split(os.sep)[0])
+            if layer in FORBIDDEN and target in FORBIDDEN[layer]:
+                found.append(f"{rel}: a {layer} file includes {inc} ({target})")
+        if rel != os.path.join("include", "le.h"):
+            for name, _body in function_bodies(text):
+                if name in LE_HELPERS:
+                    found.append(f"{rel}: defines its own {name} (runtime/include/le.h has it)")
+        if rel != os.path.join("core", "exc.c"):
+            for name, body in function_bodies(text):
+                if "va_start" in body and re.search(r"\brt_stop\(", body):
+                    found.append(f"{rel}: {name} formats its own message for rt_stop (a private "
+                                 "stop wrapper: rt_stopv in recomp.h does that)")
+    return found
+
+
+class LayeringTest(unittest.TestCase):
+    def test_layering(self):
+        """runtime/core (with runtime/include) includes nothing from runtime/hw or
+        runtime/loader, runtime/hw nothing from runtime/loader; the little-endian and hex
+        helpers are defined only in le.h, and no file but exc.c formats a stop message itself
+        for rt_stop (M2 review M5 and M6)."""
+        self.assertTrue(list(runtime_sources()), "the scan found no source files under runtime/")
+        found = layering_violations()
+        self.assertEqual(found, [], "\n" + "\n".join(found))
+
+
+MANIFEST = os.path.join(charness.REPO, "docs", "analysis", "adapted-files.md")
+THIRD_PARTY = os.path.join(charness.REPO, "docs", "third-party.md")
+LICENSE_LINE = "// license:BSD-3-Clause"
+HOLDER_LINE = "// copyright-holders:Aaron Giles"
+
+
+def adapted_files():
+    """The files the manifest lists: one backticked repo-relative path per line that starts
+    with '- `' (the manifest's prose never starts a line that way)."""
+    with open(MANIFEST, encoding="utf-8") as f:
+        return re.findall(r"^- `([^`]+)`", f.read(), re.M)
+
+
+def header_attributed(top):
+    """True when `top` (the first lines of a file) carries MAME's BSD-3 licence line, the
+    copyright-holders line and an 'adapted ... from <upstream>' line. The one predicate used by
+    the file check below and proven on its own by test_header_predicate."""
+    return (LICENSE_LINE in top and HOLDER_LINE in top
+            and any(re.match(r"//\s*adapted .* from \S+", ln) for ln in top))
+
+
+class AdaptedFilesTest(unittest.TestCase):
+    def test_adapted_files_attributed(self):
+        """The licence note and the adapted-files manifest exist and state the BSD-3 rule, and
+        every C file the manifest lists begins with MAME's licence and copyright-holders lines
+        and an 'adapted ... from <upstream>' line (M5 task 0)."""
+        for path in (THIRD_PARTY, MANIFEST):
+            self.assertTrue(os.path.isfile(path), f"{path} is missing")
+        with open(THIRD_PARTY, encoding="utf-8") as f:
+            note = f.read()
+        with open(MANIFEST, encoding="utf-8") as f:
+            manifest = f.read()
+        for text, name in ((note, "third-party.md"), (manifest, "adapted-files.md")):
+            self.assertIn("BSD-3-Clause", text, f"{name} does not record the BSD-3 licence")
+            self.assertIn("Aaron Giles", text, f"{name} does not name the copyright holder")
+        self.assertIn("adapted for carnevil-recomp from", manifest)
+        bad = []
+        for rel in adapted_files():
+            with open(os.path.join(charness.REPO, rel), encoding="utf-8") as f:
+                top = f.read(600).splitlines()[:8]
+            if not header_attributed(top):
+                bad.append(rel)
+        self.assertEqual(bad, [], "adapted files missing the MAME header or adapted-from line")
+
+    def test_header_predicate(self):
+        """The header predicate proven directly against a synthetic good and bad header, so the
+        check above is not vacuously true now that real adapted files exist (carried M5 task-0
+        review minor)."""
+        good = [LICENSE_LINE, HOLDER_LINE,
+                "// adapted for carnevil-recomp from src/devices/cpu/adsp2100/adsp2100.cpp",
+                "#include <stdint.h>"]
+        self.assertTrue(header_attributed(good))
+        self.assertFalse(header_attributed(good[:2] + ["#include <stdint.h>"]),
+                         "a header with no 'adapted ... from <path>' line must fail")
+        self.assertFalse(header_attributed([good[0], good[2]]),
+                         "a header missing the copyright-holders line must fail")
+        self.assertFalse(header_attributed(good[1:]),
+                         "a header missing the licence line must fail")
+        self.assertFalse(header_attributed([good[0], good[1], "// adapted from"]),
+                         "an 'adapted' line with no source path must fail")
+
+
 if __name__ == "__main__":
     unittest.main()

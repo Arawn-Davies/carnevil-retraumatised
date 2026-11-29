@@ -93,15 +93,18 @@ The options:
 - `--disk FILE` (required): your raw image. It is only ever opened for reading; the program checks its size and that its `GAME.EXE` is the supported revision before it creates any other file.
 - `--overlay FILE`: where the game's writes to its disk go (audits, adjustments, high scores). Created on the first run, reused afterwards, and refused if it was made for another image.
 - `--nvram FILE`: the game's settings memory (CMOS), 32 KB. Created blank on the first run. It is saved when the run ends, whether it reached its limit, stopped, or was interrupted (below); a run killed with `SIGKILL` (or by a crash of the machine) cannot save it.
-- `--seconds N` or `--frames N`: stop after N seconds of game time (at most 18,000,000, about 208 days, the most the Voodoo model's picosecond clock can hold), or at the N-th frame (VBLANK interrupt). Without either, the game runs until something stops it.
+- `--sound-rom FILE`: the DCS sound board's boot EPROM, `sound102.u95` (32 KB), which you supply from the CarnEvil romset. A path that does not exist or is the wrong size is refused in one line, before any file is created. The option is optional for now: the sound board is not yet clocked into the run (it boots and runs in the harness tests only), so a run without it is unaffected. When the board goes live it becomes required and defaults to `sound102.u95` next to `--disk`.
+- `--seconds N` or `--frames N`: stop after N seconds of game time (at most 18,000,000, about 208 days, the most the Voodoo model's picosecond clock can hold), or at the N-th frame (VBLANK interrupt; at most 974,226,804, the same 18,000,000 seconds of the game's 54 Hz frames). Without either, the game runs until something stops it.
 - `--trace FILE`: write a log of what the game did, one line per event (see [analysis/runtime.md](analysis/runtime.md), "Reading a trace").
+- `--dump-frames DIR [--dump-every N]`: write the picture to `DIR` as MAME's capture did ([analysis/frame-capture.md](analysis/frame-capture.md), "The frames"): `frames.txt`, one line per frame (its number, its time in ns since power-on, the visible width and height, and the SHA-256 of the pixels as 24-bit RGB rows), and the pixels of every N-th frame (default every frame) as `NNNNN.rgb`. `DIR` must already exist and be writable, or the run is refused before any file is made. The picture is still mostly incomplete: untextured content comes out, and textured triangles and the movie are dropped (the picture milestone is not finished; see the [roadmap](roadmap.md)).
 - `--quiet`: keep the game's console output out of the terminal.
+- `--window [--scale N] [--fullscreen] [--unpaced]`: show the picture in a window and run at the board's speed (see "Watching it in a window" below). Needs a program built with `make carnevil WINDOW=1`.
 
 Without `--overlay` and `--nvram`, the two files are created next to the raw image as `carnevil.overlay` and `carnevil.nvram`. The image itself is never written either way, but if you keep it on a shared or read-only drive, give both options. `make run DISK=work/carnevil.raw SECONDS=20 OVERLAY=… NVRAM=… TRACE=…` builds and runs in one step; set `OVERLAY` and `NVRAM` there too, for the same reason (the folder they go in must exist). Without `DISK`, `make run` uses `$CARNEVIL_WORK/carnevil.raw`, and without `SECONDS`, 150.
 
 What a run prints: the game's own console lines, from the `Mother GOOSE - R5000` banner through `Setting 400x256 54Hz screen resolution`, `Starting process dispatcher`, the CMOS and high-score messages a blank NVRAM gives, to two blocks of `main_init_sound` lines, all within the first few seconds of game time. After that the game sits in its attract mode, printing nothing, until the time runs out; then one line on stderr, `carnevil: ran N ns of guest time; RAM SHA-256 …`, and exit status 0. On a Mac, 20 seconds of game time take a few seconds. A second run on the same NVRAM no longer prints `reseting high scores`, because the settings are no longer blank.
 
-Game time is not real time: there is no window yet, so the program runs as fast as it can, and its clock is not the arcade board's pace either ([analysis/runtime.md](analysis/runtime.md), "The clock").
+Game time is not real time: run headless (without `--window`) the program runs as fast as it can, so its wall-clock time has nothing to do with the game's ([analysis/runtime.md](analysis/runtime.md), "The clock"). With `--window` it is paced to the board's speed (below).
 
 Exit status 2 means a problem with your files, named in one line on stderr. Exit status 3, with a line starting `carnevil: stop:`, means the game asked for something the port does not model yet, such as a hardware access or a loader service attract mode never uses; the message names it. The port never guesses an answer, so a stop is expected whenever the game goes somewhere it was not checked: anything outside attract mode with a blank NVRAM and no input.
 
@@ -110,6 +113,30 @@ How long attract mode runs: with a blank NVRAM and no input, 1,800 seconds of ga
 Ending a run early: Ctrl-C (`SIGINT`), `kill` (`SIGTERM`) or closing the terminal (`SIGHUP`) ends the run cleanly at the next point where the game is between instructions, which comes within a fraction of a second: the NVRAM is saved, the overlay's writes are pushed to the disk, and the trace gets an `end interrupted SIGINT` line (or `SIGTERM`, `SIGHUP`) and its totals before it is closed. The program then prints `carnevil: interrupted by SIGINT at N ns of guest time` (not with `--quiet`) and exits with status 130, which is distinct from 0 (the limit was reached), 2 (a file or usage error) and 3 (a stop). The next run on the same files starts normally.
 
 `SIGKILL` (`kill -9`) cannot be caught, so a run killed that way, or one that dies with the machine, saves nothing at its end. What it leaves: the overlay holds every sector write the game finished before the kill, and the next run reads it as it is; the NVRAM file is the one the previous run saved (or the blank one this run created), so every CMOS write of the killed run is lost; the trace ends wherever its last buffered megabyte was written out, without its totals. When a first run was killed this way in the milestone's review, the next run on its files behaved as a first boot again (it reset the high scores once more) and ran normally; other combinations have not been tried.
+
+### Watching it in a window
+
+So far the picture has only been written to files (`--dump-frames`). To see it on screen, build with a window and run with `--window`.
+
+The window uses SDL2, built project-local (nothing is installed on your machine): `make sdl` downloads one pinned SDL2 release from libsdl.org, checks its SHA-256, and builds it as a static library under `$CARNEVIL_WORK/build/<system>-<machine>/sdl` (the source unpacks into `third_party/`, which git ignores). Then `make carnevil WINDOW=1` links it in:
+
+```
+make sdl
+make carnevil WINDOW=1
+$CARNEVIL_WORK/build/$(uname -s)-$(uname -m)/carnevil --disk work/carnevil.raw \
+    --overlay work/run/carnevil.overlay --nvram work/run/carnevil.nvram --window --scale 2
+```
+
+Attract mode plays in the window at the arcade board's speed. The picture is drawn nearest-neighbour, scaled by a whole factor into a 4:3 rectangle centred on black, as an arcade monitor shows it. The options:
+
+- `--window`: open the window. A program built without `WINDOW=1` refuses this in one line, naming the build that gives a window.
+- `--scale N`: the window is N times a 4:3 box (the default is 2). The picture inside is still scaled only by whole factors to fit, so the window may show black bars.
+- `--fullscreen`: a full-screen window.
+- `--unpaced`: run as fast as the machine can, as a headless run does, but still show the picture (for seeing the attract loop quickly, not at the board's speed).
+
+Pacing maps the game's clock onto real time: when the machine gets more than 100 ms behind — a slow stretch, or the host busy elsewhere — it re-anchors on the present and goes on at the board's speed rather than racing to catch up (a measured 60 s attract run re-anchored three times, around the boot's disk work). The machine runs on a thread of its own; this first thread shows the window and watches for the quit.
+
+Closing the window or pressing Escape ends the run the same clean way a signal does — the NVRAM is saved, the overlay flushed, the trace closed — but with exit status 0 (an interactive window's quit is not an error). In `--window` mode `Ctrl-C` (and `SIGTERM`, `SIGHUP`) also end it with status 0, for the same reason; headless they still exit 130. Closing happens within a fraction of a second.
 
 ## 8. Run the tests
 

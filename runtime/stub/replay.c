@@ -11,8 +11,9 @@
  * recompiled) with no interrupt delivered (rt_tick only reloads slice), and compares every
  * general register, hi, lo, the 32 FP halves, FCSR with its condition codes, and all 8 MB of
  * RAM with the after-state. It prints each difference (registers by name with both values;
- * RAM as address ranges and byte counts only) and exits 1 on any. An rt_loader, rt_break, rt_host_switch, rt_fp_trap or
- * interpreter entry during the call is printed and is a difference too.
+ * RAM as address ranges and byte counts only) and exits 1 on any. An rt_loader, rt_break,
+ * rt_host_switch, rt_fp_trap or interpreter entry during the call is printed and is a
+ * difference too.
  *
  * The first bus access ends the run instead: the program prints "bus read ADDR size N" or
  * "bus write ADDR size N value V", the state at that moment (common.h, print_state: before
@@ -93,10 +94,11 @@ void rt_loader(uint8_t *ram, cpu_t *c, uint32_t slot)
     printf("rt_loader slot 0x%03" PRIX32 "\n", slot);
 }
 
-void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code)
+void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code, int in_delay_slot)
 {
     (void)ram;
     (void)c;
+    (void)in_delay_slot;
     events++;
     printf("rt_break pc 0x%08" PRIX32 " code 0x%05" PRIX32 "\n", pc, code);
 }
@@ -114,9 +116,10 @@ void rt_host_switch(uint8_t *ram, cpu_t *c, int kind)
     printf("rt_host_switch kind %d sp 0x%08" PRIX32 "\n", kind, c->r[29]);
 }
 
-void rt_fp_trap(cpu_t *c, uint32_t cause_bit)
+void rt_fp_trap(cpu_t *c, uint32_t cause_bit, int in_delay_slot)
 {
     (void)c;
+    (void)in_delay_slot;
     events++;
     printf("rt_fp_trap cause 0x%05" PRIX32 "\n", cause_bit);
 }

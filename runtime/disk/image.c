@@ -20,7 +20,8 @@
  * a write that stopped before the count was updated, which is the uncommitted write itself:
  * the bytes past the counted records are ignored, and the next new record is written over
  * them. A kill can therefore lose at most the one sector the game was writing for the first
- * time, never make the overlay unreadable.
+ * time, never make the overlay unreadable. A 0-byte file (a first run's, before its header)
+ * holds no committed record and opens as a new overlay.
  *
  * The sync between the record and the count is what makes the order hold when the host
  * itself goes down (a power cut), not only when the process dies: without it the count could
@@ -31,8 +32,16 @@
  *
  * A host read, write or sync that fails goes to the handler of img_set_host_error, naming
  * the file (the program stops there); without one, the call fails with -1.
+ *
+ * One program at a time: the overlay is held with an exclusive advisory lock (flock) from
+ * its open until it is closed or the process ends (M2 review M12), and an open that finds
+ * it held is refused, naming the file. flock, not a POSIX record lock: the Mac's SMB client
+ * refuses record locks on the share holding the game data (ENOTSUP, measured 2026-11-20)
+ * and takes flock.
  */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE  /* flock, with glibc */
+#define _DARWIN_C_SOURCE /* flock, on macOS */
 #define _FILE_OFFSET_BITS 64
 
 #include <errno.h>
@@ -41,10 +50,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "disk.h"
+#include "le.h"
 
 #define OVL_MAGIC "CEOVRLAY"
 #define OVL_VERSION 1u
@@ -95,34 +106,15 @@ static int host_failed(const char *file, const char *what, uint32_t lba)
     return -1;
 }
 
-static uint32_t get32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
-static void put32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)(v >> 16);
-    p[3] = (uint8_t)(v >> 24);
-}
-
 static uint64_t get64(const uint8_t *p)
 {
-    return (uint64_t)get32(p) | (uint64_t)get32(p + 4) << 32;
+    return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
 }
 
 static void put64(uint8_t *p, uint64_t v)
 {
-    put32(p, (uint32_t)v);
-    put32(p + 4, (uint32_t)(v >> 32));
-}
-
-static void hex(const uint8_t d[32], char out[65])
-{
-    for (int i = 0; i < 32; i++)
-        snprintf(out + 2 * i, 3, "%02x", d[i]);
+    put_le32(p, (uint32_t)v);
+    put_le32(p + 4, (uint32_t)(v >> 32));
 }
 
 static int read_at(int fd, void *buf, size_t n, uint64_t off)
@@ -226,6 +218,32 @@ static uint64_t record_offset(uint32_t index)
     return OVL_HEADER + (uint64_t)OVL_RECORD * index;
 }
 
+/* Takes the overlay's lock (top comment); 0, or -1 with the message. */
+static int lock_overlay(const char *path, char *err, size_t errlen)
+{
+    if (flock(img.ovl, LOCK_EX | LOCK_NB) == 0)
+        return 0;
+    if (errno == EWOULDBLOCK)
+        return fail(err, errlen, "overlay %s is in use by another program: one run at a time "
+                    "per overlay", path);
+    return fail(err, errlen, "cannot lock overlay %s: %s", path, strerror(errno));
+}
+
+/* The header of a new overlay, with no record, into the locked img.ovl; 0, or -1 with the
+ * message. */
+static int new_overlay(const char *path, const uint8_t first_hash[32], char *err, size_t errlen)
+{
+    uint8_t h[OVL_HEADER];
+    memset(h, 0, sizeof h);
+    memcpy(h, OVL_MAGIC, 8);
+    put_le32(h + 8, OVL_VERSION);
+    put64(h + 16, img.size);
+    memcpy(h + 24, first_hash, 32);
+    if (write_at(img.ovl, h, sizeof h, 0) != 0)
+        return fail(err, errlen, "cannot write overlay %s: %s", path, strerror(errno));
+    return 0;
+}
+
 static int open_overlay(const char *path, const uint8_t first_hash[32], char *err, size_t errlen)
 {
     struct stat rs, os;
@@ -240,20 +258,22 @@ static int open_overlay(const char *path, const uint8_t first_hash[32], char *er
         img.ovl = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (img.ovl < 0)
             return fail(err, errlen, "cannot create overlay %s: %s", path, strerror(errno));
-        memset(h, 0, sizeof h);
-        memcpy(h, OVL_MAGIC, 8);
-        put32(h + 8, OVL_VERSION);
-        put64(h + 16, img.size);
-        memcpy(h + 24, first_hash, 32);
-        if (write_at(img.ovl, h, sizeof h, 0) != 0)
-            return fail(err, errlen, "cannot write overlay %s: %s", path, strerror(errno));
-        return 0;
+        if (lock_overlay(path, err, errlen) != 0)
+            return -1;
+        return new_overlay(path, first_hash, err, errlen);
     }
     if (img.ovl < 0)
         return fail(err, errlen, "cannot open overlay %s: %s", path, strerror(errno));
+    if (lock_overlay(path, err, errlen) != 0)
+        return -1;
 
     if (fstat(img.ovl, &os) != 0)
         return fail(err, errlen, "cannot stat overlay %s: %s", path, strerror(errno));
+    /* 0 bytes: created by a run that had not yet written the header (two first runs at the
+     * same instant, the other one holding the lock first); it holds no committed record, so
+     * it is a new overlay */
+    if (os.st_size == 0)
+        return new_overlay(path, first_hash, err, errlen);
     uint64_t have = (uint64_t)os.st_size;
     if (have < OVL_HEADER)
         return fail(err, errlen, "overlay %s is truncated: %llu bytes, shorter than its header",
@@ -262,20 +282,20 @@ static int open_overlay(const char *path, const uint8_t first_hash[32], char *er
         return fail(err, errlen, "cannot read overlay %s: %s", path, strerror(errno));
     if (memcmp(h, OVL_MAGIC, 8) != 0)
         return fail(err, errlen, "%s is not an overlay (bad magic)", path);
-    if (get32(h + 8) != OVL_VERSION)
+    if (le32(h + 8) != OVL_VERSION)
         return fail(err, errlen, "overlay %s has format version %u, this program reads %u",
-                    path, get32(h + 8), OVL_VERSION);
+                    path, le32(h + 8), OVL_VERSION);
     if (get64(h + 16) != img.size || memcmp(h + 24, first_hash, 32) != 0) {
         char want[65], got[65];
-        hex(h + 24, want);
-        hex(first_hash, got);
+        hex_of(h + 24, 32, want);
+        hex_of(first_hash, 32, got);
         return fail(err, errlen,
                     "overlay %s was made for an image of %llu bytes whose first sector has "
                     "SHA-256 %s, not for this image of %llu bytes whose first sector has "
                     "SHA-256 %s", path, (unsigned long long)get64(h + 16), want,
                     (unsigned long long)img.size, got);
     }
-    uint32_t count = get32(h + 12);
+    uint32_t count = le32(h + 12);
     uint64_t need = record_offset(count);
     if (have < need)
         return fail(err, errlen, "overlay %s is truncated: %llu bytes, its %u records need %llu",
@@ -286,9 +306,9 @@ static int open_overlay(const char *path, const uint8_t first_hash[32], char *er
         uint8_t lba[4];
         if (read_at(img.ovl, lba, 4, record_offset(i)) != 0)
             return fail(err, errlen, "cannot read overlay %s: %s", path, strerror(errno));
-        if (get32(lba) >= img.sectors || map_insert(get32(lba), i) != 0)
+        if (le32(lba) >= img.sectors || map_insert(le32(lba), i) != 0)
             return fail(err, errlen, "overlay %s record %u names sector %u, outside the image "
-                        "or already recorded", path, i, get32(lba));
+                        "or already recorded", path, i, le32(lba));
     }
     return 0;
 }
@@ -326,9 +346,9 @@ int img_open(const char *raw_path, const char *overlay_path, char *err, size_t e
     if (memcmp(first, "TRAP", 4) != 0)
         return fail(err, errlen, "raw image %s is not a CarnEvil disk (no TRAP magic)",
                     raw_path);
-    if (get32(first + 4) == 0 || get32(first + 4) > MAX_PARTITIONS)
+    if (le32(first + 4) == 0 || le32(first + 4) > MAX_PARTITIONS)
         return fail(err, errlen, "raw image %s has an implausible partition count %u", raw_path,
-                    get32(first + 4));
+                    le32(first + 4));
     sha256(first, sizeof first, hash);
 
     if (overlay_path && open_overlay(overlay_path, hash, err, errlen) != 0)
@@ -337,7 +357,7 @@ int img_open(const char *raw_path, const char *overlay_path, char *err, size_t e
      * disk's sector count, which the loader puts there (loader-services.md, slot 0x128). */
     if (img_read(0, img.header, 1) != 0)
         return fail(err, errlen, "cannot read sector 0 of %s", raw_path);
-    put32(img.header + 0xC, img.sectors);
+    put_le32(img.header + 0xC, img.sectors);
     return 0;
 }
 
@@ -388,10 +408,10 @@ int img_write(uint32_t lba, const void *buf, uint32_t count)
         }
         /* a new record: the record, synced, then the count that commits it (top comment) */
         uint8_t rec[OVL_RECORD], n[4];
-        put32(rec, s);
-        put32(rec + 4, 0);
+        put_le32(rec, s);
+        put_le32(rec + 4, 0);
         memcpy(rec + 8, p, IMG_SECTOR);
-        put32(n, img.nmap + 1);
+        put_le32(n, img.nmap + 1);
         if (write_at(img.ovl, rec, sizeof rec, record_offset(img.nmap)) != 0)
             return host_failed(img.ovl_path, "write", s);
         if (fsync(img.ovl) != 0)
@@ -426,7 +446,7 @@ const uint8_t *img_header(void)
 
 int img_partition(int n, uint32_t *start, uint32_t *count)
 {
-    if (img.raw < 0 || n < 0 || (uint32_t)n > get32(img.header + 4) ||
+    if (img.raw < 0 || n < 0 || (uint32_t)n > le32(img.header + 4) ||
         (uint32_t)n > MAX_PARTITIONS)
         return -1;
     if (n == 0) {
@@ -435,7 +455,7 @@ int img_partition(int n, uint32_t *start, uint32_t *count)
         return 0;
     }
     const uint8_t *e = img.header + 0x10 + 12 * (n - 1);
-    uint32_t s = get32(e + 4), c = get32(e + 8);
+    uint32_t s = le32(e + 4), c = le32(e + 8);
     if (c == 0 || (uint64_t)s + c > img.sectors)
         return -1;
     *start = s;

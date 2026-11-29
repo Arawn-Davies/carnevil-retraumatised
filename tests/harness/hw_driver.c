@@ -1,4 +1,4 @@
-/* hw_driver.c: runs the bus (runtime/core/bus.c), the devices behind it (runtime/hw/hw.h)
+/* hw_driver.c: runs the bus (runtime/hw/bus.c), the devices behind it (runtime/hw/hw.h)
  * and the loader stand-ins (runtime/loader/loader.h) from commands on standard input, for
  * tests/test_hw.py, with the runtime core (clock, interrupts, exceptions), the interpreter
  * and the disk library (runtime/disk/disk.h).
@@ -35,6 +35,10 @@
  *   delay N BYTES        "delay NS": dma0_delay_ns(N, BYTES), N and BYTES decimal
  *   dmahook              loader_set_dma_hook of a hook printing "dma RECORDS N_OTHER LFB_BYTES
  *                        DELAY_NS" (decimal) at each chain's cause bit 4
+ *   cfg WORD VALUE       "cfg 0" or "cfg -1 WHY": voodoo_cfg_write (a PCI configuration word)
+ *   pen VALUE            "pen XRGB": voodoo_pen of a 16-bit RGB 565 value
+ *   screen               "screen N W H" (voodoo_screen: frame number and visible size), or
+ *                        "screen -1" before the video timing is programmed
  *   counts REG           "counts STD ALT TEX FIFO": voodoo_reg_writes(REG),
  *                        voodoo_alt_writes(REG), voodoo_tex_writes(), sndfifo_writes()
  *   dcs                  "dcs QUEUED DATA RAISES CAUSE_IP": dcs_queued(), dcs_data_words(),
@@ -62,10 +66,12 @@
 #include "machine.h"
 
 #define PROBE 0x80300000u
+#define SCREEN_CAP (1u << 20) /* the frame buffer's pixels: the largest visible area */
 
 static uint8_t *ram;
 static cpu_t cpu;
 static uint32_t probe_calls;
+static uint32_t *screenbuf;
 
 static _Noreturn void die(const char *what, const char *detail)
 {
@@ -106,6 +112,13 @@ recomp_fn recomp_lookup(uint32_t addr)
     return addr == PROBE ? probe : NULL;
 }
 
+/* No recompiled blocks here: the interpreter charges one cycle per instruction (Task 4). */
+uint32_t rt_block_cost(uint32_t addr)
+{
+    (void)addr;
+    return 0;
+}
+
 /* "vblankat": a VBLANK (vblank_raise) as a clock event, without the card's video timing */
 static void on_vblank_event(void *arg)
 {
@@ -128,6 +141,14 @@ static uint64_t dec(void)
     uint64_t v;
     if (scanf("%" SCNu64, &v) != 1)
         die("bad input", "expected a decimal number");
+    return v;
+}
+
+static uint64_t hex64(void)
+{
+    uint64_t v;
+    if (scanf("%" SCNx64, &v) != 1)
+        die("bad input", "expected a 64-bit hexadecimal number");
     return v;
 }
 
@@ -228,10 +249,16 @@ static void dcs_replay(const char *path, uint64_t entry, uint32_t fifo)
             die("dcsreplay: bad line", buf);
         if (t < entry)
             die("dcsreplay: an event before the entry", buf);
-        vclock_account(&cpu);
+        /* Replay at the recorded time: discard the ioctls' measured loader cost charged to the
+         * slice between events (Task 4), which is the port's reaction to the driver's own
+         * replay_ioctl calls, not part of the captured timeline. The device read inside each
+         * ioctl runs before its cost is charged (slots.c, rt_loader), so it still sees the
+         * recorded time, and the monotonic guard against the capture's own order stays. */
         if (t - entry < machine.now)
             die("dcsreplay: an event before the virtual clock", buf);
         machine.now = t - entry;
+        machine.now_rem = 0;
+        machine.slice_loaded = cpu.slice;
         if (strcmp(kind, "ip3") == 0) {
             printf("dcsip3 %" PRIu64 " %" PRIu64 "\n", line, prev_fed);
             continue;
@@ -311,16 +338,25 @@ static void dcs_replay(const char *path, uint64_t entry, uint32_t fifo)
 int main(void)
 {
     static char key[16];
+    /* the last time an "at" set the clock to: the capture's own (recorded) timeline, which is
+     * monotonic. "at" is guarded against this, not against machine.now, because the synthetic
+     * injection calls charge their loader cost (Task 4) and a device store folds that into
+     * machine.now; guarding against the recorded timeline keeps replaying a capture at its times
+     * while still catching one replayed out of order. Reset with the clock. */
+    uint64_t at_prev = 0;
     ram = malloc(RAM_SIZE);
-    if (!ram)
+    screenbuf = malloc((size_t)SCREEN_CAP * sizeof *screenbuf);
+    if (!ram || !screenbuf)
         die("out of memory", NULL);
     reset();
     while (scanf("%15s", key) == 1) {
         if (strcmp(key, "machinereset") == 0) {
             machine_reset();
             cpu.slice = 0;
+            at_prev = 0;
         } else if (strcmp(key, "reset") == 0) {
             reset();
+            at_prev = 0;
         } else if (strcmp(key, "img") == 0) {
             static char raw[1024], ovl[1024], err[256];
             word(raw, sizeof raw);
@@ -411,12 +447,21 @@ int main(void)
             cpu.slice -= (int32_t)hex();
             printf("now %" PRIu64 "\n", vclock_now(&cpu));
         } else if (strcmp(key, "at") == 0) {
-            /* test only, for replaying a capture at its times: the virtual clock set to NS */
+            /* test only, for replaying a capture at its times: the virtual clock set to NS.
+             * The synthetic injection calls between two recorded times (a config write's slot
+             * 0x0F8, an ioctl) charge their measured loader cost to the slice (Task 4). That
+             * drift is the port reacting to the driver's own calls, not part of the captured
+             * guest timeline, so it is discarded here and the clock placed exactly at the
+             * recorded time: the capture is replayed at MAME's times, as before the clock. The
+             * monotonic guard stays (now holds only recorded times and device holds, never the
+             * injection drift), so a capture replayed out of order is still caught. */
             uint64_t t = dec();
-            vclock_account(&cpu);
-            if (t < machine.now)
+            if (t < at_prev)
                 die("bad input", "at: a time before the virtual clock");
+            at_prev = t;
             machine.now = t;
+            machine.now_rem = 0;
+            machine.slice_loaded = cpu.slice;
         } else if (strcmp(key, "vsync") == 0) {
             uint64_t next, len, period;
             if (voodoo_vsync(&next, &len, &period))
@@ -428,6 +473,42 @@ int main(void)
             for (int i = 0; i < DROP_COUNT; i++)
                 printf(" %" PRIu32, vfb_dropped(i));
             putchar('\n');
+        } else if (strcmp(key, "pixsetup") == 0) {
+            /* point the pixel pipeline at the current draw buffer (voodoo_fb.c) */
+            vfb_pix_setup();
+        } else if (strcmp(key, "pix") == 0) {
+            /* run one pixel through the pipeline directly (tests/test_voodoo_pix.py):
+             * pix X Y R G B A Z W T0 T1 T2 T3 HAS_TEXEL (all hexadecimal, W 64-bit); prints
+             * "pix DRAWN" (1 drawn, 0 discarded), then "pixstop WHY" if the write fell outside
+             * the memory */
+            struct pix_in in;
+            in.x = (int)(int32_t)hex();
+            in.y = (int)(int32_t)hex();
+            in.r = (int32_t)hex(), in.g = (int32_t)hex(), in.b = (int32_t)hex();
+            in.a = (int32_t)hex();
+            in.z = (int32_t)hex();
+            in.w = (int64_t)hex64();
+            for (int i = 0; i < 4; i++)
+                in.texel[i] = (uint8_t)hex();
+            in.has_texel = (int)hex();
+            printf("pix %d\n", pix_draw(&in));
+            if (pix_stop())
+                printf("pixstop %s\n", pix_stop());
+        } else if (strcmp(key, "texel") == 0) {
+            /* fetch one texel from the TMU (tests/test_voodoo_tex.py): texel DX DY (the pixel's
+             * offset from vertex A, hexadecimal, signed); prints "texel R A RR GG BB S T LOD
+             * ILOD": R is tmu_texel's return (0, or -1 for a texel never written), A..BB the
+             * RGBA texel, and S T LOD ILOD the probe's perspective-corrected coordinates */
+            struct tmu_iter it;
+            int32_t dx = (int32_t)hex(), dy = (int32_t)hex(), probe[4];
+            uint8_t rgba[4] = {0, 0, 0, 0};
+            int r;
+            tmu_iter_start(&it, dx, dy);
+            tmu_probe(&it, probe, dx, dy);
+            r = tmu_texel(&it, rgba, dx, dy);
+            printf("texel %d %02X %02X %02X %02X %" PRId32 " %" PRId32 " %" PRId32 " %" PRId32
+                   "\n",
+                   r, rgba[0], rgba[1], rgba[2], rgba[3], probe[0], probe[1], probe[2], probe[3]);
         } else if (strcmp(key, "state") == 0) {
             printf("m %08" PRIX32 " %08" PRIX32 " %08" PRIX32 " %08" PRIX32 " %" PRIu64 "\n",
                    m_status(), machine.cause_ip, machine.gt_cause, machine.gt_mask,
@@ -439,6 +520,21 @@ int main(void)
             if (n > UINT32_MAX)
                 die("bad input", "delay: record count above 2^32");
             printf("delay %" PRIu64 "\n", dma0_delay_ns((uint32_t)n, bytes));
+        } else if (strcmp(key, "cfg") == 0) {
+            uint32_t word = hex(), value = hex();
+            const char *why;
+            if (voodoo_cfg_write(word, value, &why) == 0)
+                puts("cfg 0");
+            else
+                printf("cfg -1 %s\n", why);
+        } else if (strcmp(key, "pen") == 0) {
+            printf("pen %08" PRIX32 "\n", voodoo_pen((uint16_t)hex()));
+        } else if (strcmp(key, "screen") == 0) {
+            int w = 0, h = 0, n = voodoo_screen(screenbuf, SCREEN_CAP, &w, &h);
+            if (n < 0)
+                puts("screen -1");
+            else
+                printf("screen %d %d %d\n", n, w, h);
         } else if (strcmp(key, "counts") == 0) {
             uint32_t reg = hex();
             printf("counts %" PRIu32 " %" PRIu32 " %" PRIu64 " %" PRIu64 "\n",

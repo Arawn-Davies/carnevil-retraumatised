@@ -169,6 +169,15 @@ recomp_fn recomp_lookup(uint32_t addr)
     return NULL;
 }
 
+/* The interpreter charges one cycle per instruction here (Task 4): the recompiled guest
+ * functions carry their own RT_COST, and the tests compare guest state and task switches, not
+ * virtual time between the two modes. */
+uint32_t rt_block_cost(uint32_t addr)
+{
+    (void)addr;
+    return 0;
+}
+
 static void log_unrecompiled(uint32_t addr)
 {
     printf("unrecompiled %08" PRIX32 "\n", addr);

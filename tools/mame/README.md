@@ -446,3 +446,47 @@ cycles converted as above), or from the M2 measurements where those already held
 
 The raw runs are kept in `mame/m2-facts/raw/<run>/` (`debug.log.gz`, `mame.out`, `wall.txt`,
 and the snapshots of facts-P and dcs-F2); the scripts as run are in `mame/m2-facts/scripts/`.
+
+## M3 facts
+
+What M3's renderer and clock are tested against (`docs/analysis/frame-capture.md` defines
+every file and gives every result). Run in the Linux container like the M2 facts, one MAME at
+a time, each run in a folder of its own under `/tmp/m3/` with a blank NVRAM, through
+`run.sh` (in `mame/m3-facts/scripts/`, with the scripts as run), which writes `wall.txt`
+(start and end, `date +%s`) and `mame.out`. The share holds the outputs under
+`mame/m3-facts/`, the raw runs under `mame/m3-facts/raw/<run>/`.
+
+**`m3facts.lua`** loads **`voodoostream.lua`** and, through a pipe, **`frames_helper.py`**;
+`m3_derive.py` cuts the share's files from the raw outputs, and `voodoostream.py` reads the
+stream (the tests use it). The scripts' headers give their environment variables.
+
+```
+cd /tmp/m3/main2 && timeout 9000 mame carnevil -rompath <roms> -nodrc -debug \
+  -debugger none -debuglog -video none -sound none -nothrottle -cfg_directory cfg \
+  -nvram_directory nvram -snapshot_directory snap -diff_directory diff \
+  -autoboot_script <share>/mame/m3-facts/scripts/run2/m3facts.lua
+  # with CARNEVIL_M3_CYCLES=1, CARNEVIL_M3_SCRIPTS=<share>/mame/m3-facts/scripts/run2,
+  # CARNEVIL_MAME_OUT=<share>/mame/m3-facts/raw/main2, CARNEVIL_M3_TRACE_DIR=/tmp/m3/main2,
+  # CARNEVIL_M3_HELPER=<the scripts>/frames_helper.py, CARNEVIL_M3_FRAMES=<raw/main2>/frames-all
+cd /tmp/m3/cyc-drc2 && timeout 9000 mame carnevil <the same options without -nodrc> \
+  -autoboot_script <share>/mame/m3-facts/scripts/run2/m3facts.lua
+  # with CARNEVIL_M3_STREAM=0 CARNEVIL_M3_EVENTS=0 CARNEVIL_M3_CYCLES=1
+```
+
+Why `-video none`: the screen is still rendered. MAME draws the screen bitmap in its partial
+updates whatever the video output, and only a live render target swaps it away (read,
+`screen.cpp`); the frame notifier reads it with `screen:pixels()`, and the 8,123 frames hold
+2,970 distinct pictures of attract mode (measured). Nothing had to be installed.
+
+Wall times (`wall.txt`): main2 2,948 s (5.4% speed), cyc-drc2 1,014 s (15.2%). Two earlier
+runs are kept: main (2,848 s), the same as main2 with version 1 of the stream, and cyc-drc
+(995 s), the same as cyc-drc2 without the trace's loop count; their counts are the same.
+MAME 0.276 ends main and main2 with a segmentation fault after the script has finished and
+closed its files, so their `wall.txt` has `exit 139`; the outputs are complete (the stream's
+end record, `M3FACTS done`).
+
+Cut from main2 by `m3_derive.py` (its docstring has the commands): `slot-costs.txt`,
+`pace.txt`, `frames/` and, with cyc-drc2, `cycles.txt`; `voodoo-stream.bin` and `frames.txt`
+are the run's own. `raw/main2/` keeps `debug.log.gz`, `mame.out`, `wall.txt`,
+`console-bytes.txt`, `frames-all/` (every distinct frame once) and `slot-summary.txt`;
+`raw/cyc-drc2/` its `debug.log`; the scripts as run are in `mame/m3-facts/scripts/run2/`.

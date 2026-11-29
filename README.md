@@ -65,8 +65,24 @@ mkdir -p work/run
 make run DISK=work/carnevil.raw SECONDS=20 OVERLAY=work/run/carnevil.overlay NVRAM=work/run/carnevil.nvram
 ```
 
-It prints the game's console output and stops after 20 seconds of game time. No window, no
-sound, no input yet. See [getting started](docs/getting-started.md#7-build-and-run-the-game-headless).
+It prints the game's console output and stops after 20 seconds of game time. No sound, no input
+yet. See [getting started](docs/getting-started.md#7-build-and-run-the-game-headless).
+
+## Running the game in a window
+
+```
+make sdl               # build SDL2 as a static library, project-local (nothing is installed)
+make carnevil WINDOW=1 # the game and the runtime, linked against it
+$CARNEVIL_WORK/build/$(uname -s)-$(uname -m)/carnevil --disk work/carnevil.raw \
+    --overlay work/run/carnevil.overlay --nvram work/run/carnevil.nvram --window --scale 2
+```
+
+Attract mode plays in a window at the arcade board's speed; the picture is scaled by whole
+factors into a 4:3 rectangle, nearest-neighbour, centred on black. `--scale N`, `--fullscreen`
+and `--unpaced` adjust it; closing the window or pressing Escape ends the run cleanly. `make sdl`
+downloads one pinned SDL2 release from libsdl.org and checks its SHA-256; without `WINDOW=1` the
+program has no SDL dependency and `--window` is one clean error. See
+[getting started](docs/getting-started.md#watching-it-in-a-window).
 
 ## Running the tests
 

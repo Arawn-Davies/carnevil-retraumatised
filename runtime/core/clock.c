@@ -1,33 +1,47 @@
 /* clock.c: the virtual clock, its event queue, and rt_tick.
  *
- * Time advances by check points only (recomp.h, RT_CHECK): rt_tick counts the checks used
- * since the runtime last set slice, VCLOCK_NS_PER_CHECK ns each, runs the events that are
- * due, delivers a pending interrupt (irq.c), and reloads slice with the checks until the next
- * event. Nothing here reads the host clock, so a run is the same every time.
+ * Time advances by the work done (Task 4; runtime.md, "The clock"): the slice counts CPU
+ * cycles, charged by the emitter's RT_COST at each basic block, by the interpreter from the
+ * block table, and by the loader stand-ins and the interrupt dispatch with vclock_charge.
+ * rt_tick converts the cycles charged since the runtime last set slice to nanoseconds at the
+ * CPU's clock (VCLOCK_CPU_HZ, 150 MHz, so one cycle is 20/3 ns), runs the events that are due,
+ * delivers a pending interrupt (irq.c), and reloads slice with the cycles until the next
+ * event. The ns are floor(cycles * 20 / 3): machine.now_rem carries the remainder of
+ * (cycles * 20) mod 3 across accountings, so machine.now is always floor(total cycles * 20 / 3)
+ * for the cycles charged, plus whatever vclock_advance has added. Nothing here reads the host
+ * clock, so a run is the same every time.
  */
 #include "machine.h"
 
-/* The checks used since the runtime last set slice. slice only goes down between (RT_CHECK
- * decrements it, and nothing else writes it), so a slice above what was loaded is a broken
- * contract, not something to guess about. */
-static uint64_t checks_used(const cpu_t *c)
+/* The cycles charged since the runtime last set slice. slice only goes down between (RT_COST
+ * and vclock_charge decrement it, and nothing else writes it), so a slice above what was
+ * loaded is a broken contract, not something to guess about. */
+static uint64_t cycles_used(const cpu_t *c)
 {
     int64_t used = (int64_t)machine.slice_loaded - (int64_t)c->slice;
     if (used < 0)
         rt_stop(RT_STOP_STATUS, "slice is %d, above the %d the runtime loaded: something other "
-                "than RT_CHECK wrote it", (int)c->slice, (int)machine.slice_loaded);
+                "than RT_COST wrote it", (int)c->slice, (int)machine.slice_loaded);
     return (uint64_t)used;
 }
 
 uint64_t vclock_now(cpu_t *c)
 {
-    return machine.now + checks_used(c) * VCLOCK_NS_PER_CHECK;
+    /* floor((accounted cycles + these) * 20 / 3), carrying the accounted remainder */
+    return machine.now + (cycles_used(c) * 20 + machine.now_rem) / 3;
 }
 
 void vclock_account(cpu_t *c)
 {
-    machine.now += checks_used(c) * VCLOCK_NS_PER_CHECK;
+    uint64_t total = cycles_used(c) * 20 + machine.now_rem;
+    machine.now += total / 3;
+    machine.now_rem = (uint32_t)(total % 3);
     machine.slice_loaded = c->slice;
+}
+
+void vclock_charge(cpu_t *c, uint32_t cycles)
+{
+    c->slice -= (int32_t)cycles;
 }
 
 void vclock_reload(cpu_t *c)
@@ -35,12 +49,16 @@ void vclock_reload(cpu_t *c)
     int32_t n = VCLOCK_MAX_SLICE;
     vclock_account(c);
     if (irq_deliverable()) {
-        n = 1;
+        n = 0; /* the next check point (slice <= 0) ticks and delivers it (RT_CHECK no longer
+                * decrements, Task 4): 0, not 1, so that very next check takes the interrupt */
     } else if (machine.n_events > 0) {
-        /* the checks until the next event, rounded up; 64-bit until clamped to the slice */
+        /* the cycles until the next event, rounded up (one cycle is 20/3 ns, so the cycles to
+         * cover d ns is ceil(d * 3 / 20)); 64-bit until clamped to the slice */
         uint64_t t = machine.events[0].t, left = 1;
         if (t > machine.now)
-            left = (t - machine.now - 1) / VCLOCK_NS_PER_CHECK + 1;
+            left = ((t - machine.now) * 3 + 19) / 20;
+        if (left < 1)
+            left = 1;
         if (left < (uint64_t)n)
             n = (int32_t)left;
     }
@@ -114,7 +132,7 @@ void rt_tick(uint8_t *ram, cpu_t *c)
     if (irq_deliverable()) {
         /* c->pc is the check point's own address, stored by RT_CHECK just before this call
          * (recomp.h): where the interrupted code goes on, the frame's resume pc and EPC */
-        uint32_t epc = c->pc, resume = exc_raise(ram, c, 0, epc);
+        uint32_t epc = c->pc, resume = exc_raise(ram, c, 0, epc, 0);
         if (resume != epc)
             rt_stop(RT_STOP_STATUS, "an interrupt handler moved the resume pc from 0x%08X (the "
                     "interrupted check point) to 0x%08X: the runtime resumes only where it was "

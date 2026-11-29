@@ -1,6 +1,7 @@
-/* voodoo_null.c: the Voodoo Graphics card's registers, status and command dispatch, its
- * FIFOs and its video timing; the frame buffer and the drawing are voodoo_fb.c's, the
- * texture unit voodoo_tmu.c's.
+/* voodoo.c: the Voodoo Graphics card's registers, status and command dispatch, its FIFOs,
+ * the hold of its writer, and the DAC behind dacData; the video timing, the retrace and the
+ * swaps are voodoo_video.c's, the PCI configuration voodoo_pci.c's, the frame buffer and the
+ * drawing voodoo_fb.c's, the texture unit voodoo_tmu.c's.
  *
  * docs/analysis/hardware-usage.md: "Dynamic check: Voodoo accesses" (the address layout and
  * the registers written and read), "Measured values the runtime answers with" (the values
@@ -42,14 +43,11 @@
 #define REG_FASTFILL 0x49u
 #define REG_SWAPBUFFER 0x4Au
 #define REG_FBIINIT4 0x80u
-#define REG_BACKPORCH 0x82u
-#define REG_VIDEODIM 0x83u
 #define REG_FBIINIT0 0x84u
 #define REG_FBIINIT1 0x85u
 #define REG_FBIINIT2 0x86u
 #define REG_FBIINIT3 0x87u
-#define REG_HSYNC 0x88u
-#define REG_VSYNC 0x89u
+#define REG_CLUTDATA 0x8Au
 #define REG_DACDATA 0x8Bu
 
 #define SWIZZLE 0x100000u
@@ -118,27 +116,7 @@ static const struct {
 } POWER_ON[] = {{0x210, 0x00000410}, {0x214, 0x00201102}, {0x218, 0x80000040},
                 {0x21C, 0x001E4000}, {0x200, 0x00000001}};
 
-/* The PCI configuration words (same section, "PCI configuration"): vendor 0x121A, device 1
- * (word 0); revision 2 (word 2); BAR0 (word 4) reads back the base written with bit 3 set. */
-#define CFG_ID 0x0001121Au
-#define CFG_CLASS_REV 0x00000002u
-#define CFG_BAR0 4u
-#define CFG_BAR0_TYPE 0x8u
-#define CFG_INIT_ENABLE 0x10u   /* byte offset 0x40: initEnable */
-#define INIT_REMAP_DAC 0x4u     /* its bit 2, under which fbiInit2 read the DAC (measured) */
-
-/* The screen before the game programs the video timing: MAME's seattle.cpp, 57 Hz, 640 x 480
- * all visible, VBLANK at every frame from power-on (measured: the capture's frame counter
- * steps at multiples of 1/57 s since power-on, 296 x 17,543,859.6 ns at 5.1930 s). */
-#define AS_PER_S 1000000000000000000ull
-#define AS_PER_PS 1000000ull
-#define DEFAULT_HZ 57u
-#define DEFAULT_HEIGHT 480u
-#define DEFAULT_WIDTH 640u
-/* the line rates MAME's recompute_video_timing chooses between: standard, medium, VGA */
-#define LINE_HZ_STD 15750u
-#define LINE_HZ_MED 25000u
-#define LINE_HZ_VGA 31500u
+#define INIT_REMAP_DAC 0x4u /* initEnable bit 2, under which fbiInit2 read the DAC (measured) */
 
 enum { E_REG, E_LFB, E_TEX };
 struct entry {
@@ -152,8 +130,6 @@ static struct {
     uint8_t written[NREGS_VOODOO];
     uint32_t writes[NREGS_VOODOO], alt_writes[NREGS_VOODOO];
     uint64_t tex_writes;
-    uint32_t cfg[64];
-    int bar0_set;
     uint8_t dac[8], dac_set;   /* the DAC registers, and which have a value (bit n) */
     int latched;               /* a read has been latched since reset */
     uint8_t latch;
@@ -162,26 +138,22 @@ static struct {
     struct entry q[QUEUE_WRITES];
     uint32_t q_head, q_count, n_mem; /* the oldest n_mem writes are in the memory FIFO */
     uint32_t mem_entries;      /* the memory FIFO's size, 0 when it is off */
-    /* swaps (MAME's reg_swapbuffer_w, vblank_start, swap_buffers) */
-    uint32_t swaps_pending, vblank_count, swap_interval;
-    int swap_waiting;
-    /* the screen: VBLANK starts at ref + k * frame; its rows, its width in pixels, and the
-     * first row after the visible area */
-    uint64_t ref_ps, frame_as, frame_ps;
-    uint32_t height, width, vis_end;
-    /* the card's retrace, once the video timing is programmed */
-    int armed;
-    uint64_t retrace_next, retrace_len, irq_next;
     uint64_t last_ps;          /* the latest card time an access brought */
     /* the hold (MAME's stall_cpu, STALLED_UNTIL_FIFO_LWM) */
     int stalled;               /* the card is holding its writer */
     int dma_writer;            /* the writes now come from the GT64010's DMA, not the CPU */
     uint64_t holds_cpu, hold_cpu_ns, holds_dma; /* for the report */
+    int64_t fbi_startw, fbi_dwdx, fbi_dwdy;     /* the FBI's iterated W, 16.32 */
 } v;
 
 uint32_t voodoo_reg(uint32_t n)
 {
     return n < NREGS_VOODOO ? v.reg[n] : 0;
+}
+
+void voodoo_fbi_w(int64_t *startw, int64_t *dwdx, int64_t *dwdy)
+{
+    *startw = v.fbi_startw, *dwdx = v.fbi_dwdx, *dwdy = v.fbi_dwdy;
 }
 
 /* The card time of an access. The card's state holds times it has passed (the running
@@ -196,12 +168,6 @@ static uint64_t card_now(cpu_t *c, uint32_t phys, int size, int write, uint32_t 
                 "hw_reset", (unsigned long long)v.last_ps, (unsigned long long)now);
     v.last_ps = now;
     return now;
-}
-
-/* The virtual time (ns) at or after a card time. */
-static uint64_t to_ns(uint64_t ps)
-{
-    return ps <= VOODOO_ENTRY_PS ? 0 : (ps - VOODOO_ENTRY_PS + 999u) / 1000u;
 }
 
 /* --- the DAC ------------------------------------------------------------------------------ */
@@ -233,107 +199,6 @@ static void dac_write(cpu_t *c, uint32_t value)
                 "%u, never written since reset: its power-on value is not measured",
                 (unsigned)reg);
     v.latch = v.dac[reg], v.latched = 1;
-}
-
-/* --- video timing and the retrace (MAME's recompute_video_timing, screen_device::configure
- * and time_until_pos, adjust_vblank_start_timer, vblank_start, vblank_stop) --------------- */
-
-static void retrace_event(void *arg)
-{
-    (void)arg;
-    vblank_raise();
-    v.irq_next += v.frame_ps;
-    vclock_at(to_ns(v.irq_next), retrace_event, NULL);
-}
-
-/* The next time after `now` the beam reaches the start of row `row`: rows count from the
- * screen's VBLANK start, which is vis_end rows after row 0; a time within half a pixel
- * counts as past. */
-static uint64_t until_row(uint64_t now, uint32_t row)
-{
-    uint64_t scan = v.frame_ps / v.height, pixel = v.frame_ps / ((uint64_t)v.height * v.width);
-    uint64_t cur = now - v.ref_ps, target = ((row + v.height - v.vis_end) % v.height) * scan;
-    if (target <= cur + pixel / 2)
-        target += v.frame_ps;
-    while (target <= cur)
-        target += v.frame_ps;
-    return v.ref_ps + target;
-}
-
-static int in_retrace(uint64_t now)
-{
-    uint64_t last;
-    if (!v.armed || v.retrace_next < v.frame_ps || v.retrace_next <= now)
-        return 0;
-    last = v.retrace_next - v.frame_ps;
-    return last <= now && now < last + v.retrace_len;
-}
-
-static uint64_t abs_diff(uint64_t a, uint64_t b)
-{
-    return a > b ? a - b : b - a;
-}
-
-/* reg_video_w: once hSync, vSync, backPorch and videoDimensions are all non-zero (in their
- * register widths), the screen takes vtotal rows at the standard, medium or VGA line rate
- * whose frame is closest to its current one; it keeps the time of its last VBLANK start,
- * unless that is a new frame ago, when VBLANK starts now. The card's retrace runs from row
- * vSync-off to row 0. */
-static void video_timing(cpu_t *c, uint64_t now, uint32_t n, uint32_t value)
-{
-    uint32_t hs = v.reg[REG_HSYNC] & 0x3FFFFFFu, vs = v.reg[REG_VSYNC] & 0xFFFFFFFu;
-    uint32_t bp = v.reg[REG_BACKPORCH] & 0xFFFFFFu, dim = v.reg[REG_VIDEODIM] & 0x3FFFFFFu;
-    uint32_t vtotal, vbp, vvis, vmax, vsyncoff;
-    uint64_t std, med, vga, ds, dm, dv, frame, last;
-    if (!hs || !vs || !bp || !dim)
-        return;
-    if (in_retrace(now))
-        hw_stop(c, VOODOO_PHYS + 4 * n, 4, 1, value, "the video timing reprogrammed during "
-                "the vertical retrace: when MAME's model ends that retrace is not modelled");
-    vsyncoff = (vs >> 16) & 0xFFFu;
-    vtotal = vsyncoff + (vs & 0xFFFu);
-    /* every quantity the clock divides or steps by must be non-zero: the frame's rows (and
-     * so its period and its row period) and the row's pixels (hSync's fields plus 2, never
-     * zero) */
-    if (vtotal == 0 || ((hs >> 16) & 0x3FFu) + 1 + (hs & 0xFFu) + 1 == 0)
-        hw_stop(c, VOODOO_PHYS + 4 * n, 4, 1, value, "Voodoo video timing with zero total "
-                "lines or pixels (hSync 0x%08X, vSync 0x%08X, backPorch 0x%08X, "
-                "videoDimensions 0x%08X): MAME's model divides by them", (unsigned)hs,
-                (unsigned)vs, (unsigned)bp, (unsigned)dim);
-    vbp = (bp >> 16) & 0xFFu;
-    vvis = (dim >> 16) & 0x3FFu;
-    vmax = vbp + (vvis ? vvis - 1 : 0);
-    if (vmax > vtotal - 1)
-        vmax = vtotal - 1;
-    std = AS_PER_S / LINE_HZ_STD * vtotal;
-    med = AS_PER_S / LINE_HZ_MED * vtotal;
-    vga = AS_PER_S / LINE_HZ_VGA * vtotal;
-    ds = abs_diff(std, v.frame_as), dm = abs_diff(med, v.frame_as), dv = abs_diff(vga, v.frame_as);
-    frame = ds < dm && ds < dv ? std : dm < dv ? med : vga;
-    last = v.ref_ps + (now - v.ref_ps) / v.frame_ps * v.frame_ps;
-    v.frame_as = frame;
-    v.frame_ps = (frame + AS_PER_PS / 2) / AS_PER_PS;
-    if (now - last >= v.frame_ps)
-        last = now;
-    v.ref_ps = last;
-    v.height = vtotal;
-    v.width = ((hs >> 16) & 0x3FFu) + 1 + (hs & 0xFFu) + 1;
-    v.vis_end = vmax + 1;
-    v.retrace_next = until_row(now, vsyncoff);
-    v.retrace_len = until_row(v.retrace_next, 0) - v.retrace_next;
-    v.armed = 1;
-    v.irq_next = v.retrace_next;
-    vclock_cancel(retrace_event, NULL);
-    vclock_at(to_ns(v.irq_next), retrace_event, NULL);
-    vclock_reload(c); /* so the current slice ends at the first retrace */
-}
-
-int voodoo_vsync(uint64_t *next_ps, uint64_t *len_ps, uint64_t *period_ps)
-{
-    if (!v.armed)
-        return 0;
-    *next_ps = v.retrace_next, *len_ps = v.retrace_len, *period_ps = v.frame_ps;
-    return 1;
 }
 
 /* --- the FIFOs ------------------------------------------------------------------------------ */
@@ -390,8 +255,8 @@ static void check_release(void)
 static uint64_t hold_check_ps(void)
 {
     uint64_t t = v.op_end;
-    if (v.swap_waiting && v.armed && (!t || v.retrace_next < t))
-        t = v.retrace_next;
+    if (vvid_swap_waiting() && vvid_armed() && (!t || vvid_retrace_next() < t))
+        t = vvid_retrace_next();
     return t;
 }
 
@@ -404,7 +269,7 @@ static void hold(cpu_t *c, uint32_t phys, int size, uint32_t value)
         /* a signal ends the run here too (machine.h, rt_poll_signal): the held store is
          * already queued, so the guest instruction is complete as far as anything can see */
         rt_poll_signal();
-        uint64_t t = to_ns(hold_check_ps()), now = vclock_now(c);
+        uint64_t t = voodoo_ps_to_ns(hold_check_ps()), now = vclock_now(c);
         if (t > now) {
             vclock_advance(c, t - now);
             v.hold_cpu_ns += t - now;
@@ -466,15 +331,11 @@ static uint32_t float_fixed32(uint32_t data, int bits)
     return (data & 0x80000000u) ? 0 - m : m;
 }
 
-/* swap_buffers: the buffers rotate, a pending swap is done, and a running command's queue
- * goes on from `at` */
+/* swap_buffers: the buffers rotate, a pending swap is done (voodoo_video.c), and a running
+ * command's queue goes on from `at` */
 static void swap_now(uint64_t at)
 {
-    vfb_swap();
-    if (v.swaps_pending)
-        v.swaps_pending--;
-    v.vblank_count = 0;
-    v.swap_waiting = 0;
+    vvid_swap();
     if (v.op_end)
         v.op_end = at;
 }
@@ -496,6 +357,19 @@ static uint32_t execute_reg(cpu_t *c, uint32_t chips, uint32_t n, uint32_t value
         else if ((n >= 0x28u && n <= 0x2Cu) || (n >= 0x30u && n <= 0x34u) ||
                  (n >= 0x38u && n <= 0x3Cu))
             v.reg[n - 0x20u] = float_fixed32(value, 12);
+        /* the FBI's iterated W (16.32), set by the fixed W registers (startW, dWdX, dWdY)
+         * shifted up 2 or by their float twins (fstartW, fdWdX, fdWdY), so the pixel pipeline
+         * has the real per-pixel W whichever the game wrote (MAME's reg_startw_w /
+         * reg_fstartw_w, chipmask bit 0) */
+        switch (n) {
+        case 0x0Fu: v.fbi_startw = (int64_t)(int32_t)value << 2; break;
+        case 0x17u: v.fbi_dwdx = (int64_t)(int32_t)value << 2; break;
+        case 0x1Fu: v.fbi_dwdy = (int64_t)(int32_t)value << 2; break;
+        case 0x2Fu: v.fbi_startw = voodoo_float_fixed(value, 32); break;
+        case 0x37u: v.fbi_dwdx = voodoo_float_fixed(value, 32); break;
+        case 0x3Fu: v.fbi_dwdy = voodoo_float_fixed(value, 32); break;
+        default: break;
+        }
     }
     if (tmu)
         tmu_reg_write(n, value);
@@ -507,14 +381,14 @@ static uint32_t execute_reg(cpu_t *c, uint32_t chips, uint32_t n, uint32_t value
     case REG_FASTFILL:
         cycles = vfb_fastfill(&why);
         break;
-    case REG_SWAPBUFFER:
-        v.swap_waiting = 1;
-        v.swap_interval = (value >> 1) & 0xFFu;
+    case REG_SWAPBUFFER: {
+        uint32_t interval = vvid_swapbuffer(value);
         if (!(value & 1u))
             swap_now(at);
         else
-            cycles = (uint32_t)((v.swap_interval + 1) * CLOCK_HZ / 10);
+            cycles = (uint32_t)((interval + 1) * CLOCK_HZ / 10);
         break;
+    }
     case REG_FBIINIT0:
         if (!fbi)
             break;
@@ -533,12 +407,16 @@ static uint32_t execute_reg(cpu_t *c, uint32_t chips, uint32_t n, uint32_t value
         if (fbi)
             vfb_layout(v.reg[REG_FBIINIT1], v.reg[REG_FBIINIT2]);
         break;
-    case REG_BACKPORCH:
-    case REG_VIDEODIM:
-    case REG_HSYNC:
-    case REG_VSYNC:
+    case VREG_BACKPORCH:
+    case VREG_VIDEODIM:
+    case VREG_HSYNC:
+    case VREG_VSYNC:
         if (fbi)
-            video_timing(c, at, n, value);
+            vvid_timing(c, at, n, value);
+        break;
+    case REG_CLUTDATA:
+        if (fbi)
+            vscr_clut_write(value); /* the DAC colour table (voodoo_screen.c) */
         break;
     case REG_DACDATA:
         if (fbi)
@@ -593,19 +471,20 @@ static void card_advance(cpu_t *c, uint64_t now)
 {
     for (;;) {
         int op = v.op_end && v.op_end <= now;
-        int vb = v.armed && v.retrace_next <= now;
-        if (op && (!vb || v.op_end <= v.retrace_next)) {
-            run_fifo(c, vb ? v.retrace_next : now);
+        int vb = vvid_armed() && vvid_retrace_next() <= now;
+        if (op && (!vb || v.op_end <= vvid_retrace_next())) {
+            run_fifo(c, vb ? vvid_retrace_next() : now);
         } else if (vb) {
-            uint64_t at = v.retrace_next;
-            v.retrace_next += v.frame_ps;
-            if (v.vblank_count < 250)
-                v.vblank_count++;
-            if (v.swap_waiting && v.vblank_count >= v.swap_interval) {
+            uint64_t at = vvid_retrace_next();
+            /* the frame about to end shows the current front; a swap at this retrace changes
+             * the front but is seen only from the next frame (MAME captures before its swap) */
+            vfb_latch_shown();
+            if (vvid_vblank_start()) { /* a waiting swap whose interval has passed */
                 swap_now(at);
                 while (v.op_end && v.op_end <= at)
                     run_fifo(c, at);
             }
+            vscr_vblank(at); /* the frame boundary: the dumps' and the harness's hook */
         } else {
             check_release();
             return;
@@ -644,10 +523,10 @@ static uint32_t reg_of(cpu_t *c, uint32_t off, int size, int write, uint32_t val
  * while it is off) and the swaps pending (28 to 30, at most 7). */
 static uint32_t status(uint64_t now)
 {
-    uint32_t r = pci_space() / 2, mem = 0xFFFFu;
+    uint32_t r = pci_space() / 2, mem = 0xFFFFu, pending = vvid_swaps_pending();
     if (r > 0x3Fu)
         r = 0x3Fu;
-    if (in_retrace(now))
+    if (vvid_in_retrace(now))
         r |= 0x40u;
     if (v.op_end)
         r |= 0x380u;
@@ -657,7 +536,7 @@ static uint32_t status(uint64_t now)
         mem = space < 0xFFFFu ? space : 0xFFFFu;
     }
     r |= mem << 12;
-    r |= (v.swaps_pending < 7 ? v.swaps_pending : 7) << 28;
+    r |= (pending < 7 ? pending : 7) << 28;
     return r;
 }
 
@@ -677,13 +556,13 @@ static uint32_t reg_read(cpu_t *c, uint32_t off, int size)
     if (!readable(n))
         hw_stop(c, phys, 4, 0, 0, "Voodoo register 0x%03X is not one the game read in MAME "
                 "(voodoo-reads.txt), so what it reads as is not known", (unsigned)(4 * n));
-    if (n == REG_FBIINIT2 && (v.cfg[CFG_INIT_ENABLE] & INIT_REMAP_DAC)) {
+    if (n == REG_FBIINIT2 && (vpci_init_enable() & INIT_REMAP_DAC)) {
         if (!v.latched)
             hw_stop(c, phys, 4, 0, 0, "fbiInit2 read with PCI initEnable bit 2 set reads the "
                     "DAC's latched data, and no DAC read was requested since reset");
         return v.latch;
     }
-    if (n == REG_FBIINIT3 && (v.cfg[CFG_INIT_ENABLE] & INIT_REMAP_DAC))
+    if (n == REG_FBIINIT3 && (vpci_init_enable() & INIT_REMAP_DAC))
         hw_stop(c, phys, 4, 0, 0, "fbiInit3 read with PCI initEnable bit 2 set: whether it "
                 "reads the DAC too is not measured (the game never made such a read)");
     if (!v.written[n])
@@ -710,7 +589,7 @@ static void reg_write(cpu_t *c, uint32_t off, int size, uint32_t value)
     if (n == REG_STATUS)
         hw_stop(c, phys, 4, 1, value, "a write of the Voodoo status register, which the game "
                 "never made in MAME");
-    if (is_fbiinit(n) && !(v.cfg[CFG_INIT_ENABLE] & INIT_WRITE_ENABLE))
+    if (is_fbiinit(n) && !(vpci_init_enable() & INIT_WRITE_ENABLE))
         hw_stop(c, phys, 4, 1, value, "an fbiInit write while PCI initEnable bit 0 is clear "
                 "(the card may ignore it; the game made none in MAME)");
     card_advance(c, now);
@@ -719,8 +598,8 @@ static void reg_write(cpu_t *c, uint32_t off, int size, uint32_t value)
         return;
     }
     if (n == REG_SWAPBUFFER)
-        v.swaps_pending++;
-    if (v.op_end && (v.cfg[CFG_INIT_ENABLE] & INIT_PCI_FIFO)) {
+        vvid_swap_queued();
+    if (v.op_end && (vpci_init_enable() & INIT_PCI_FIFO)) {
         enqueue(c, phys, 4, (struct entry){E_REG, (uint8_t)chips, 4, (uint16_t)n, off, value});
         return;
     }
@@ -766,7 +645,7 @@ void voodoo_write(cpu_t *c, uint32_t off, int size, uint32_t value)
     }
     now = card_now(c, phys, size, 1, value);
     card_advance(c, now);
-    if (v.op_end && (v.cfg[CFG_INIT_ENABLE] & INIT_PCI_FIFO))
+    if (v.op_end && (vpci_init_enable() & INIT_PCI_FIFO))
         enqueue(c, phys, size, e);
     else
         execute(c, &e, now);
@@ -784,7 +663,7 @@ int voodoo_holding(void)
 
 uint64_t voodoo_hold_check_ns(void)
 {
-    return to_ns(hold_check_ps());
+    return voodoo_ps_to_ns(hold_check_ps());
 }
 
 void voodoo_hold_counts(uint64_t *cpu, uint64_t *cpu_ns, uint64_t *dma)
@@ -812,73 +691,21 @@ uint64_t voodoo_tex_writes(void)
     return v.tex_writes;
 }
 
-/* --- PCI configuration ------------------------------------------------------------------- */
-
-int voodoo_cfg_read(uint32_t word, uint32_t *out, const char **why)
-{
-    switch (word) {
-    case 0:
-        *out = CFG_ID;
-        return 0;
-    case 2:
-        *out = CFG_CLASS_REV;
-        return 0;
-    case CFG_BAR0:
-        if (!v.bar0_set) {
-            *why = "BAR0 read before slot 0x110 mapped the card (its value then is not "
-                   "measured)";
-            return -1;
-        }
-        *out = (v.cfg[CFG_BAR0] & ~0xFu) | CFG_BAR0_TYPE;
-        return 0;
-    default:
-        *why = "a word the game never read in MAME (voodoo-reads.txt), so what it reads as is "
-               "not known";
-        return -1;
-    }
-}
-
-/* The words the game wrote through slot 0x0F8 (measured, voodoo-reads.txt: hardware-usage.md,
- * "PCI configuration"): 1 (byte offset 0x04), 0x10 (0x40, initEnable), 0x11 (0x44), 0x12
- * (0x48), 0x30 (0xC0) and 0x38 (0xE0). BAR0 is written only by slot 0x110
- * (voodoo_cfg_map_bar0), so a BAR-sizing write never reaches it. */
-static const uint8_t CFG_WRITTEN[] = {0x01, 0x10, 0x11, 0x12, 0x30, 0x38};
-
-int voodoo_cfg_write(uint32_t word, uint32_t value, const char **why)
-{
-    for (size_t i = 0; i < sizeof CFG_WRITTEN; i++)
-        if (CFG_WRITTEN[i] == word) {
-            v.cfg[word] = value;
-            return 0;
-        }
-    *why = "a write of a word the game never wrote in MAME (it wrote byte offsets 0x04, 0x40, "
-           "0x44, 0x48, 0xC0 and 0xE0, and BAR0 only through slot 0x110)";
-    return -1;
-}
-
-void voodoo_cfg_map_bar0(uint32_t base)
-{
-    v.cfg[CFG_BAR0] = base;
-    v.bar0_set = 1;
-}
-
 /* Power-on: the registers' measured first values, the DAC, idle, both FIFOs empty and the
- * memory FIFO off, MAME's default screen and no retrace, the frame buffer and the TMU. */
+ * memory FIFO off, the PCI configuration, MAME's default screen and no retrace, the frame
+ * buffer and the TMU. */
 void voodoo_reset(void)
 {
-    vclock_cancel(retrace_event, NULL);
+    vvid_reset();
     memset(&v, 0, sizeof v);
+    vpci_reset();
     v.dac[5] = DAC_REG5_POWER_ON;
     v.dac_set = 1u << 5;
     for (size_t i = 0; i < sizeof POWER_ON / sizeof POWER_ON[0]; i++) {
         v.reg[POWER_ON[i].reg / 4] = POWER_ON[i].value;
         v.written[POWER_ON[i].reg / 4] = 1;
     }
-    v.frame_as = AS_PER_S / DEFAULT_HZ;
-    v.frame_ps = (v.frame_as + AS_PER_PS / 2) / AS_PER_PS;
-    v.height = DEFAULT_HEIGHT;
-    v.width = DEFAULT_WIDTH;
-    v.vis_end = DEFAULT_HEIGHT;
     vfb_reset();
     tmu_reset();
+    vscr_reset();
 }

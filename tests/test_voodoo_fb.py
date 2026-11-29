@@ -1,5 +1,5 @@
 """The Voodoo model's frame buffer, drawing and texture unit (runtime/hw/voodoo_fb.c and
-voodoo_tmu.c, through voodoo_null.c), against docs/analysis/hardware-usage.md, "The Voodoo
+voodoo_tmu.c, through voodoo.c), against docs/analysis/hardware-usage.md, "The Voodoo
 model", and against MAME: `voodoo-ramp.txt` replayed at its recorded times, with the PCI
 configuration writes of `voodoo-reads.txt`, must give every read the value MAME returned.
 
@@ -75,6 +75,57 @@ def dither565(color, x, y):
 
 def plain565(color):
     return (color >> 19 & 31) << 11 | (color >> 10 & 63) << 5 | (color >> 3 & 31)
+
+
+def ex5(v):
+    v &= 0x1F
+    return v << 3 | v >> 2
+
+
+def ex6(v):
+    v &= 0x3F
+    return v << 2 | v >> 4
+
+
+def ex4(v):
+    v &= 0xF
+    return v << 4 | v
+
+
+def lfb_decode(fmt, v):
+    """The write-format decode of one source unit (voodoo_fb.c's lfb_decode): 8-bit (r, g, b),
+    an 8-bit alpha, a 16-bit depth, and whether the format carries colour, alpha and depth."""
+    r = g = b = 0
+    a, depth = 0xFF, 0
+    col = alp = dep = False
+    if fmt == 0:
+        r, g, b, col = ex5(v >> 11), ex6(v >> 5), ex5(v), True
+    elif fmt == 1:
+        r, g, b, col = ex5(v >> 10), ex5(v >> 5), ex5(v), True
+    elif fmt == 2:
+        r, g, b, col, alp = ex5(v >> 10), ex5(v >> 5), ex5(v), True, True
+        a = 0xFF if v & 0x8000 else 0
+    elif fmt == 3:
+        r, g, b, a, col, alp = ex4(v >> 8), ex4(v >> 4), ex4(v), ex4(v >> 12), True, True
+    elif fmt == 4:
+        r, g, b, col = v >> 16 & 0xFF, v >> 8 & 0xFF, v & 0xFF, True
+    elif fmt == 5:
+        r, g, b, a, col, alp = v >> 16 & 0xFF, v >> 8 & 0xFF, v & 0xFF, v >> 24 & 0xFF, True, True
+    elif fmt == 12:
+        r, g, b, depth, col, dep = ex5(v >> 11), ex6(v >> 5), ex5(v), v >> 16 & 0xFFFF, True, True
+    elif fmt == 13:
+        r, g, b, depth, col, dep = ex5(v >> 10), ex5(v >> 5), ex5(v), v >> 16 & 0xFFFF, True, True
+    elif fmt == 14:
+        r, g, b, depth, col, dep = ex5(v >> 10), ex5(v >> 5), ex5(v), v >> 16 & 0xFFFF, True, True
+        a, alp = (0xFF if v & 0x8000 else 0), True
+    elif fmt == 15:
+        depth, dep = v & 0xFFFF, True
+    return (r, g, b), a, depth, col, alp, dep
+
+
+def pack565(r, g, b):
+    """vfb_dither with fbzMode bit 8 clear: the top bits, no dither."""
+    return (r >> 3) << 11 | (g >> 2) << 5 | (b >> 3)
 
 
 def setup(tiles=8, pages=64, fbiinit3=0):
@@ -154,56 +205,99 @@ class FrameBufferTest(HwTestCase):
         self.stops(setup() + [pixel(3, 3)], "physical 0x08401806", "not written since reset")
 
     def test_non_flat_triangle_dropped(self):
-        """A triangle whose modes enable a feature the model does not implement (a depth
-        test, alpha blending, bilinear filtering: modes attract mode uses) is counted under
-        that reason and dropped, and its draw buffer is flagged (decision 2: per buffer): any
-        LFB read of that buffer stops, also far outside the triangle, while the other colour
-        buffer reads; a fastfill of the whole buffer clears the flag, a partial one does not.
-        A depth-writing mode (fbzMode bit 10) flags the aux buffer too."""
+        """After the texture unit lands (Task 7), only trilinear filtering (textureMode bit 30),
+        which the capture never enables, is still a drop reason; perspective, mip-mapping,
+        bilinear, the texture formats and the texture combine are drawn. A triangle whose
+        texture modes need trilinear is counted under it and dropped, and its draw buffer is
+        flagged (decision 2: per buffer): any LFB read of that buffer stops, also far outside
+        the triangle, while the other colour buffer reads; a fastfill of the whole buffer clears
+        the flag, a partial one does not. A mode that also writes the aux buffer (fbzMode bit 10)
+        flags the aux buffer too."""
         tex = [reg(TLOD, 0), reg(TEXBASE, 0), wr(4, TEX, 0x22221111)]
-        cases = [("depth", [], 0x210, 0x2),
-                 ("alpha_blend", [reg(ALPHAMODE, 0x10)], 0x200, 0x2),
-                 ("bilinear", tex + [reg(TEXMODE, RGB565_LOCAL | 0x4)], 0x200, 0x08000001)]
-        for reason, modes, fbz, colorpath in cases:
+        trilinear = RGB565_LOCAL | (1 << 30)
+        cases = [("trilinear", tex + [reg(TEXMODE, trilinear)], 0x200)]
+        for reason, modes, fbz in cases:
             with self.subTest(reason=reason):
                 before = setup() + buffers(0x204080, 0x408020, 0x5555) + modes
-                draw = triangle(RAMP_TRIANGLE, 0x808080, fbz=fbz, colorpath=colorpath)
+                draw = triangle(RAMP_TRIANGLE, fbz=fbz, colorpath=0x08000001)
                 out, _ = self.drive(before + draw + ["dropped"] + read_in(1, 40, 40)
                                     + read_in(2, 40, 40))
                 counts = [int(n) for n in out.all("dropped")[0]]
                 self.assertEqual(counts, [int(r == reason) for r in REASONS])
                 self.assertEqual(self.rds(out), [plain565(0x408020), 0x5555])
                 self.stops(before + draw + read_in(0, 300, 200), "does not render")
-                after = [reg(ALPHAMODE, 0)]
-                out, _ = self.drive(before + draw + after + fill(0x204080, 512, 256)
-                                    + read_in(0, 1, 1))
+                out, _ = self.drive(before + draw + fill(0x204080, 512, 256) + read_in(0, 1, 1))
                 self.assertEqual(self.rds(out), [plain565(0x204080)])
-                self.stops(before + draw + after + fill(0x204080) + read_in(0, 1, 1),
+                self.stops(before + draw + fill(0x204080) + read_in(0, 1, 1),
                            "does not render")
-        before = setup() + buffers(0x204080, 0x408020, 0x5555)
-        draw = triangle(RAMP_TRIANGLE, 0x808080, fbz=0x610)
+        # a dropped textured triangle that also writes the aux buffer flags it too
+        before = setup() + buffers(0x204080, 0x408020, 0x5555) + tex
+        before += [reg(TEXMODE, trilinear)]
+        draw = triangle(RAMP_TRIANGLE, fbz=0x600, colorpath=0x08000001)  # rgb + aux write
         self.stops(before + draw + read_in(2, 40, 40), "does not render")
         # draw buffer 2: nothing is written, the drop is counted under its own reason
+        before = setup() + buffers(0x204080, 0x408020, 0x5555)
         out, _ = self.drive(before + triangle(RAMP_TRIANGLE, 0x808080, fbz=0x8200)
                             + ["dropped"] + read_in(0, 1, 1))
         self.assertEqual([int(n) for n in out.all("dropped")[0]],
                          [int(r == "no_buffer") for r in REASONS])
         self.assertEqual(self.rds(out), [plain565(0x204080)])
 
-    def test_dropped_lfb_write_flags_buffers(self):
-        """An LFB write in a mode the model does not implement (format 1, 16-bit RGB 555;
-        format 4, 32-bit RGB; format 12, depth and RGB 565) flags its write-select buffer and
-        the aux buffer: reads of both stop anywhere in them; the other colour buffer reads."""
-        before = setup() + buffers(0x204080, 0x408020, 0x5555)
-        for fmt, size in ((1, 2), (4, 4), (12, 4)):
+    def test_lfb_formats(self):
+        """Every lfbMode write format lands as the expected pixel (no format is dropped now):
+        the 16-bit colour formats (0 RGB 565, 1 RGB x555, 2 ARGB 1555, 3 ARGB 4444) write two
+        pixels a word, the 32-bit ones (4 RGB x888, 5 ARGB 8888, and the depth-and-colour pairs
+        12/13/14) one; format 15 writes a 16-bit depth into the aux buffer. The colour is the
+        decoded 565 (fbzMode dither off); no write is counted as dropped."""
+        base = setup() + fill(0, 512, 256) + [reg(FBZMODE, 0)]  # a clean front buffer, no dither
+        # the 16-bit colour formats: a word is two pixels (low half 20, high half 21)
+        for fmt in (0, 1, 2, 3):
+            word = 0x12345678
+            lo, hi = word & 0xFFFF, word >> 16
+            (lr, lg, lb), _, _, _, _, _ = lfb_decode(fmt, lo)
+            (hr, hg, hb), _, _, _, _, _ = lfb_decode(fmt, hi)
+            cmds = base + [reg(LFBMODE, fmt), wr(4, LFB + 4 * 10, word)]
+            cmds += read_in(0, 20, 0) + [pixel(21, 0)] + ["dropped"]
+            out, _ = self.drive(cmds)
             with self.subTest(fmt=fmt):
-                value = 0x5678 if size == 2 else 0x12345678
-                write = [reg(LFBMODE, fmt), wr(size, LFB + 0x100, value)]
-                out, _ = self.drive(before + write + ["dropped"] + read_in(1, 40, 40))
-                self.assertEqual(int(out.all("dropped")[0][REASONS.index("lfb_mode")]), 1)
-                self.assertEqual(self.rds(out), [plain565(0x408020)])
-                self.stops(before + write + read_in(0, 300, 200), "does not render")
-                self.stops(before + write + read_in(2, 300, 200), "does not render")
+                self.assertEqual(self.rds(out),
+                                 [pack565(lr, lg, lb), pack565(hr, hg, hb)])
+                self.assertEqual([int(n) for n in out.all("dropped")[0]], [0] * len(REASONS))
+        # the 32-bit colour formats: one pixel a word, at index 20
+        for fmt, word in ((4, 0x00123456), (5, 0x80123456), (12, 0xFFFF1234),
+                          (13, 0xFFFF1234), (14, 0xFFFF9234)):
+            (r, g, b), _, depth, _, _, has_depth = lfb_decode(fmt, word)
+            cmds = base + [reg(LFBMODE, fmt), wr(4, LFB + 4 * 20, word)] + read_in(0, 20, 0)
+            cmds += ["dropped"]
+            out, _ = self.drive(cmds)
+            with self.subTest(fmt=fmt):
+                self.assertEqual(self.rds(out), [pack565(r, g, b)])
+                self.assertEqual([int(n) for n in out.all("dropped")[0]], [0] * len(REASONS))
+        # format 15: a 16-bit depth into the aux buffer, two per word
+        aux = setup() + [reg(ZACOLOR, 0)] + fill(0, 512, 256, fbz=0x400) + [reg(FBZMODE, 0)]
+        out, _ = self.drive(aux + [reg(LFBMODE, 0xF), wr(4, LFB + 4 * 10, 0x12345678)]
+                            + read_in(2, 20, 0) + [pixel(21, 0)] + ["dropped"])
+        self.assertEqual(self.rds(out), [0x5678, 0x1234])
+        self.assertEqual([int(n) for n in out.all("dropped")[0]], [0] * len(REASONS))
+
+    def test_lfb_pipeline_blends(self):
+        """An LFB write through the pixel pipeline (lfbMode bit 8) with alpha blending blends
+        the source over the destination, so the result depends on the destination pixel (a raw
+        write would not): with both blend factors ONE the result is the clamped sum of the
+        source and destination colours."""
+        src, dst = 0x3186, 0x2104  # two 565 colours
+        (sr, sg, sb), _, _, _, _, _ = lfb_decode(0, src)
+        (dr, dg, db), _, _, _, _, _ = lfb_decode(0, dst)
+        clamp = lambda v: min(v, 255)
+        want = pack565(clamp(sr + dr), clamp(sg + dg), clamp(sb + db))
+        pre = setup() + [reg(FBZMODE, 0), reg(LFBMODE, 0), wr(2, LFB + 2 * 30, dst)]
+        # fbzColorPath 0 passes the source colour through; alphaMode 0x4410 = blend on, src ONE,
+        # dst ONE; fbzMode 0x200 writes RGB with no dither
+        pipe = [reg(FBZCOLORPATH, 0), reg(ALPHAMODE, 0x4410), reg(FBZMODE, 0x200),
+                reg(LFBMODE, 0x100), wr(2, LFB + 2 * 30, src)]
+        out, _ = self.drive(pre + pipe + read_in(0, 30, 0))
+        self.assertEqual(self.rds(out), [want])
+        self.assertNotEqual(want, pack565(sr, sg, sb))  # a raw write would store the source
 
     def test_textured_triangle(self):
         """A point-sampled RGB 565 texel passed through by the texture combine is the pixel:

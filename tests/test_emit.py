@@ -246,17 +246,21 @@ class EmitStaticTest(unittest.TestCase):
     def test_fp_divide_goes_through_the_shared_helpers(self):
         # rc_div_s / rc_div_d in recomp.h hold the divide-by-zero trap: emitted code and the
         # interpreter both divide through them (recip.s as 1 / x), never with a plain `/`
+        # (the last argument: in a delay slot, so a trap records the branch and BD)
         div_s = emit.statement(mips.decode(A("div.s", fd=0, fs=1, ft=2), 0), 0)
-        self.assertEqual(div_s, ["rc_set_fs(c, 0, rc_div_s(c, rc_fs(c, 1), rc_fs(c, 2)));"])
-        div_d = emit.statement(mips.decode(A("div.d", fd=4, fs=6, ft=8), 0), 0)
-        self.assertEqual(div_d, ["rc_set_fd(c, 4, rc_div_d(c, rc_fd(c, 6), rc_fd(c, 8)));"])
+        self.assertEqual(div_s, ["rc_set_fs(c, 0, rc_div_s(c, rc_fs(c, 1), rc_fs(c, 2), 0));"])
+        div_d = emit.statement(mips.decode(A("div.d", fd=4, fs=6, ft=8), 0), 0,
+                               in_delay_slot=True)
+        self.assertEqual(div_d, ["rc_set_fd(c, 4, rc_div_d(c, rc_fd(c, 6), rc_fd(c, 8), 1));"])
         recip = emit.statement(mips.decode(A("recip.s", fd=0, fs=1), 0), 0)
-        self.assertEqual(recip, ["rc_set_fs(c, 0, rc_div_s(c, 1.0f, rc_fs(c, 1)));"])
+        self.assertEqual(recip, ["rc_set_fs(c, 0, rc_div_s(c, 1.0f, rc_fs(c, 1), 0));"])
+        recip = emit.statement(mips.decode(A("recip.s", fd=0, fs=1), 0), 0, in_delay_slot=True)
+        self.assertEqual(recip, ["rc_set_fs(c, 0, rc_div_s(c, 1.0f, rc_fs(c, 1), 1));"])
         with open(os.path.join(REPO, "runtime", "interp", "interp.c")) as f:
             interp = f.read()
-        self.assertIn("rc_div_s(c, a, b)", interp)
-        self.assertIn("rc_div_d(c, a, b)", interp)
-        self.assertIn("rc_div_s(c, 1.0f, a)", interp)
+        self.assertIn("rc_div_s(c, a, b, slot)", interp)
+        self.assertIn("rc_div_d(c, a, b, slot)", interp)
+        self.assertIn("rc_div_s(c, 1.0f, a, slot)", interp)
         self.assertNotIn("a / b", interp)
         self.assertNotIn("1.0f / a", interp)
 

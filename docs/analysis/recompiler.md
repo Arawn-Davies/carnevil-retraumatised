@@ -20,9 +20,15 @@ writes:
 - `funcs_000.c` to `funcs_032.c`: 33 files of 64 functions each (the last has 45), in address
   order;
 - `func_table.c`: `recomp_lookup`, a binary search over a sorted table of every function start,
-  loader slots and interpreted functions included, and `rt_switch_kind`, which names the
-  host-switch points (below);
-- `manifest.toml`, written last: the EXE's SHA-256 and the counts. For the supported revision:
+  loader slots and interpreted functions included; `rt_switch_kind`, which names the
+  host-switch points (below); and, since M3 Task 4, `rt_block_cost` with `rt_blocks[]`, a binary
+  search over every basic block's leader and cycle cost, so the interpreter charges a block the
+  same cost the generated code's `RT_COST` charges (the clock follows the work, [runtime.md](runtime.md));
+- `manifest.toml`, written last: the recompiler's format (3 since M3 Task 4: `RT_COST` per basic
+  block and the `rt_blocks` table; 2 added the functions file's hash and the delay-slot flag of
+  `rt_break` and the divides), the EXE's SHA-256, the SHA-256 of the functions file and the
+  counts. `make carnevil` refuses a folder whose format or functions-file hash is not the current
+  one, saying to run `make recomp` (`checkgenerated`; M2 review M8). For the supported revision:
   2,093 functions in 33 files, 29 loader stubs, 0 interpreted functions, 91 jump tables, 0
   `jr`s left to `rt_jump`.
 
@@ -68,9 +74,9 @@ The generated C, the interpreter and any runtime share one header.
   even register n is half n, low word, and half n + 1), FCSR without its condition bits, the 8
   condition bits apart in `fcc`, the PC (kept at every instruction by the interpreter; in
   generated code stored at a check point that ticks and before an FP divide, and at loads,
-  stores and calls only when built with `--trace-pc`), `slice`, the check points left until
-  the runtime's clock is next
-  advanced (below), and a pointer for the runtime's own data.
+  stores and calls only when built with `--trace-pc`), `slice`, the CPU cycles left before the
+  runtime's clock is next serviced (Task 4: `RT_COST` charges a basic block its cycles, and the
+  check at which `slice` reaches 0 or below ticks), and a pointer for the runtime's own data.
 - **Memory**: `mem_r8`, `mem_r16`, `mem_r32` (zero-extended; the caller sign-extends) and
   `mem_w8`, `mem_w16`, `mem_w32`. An access is RAM when it lies in kseg0 (0x80000000) or kseg1
   (0xA0000000) below 8 MB, or in kuseg from 0x00040000 to 8 MB, which the loader's TLB maps
@@ -107,10 +113,23 @@ The generated C, the interpreter and any runtime share one header.
   environment is the process's (per thread), and only `rt_set_fcsr` sets it, so a runtime
   that loads a state or switches host context or thread re-applies it with
   `rt_set_fcsr(c, rt_get_fcsr(c))`.
-- **`RT_CHECK(ram, c, at)`**: `if (--c->slice <= 0) { c->pc = at; rt_tick(ram, c); }`. Time
-  is counted in check points: the runtime's clock advances by the checks used whenever
-  `slice` runs out. `at` is the address execution goes on at after the check (below); it is
-  stored only on the slow path, so the fast path is what it was.
+- **`RT_CHECK(ram, c, at)`**: `if (c->slice <= 0) { c->pc = at; rt_tick(ram, c); }` (Task 4: no
+  longer `--c->slice`). It only tests whether the slice has run out; `RT_COST` counts the time.
+  `at` is the address execution goes on at after the check (below); it is stored only on the
+  slow path, so the fast path is a compare.
+- **`RT_COST(c, n)`**: `(c)->slice -= (int32_t)(n)`, the first statement of every basic block,
+  after that block's `RT_CHECK` where one is present (Task 4; the clock follows the work,
+  [runtime.md](runtime.md), "The clock"). `c->slice` holds CPU cycles; `n` is the block's
+  instruction count, its delay slot counted once, which is the block's cycle cost to within the
+  measured 0.1% ([frame-capture.md](frame-capture.md), "One MAME cycle in instructions"). The
+  whole block is charged on entry, so a bus access, loader call or host switch inside it reads
+  the same virtual time the interpreter does, which charges the same block the same cost from
+  the generated block table.
+- **`rt_block_cost(uint32_t addr)`** and **`rt_blocks[]`**: `func_table.c` writes every basic
+  block's leader and cost (`functions.basic_blocks`), and a binary search over them, so the
+  interpreter charges a block the same cost the generated code's `RT_COST` does at the same
+  address; code outside any recompiled function returns 0 and is charged one instruction at a
+  time.
 
 Every C file is built with `-std=c11 -O2 -ffp-contract=off -frounding-math
 -fno-strict-aliasing -fwrapv`, never `-ffast-math`. `-ffp-contract=off` stops the compiler
@@ -156,9 +175,12 @@ and runs all 152 function captures through it (both modes for the impure ones).
   loader stand-in. A `jal` straight into the block becomes `rt_loader` inline (279 sites); a
   `j` into it becomes `rt_loader` and `return`. A conditional branch into the block is an
   error; reached code has none.
-- **`break`**: `rt_break(ram, c, addr, code)` with the instruction's 20-bit code field (bits 6
-  to 25), then the next instruction. All 39 `break`s of reached code are emitted (M1 emitted
-  38: the 39th, 0x80151AD0, is in the yield, then interpreted).
+- **`break`**: `rt_break(ram, c, addr, code, 0)` with the instruction's 20-bit code field
+  (bits 6 to 25), then the next instruction; in a branch's delay slot `rt_break(ram, c,
+  branch, code, 1)`, with the branch's address, which a trap there records as EPC with Cause
+  bit 31 (BD) set ([runtime](runtime.md), "A trap in a delay slot"); none of the game's is.
+  All 39 `break`s of reached code are emitted (M1 emitted 38: the 39th, 0x80151AD0, is in
+  the yield, then interpreted).
 - **Host-switch points** (3, from the manual file, below): the slot, then
   `rt_host_switch(ram, c, RT_SWITCH_<KIND>)`; after a resume (a `jr ra`) the code at the
   address after the slot follows, after a yield or an exit (a `j`) the function returns.
@@ -167,7 +189,11 @@ and runs all 152 function captures through it (both modes for the impure ones).
   dividend finite and non-zero and the FCSR enable bit 10 set, then return the IEEE result.
   The generated code stores the instruction's address in `c->pc` before each of them (320
   stores in the game's code), as the interpreter does at every instruction, so the trap is
-  raised with the dividing instruction's address in both modes.
+  raised with the dividing instruction's address in both modes. For a divide in a delay slot
+  (35 of them) it stores the branch's address instead and passes the divide's delay-slot
+  flag (the last argument of `rc_div_s` and `rc_div_d`), as the interpreter does, so the trap
+  records EPC = the branch with BD set; the copy of a slot emitted under its own label, run
+  when a branch reaches it, is not in a slot.
 - **Interrupt check points**: `RT_CHECK` at the entry of every function but the stub thunks
   (and of `interp_run`), and before a backward transfer that stays inside the current
   function: a `goto` to an address at or below the transferring instruction (3,161 checks in
@@ -176,9 +202,11 @@ and runs all 152 function captures through it (both modes for the impure ones).
   check; the callee's entry does. The interpreter checks at the same points. The two counts
   differ only where the interpreter runs on inline into another function's start that the C
   calls (a branch to it, a fall-through off the end, a jump to a start the interpreter's
-  lookup does not know): there the C makes one more check, the callee's entry. Each check
-  counts one unit of the runtime's clock; an interrupt is delivered at the check where `slice`
-  reaches 0, so it is only ever delayed to a check point, never lost. A check that ticks
+  lookup does not know): there the C makes one more check, the callee's entry. A check no longer
+  counts time itself (Task 4: `RT_COST` does, per basic block); it tests whether the slice has
+  run out, and an interrupt is delivered at the first check once the cost charged since the last
+  reload has driven `slice` to 0 or below, so it is only ever delayed to a check point, never
+  lost. A check that ticks
   stores the address execution goes on at in `c->pc` first, the same in both modes: the
   function's address at an entry check, the target at a backward-transfer check. That is the
   resume pc and EPC the interrupt frame records (`tests/test_clock_irq.py`,

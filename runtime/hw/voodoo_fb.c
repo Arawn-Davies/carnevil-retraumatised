@@ -4,7 +4,7 @@
  * docs/analysis/hardware-usage.md, "The Voodoo model", is the reference; each rule there is
  * marked measured or from MAME's model (MAME 0.276: voodoo.cpp, voodoo_render.cpp/.h,
  * poly.h). The memory is host memory, 2 MB of 16-bit pixels (set_fbmem(2) in MAME's
- * seattle.cpp). The register values come from voodoo_null.c (voodoo_reg).
+ * seattle.cpp). The register values come from voodoo.c (voodoo_reg).
  *
  * A triangle is drawn only if every pipeline feature its mode registers enable is one the
  * model implements (vfb_capability: flat colour1 or a TMU texel passed through, dither,
@@ -28,6 +28,27 @@
 
 /* register numbers (offset / 4) */
 #define R_VERTEX 0x02u /* to 0x07: Ax, Ay, Bx, By, Cx, Cy */
+/* The iterated colour, Z and W start values and their d/dX, d/dY gradients. voodoo.c stores
+ * the colours in MAME's 24-bit fixed form (sign-extended, 12 fractional bits), Z raw and W as
+ * the raw register; the setup below converts W to MAME's internal 16.48 as voodoo.cpp does. */
+#define R_STARTR 0x08u
+#define R_STARTG 0x09u
+#define R_STARTB 0x0Au
+#define R_STARTZ 0x0Bu
+#define R_STARTA 0x0Cu
+#define R_STARTW 0x0Fu
+#define R_DRDX 0x10u
+#define R_DGDX 0x11u
+#define R_DBDX 0x12u
+#define R_DZDX 0x13u
+#define R_DADX 0x14u
+#define R_DWDX 0x17u
+#define R_DRDY 0x18u
+#define R_DGDY 0x19u
+#define R_DBDY 0x1Au
+#define R_DZDY 0x1Bu
+#define R_DADY 0x1Cu
+#define R_DWDY 0x1Fu
 #define R_FBZCOLORPATH 0x41u
 #define R_FOGMODE 0x42u
 #define R_ALPHAMODE 0x43u
@@ -77,6 +98,10 @@ static struct {
     uint32_t rowpixels;
     int flag[4];                    /* colour buffers 0 to 2 and aux (3): drawing dropped */
     int front, back;
+    int shown;                      /* the buffer the output stage displays: the front as it
+                                     * was at the last frame boundary, before that retrace's
+                                     * swap (MAME shows a frame from before its vblank swap, so
+                                     * a swap first appears on the next frame) */
     uint32_t drops[DROP_COUNT];
 } f;
 
@@ -143,6 +168,34 @@ int vfb_front(void)
     return f.front;
 }
 
+/* Latch the displayed buffer to the current front, at a frame boundary before that retrace's
+ * swap (voodoo.c's card_advance). A swap at a retrace changes the front but is not seen until
+ * the next frame, as on the card (MAME captures a frame before its vblank swap). */
+void vfb_latch_shown(void)
+{
+    f.shown = f.front;
+}
+
+/* The displayed buffer, for the output stage (voodoo_screen.c): MAME's update_common reads
+ * the front buffer's memory from its base at the row pitch, so a row past the buffer's own
+ * size reads on into the next buffer's memory; npix is what remains to the end of the 2 MB. */
+const uint16_t *vfb_front_pixels(uint32_t *rowpixels, uint32_t *npix)
+{
+    uint32_t base = f.rgboffs[f.shown];
+    *rowpixels = f.rowpixels;
+    if (base == NO_BUFFER) {
+        *npix = 0;
+        return NULL;
+    }
+    *npix = FB_PIXELS - base;
+    return f.px + base;
+}
+
+int vfb_front_dropped(void)
+{
+    return f.flag[f.shown];
+}
+
 /* --- pixels ------------------------------------------------------------------------------ */
 
 static int bit(const uint8_t *map, uint32_t p)
@@ -160,6 +213,19 @@ static void put(uint32_t p, uint16_t v)
 static void unknown(uint32_t p)
 {
     f.known[p / 8] &= (uint8_t)~(1u << (p % 8));
+}
+
+/* The frame-buffer memory, for the pixel pipeline (voodoo_pix.c). vfb_poke marks the pixel a
+ * known (modelled) write, as put does. */
+uint16_t vfb_peek(uint32_t p)
+{
+    return p < FB_PIXELS ? f.px[p] : 0;
+}
+
+void vfb_poke(uint32_t p, uint16_t v)
+{
+    if (p < FB_PIXELS)
+        put(p, v);
 }
 
 /* draw_buffer_indirect / lfb_buffer_indirect: 0 front, 1 back, 2 the aux buffer (LFB reads
@@ -228,7 +294,7 @@ static int64_t at(uint32_t base, int64_t row, int64_t x)
  * bits as (2v - v/16 + v/128 + d) / 16, green to 6 bits as (4v - v/16 + v/64 + d) / 16,
  * with d from the matrix fbzMode bit 11 selects; without dither (fbzMode bit 8 clear) the
  * top bits. */
-static uint16_t dither(uint32_t fbzmode, int64_t x, int64_t y, const uint8_t rgb[3])
+uint16_t vfb_dither(uint32_t fbzmode, int64_t x, int64_t y, const uint8_t rgb[3])
 {
     uint32_t r = rgb[0], g = rgb[1], b = rgb[2], d;
     if (!(fbzmode & 0x100u))
@@ -249,6 +315,218 @@ static void color1(uint8_t rgb[3])
 static int32_t yorigin(void)
 {
     return (int32_t)(voodoo_reg(R_FBIINIT3) >> 22);
+}
+
+/* --- the feature census (hw.h; off unless vfb_census_enable(1)) ------------------------- */
+
+#define CENSUS_COMBOS 512
+#define CENSUS_MODES 2048
+#define REG_TEXMODE 0xC0u /* TMU0's, from tmu_census */
+#define REG_TLOD 0xC1u
+#define REG_TDETAIL 0xC2u
+
+/* The features in the order of MAME's pixel pipeline, which is the order vfb_capability and
+ * tmu_capability check them in; then the LFB write's own. */
+static const int8_t CENSUS_ORDER[] = {
+    DROP_SUBPIXEL, DROP_GOURAUD, DROP_COLOR_COMBINE, DROP_CHROMA, DROP_STIPPLE, DROP_DEPTH,
+    DROP_ALPHA_MASK, DROP_ALPHA_TEST, DROP_FOG, DROP_ALPHA_BLEND, DROP_AUX_WRITE,
+    DROP_TMUS_DISABLED, DROP_TMU_OFF, DROP_PERSPECTIVE, DROP_TRILINEAR, DROP_MIPMAP,
+    DROP_BILINEAR, DROP_TEX_FORMAT, DROP_TEX_COMBINE, DROP_NO_BUFFER, CENSUS_LFB_FORMAT,
+    CENSUS_LFB_PIPELINE, CENSUS_LFB_LANES, CENSUS_LFB_WORD_SWAP, CENSUS_LFB_BYTE_SWAP};
+
+static const char *const CENSUS_LFB_NAMES[CENSUS_BITS - DROP_COUNT] = {
+    "an LFB write format other than RGB 565 (0) or depth (15)",
+    "the pixel pipeline for LFB writes (lfbMode bit 8)",
+    "RGBA lanes other than ARGB (lfbMode bits 9 and 10)",
+    "LFB word swap on writes (lfbMode bit 11)",
+    "LFB byte swizzle on writes (lfbMode bit 12)",
+};
+
+struct census_combo {
+    int kind;
+    uint32_t mask;
+    uint64_t n;
+};
+struct census_mode {
+    int kind;
+    uint32_t reg, value;
+    uint64_t n;
+};
+
+static struct {
+    int on;
+    uint64_t total[CENSUS_KINDS], drawable[CENSUS_KINDS];
+    uint64_t reason[CENSUS_KINDS][CENSUS_BITS];
+    struct vfb_census_frame frame;
+    struct census_combo combo[CENSUS_COMBOS];
+    int ncombo, last_combo;
+    struct census_mode mode[CENSUS_MODES];
+    int nmode, last_mode;
+    uint64_t disagree, overflow;
+} cen;
+
+void vfb_census_enable(int on)
+{
+    cen.on = on;
+}
+
+const char *vfb_census_name(int bit)
+{
+    if (bit >= 0 && bit < DROP_COUNT)
+        return DROP_NAMES[bit];
+    if (bit >= DROP_COUNT && bit < CENSUS_BITS)
+        return CENSUS_LFB_NAMES[bit - DROP_COUNT];
+    return "?";
+}
+
+int vfb_census_bit(int i)
+{
+    return i >= 0 && i < (int)sizeof CENSUS_ORDER ? CENSUS_ORDER[i] : -1;
+}
+
+static void census_note(int kind, uint32_t reg, uint32_t value)
+{
+    int i = cen.last_mode;
+    if (i < cen.nmode && cen.mode[i].kind == kind && cen.mode[i].reg == reg &&
+        cen.mode[i].value == value) {
+        cen.mode[i].n++;
+        return;
+    }
+    for (i = 0; i < cen.nmode; i++)
+        if (cen.mode[i].kind == kind && cen.mode[i].reg == reg && cen.mode[i].value == value)
+            break;
+    if (i == cen.nmode) {
+        if (i == CENSUS_MODES) {
+            cen.overflow++;
+            return;
+        }
+        cen.mode[cen.nmode++] = (struct census_mode){kind, reg, value, 0};
+    }
+    cen.mode[i].n++;
+    cen.last_mode = i;
+}
+
+static void census_draw(int kind, uint32_t mask)
+{
+    int i = cen.last_combo;
+    cen.total[kind]++;
+    cen.frame.draws[kind]++;
+    cen.frame.mask[kind] |= mask;
+    if (!mask) {
+        cen.drawable[kind]++;
+        cen.frame.drawable[kind]++;
+    }
+    for (int b = 0; b < CENSUS_BITS; b++)
+        if (mask >> b & 1u)
+            cen.reason[kind][b]++;
+    if (!(i < cen.ncombo && cen.combo[i].kind == kind && cen.combo[i].mask == mask)) {
+        for (i = 0; i < cen.ncombo; i++)
+            if (cen.combo[i].kind == kind && cen.combo[i].mask == mask)
+                break;
+        if (i == cen.ncombo) {
+            if (i == CENSUS_COMBOS) {
+                cen.overflow++;
+                return;
+            }
+            cen.combo[cen.ncombo++] = (struct census_combo){kind, mask, 0};
+        }
+        cen.last_combo = i;
+    }
+    cen.combo[i].n++;
+}
+
+/* A triangle: the features its modes need that the model does not implement, now the texture
+ * path alone (the pixel pipeline is modelled: voodoo_pix.c). cap is vfb_capability's answer,
+ * which must be the first feature of the mask in pipeline order. */
+static void census_triangle(int cap, int no_buffer)
+{
+    uint32_t cp = voodoo_reg(R_FBZCOLORPATH), fbz = voodoo_reg(R_FBZMODE);
+    uint32_t alpha = voodoo_reg(R_ALPHAMODE), fog = voodoo_reg(R_FOGMODE), m = 0;
+    uint32_t rgbselect = cp & 3u, modes[3];
+    int first = VFB_DRAWABLE;
+    census_note(CENSUS_TRIANGLE, R_FBZCOLORPATH, cp);
+    census_note(CENSUS_TRIANGLE, R_FOGMODE, fog);
+    census_note(CENSUS_TRIANGLE, R_ALPHAMODE, alpha);
+    census_note(CENSUS_TRIANGLE, R_FBZMODE, fbz);
+    if (no_buffer) {
+        census_draw(CENSUS_TRIANGLE, 1u << DROP_NO_BUFFER);
+        return;
+    }
+    if (rgbselect == 1) {
+        if (voodoo_reg(R_FBIINIT3) & 0x40u) {
+            m |= 1u << DROP_TMUS_DISABLED;
+        } else {
+            m |= tmu_census(modes);
+            census_note(CENSUS_TRIANGLE, REG_TEXMODE, modes[0]);
+            census_note(CENSUS_TRIANGLE, REG_TLOD, modes[1]);
+            census_note(CENSUS_TRIANGLE, REG_TDETAIL, modes[2]);
+        }
+    }
+    for (int i = 0; m && first == VFB_DRAWABLE &&
+                    i < (int)(sizeof CENSUS_ORDER / sizeof CENSUS_ORDER[0]);
+         i++)
+        if (m >> CENSUS_ORDER[i] & 1u)
+            first = CENSUS_ORDER[i];
+    if (first != cap)
+        cen.disagree++;
+    census_draw(CENSUS_TRIANGLE, m);
+}
+
+/* An LFB write: every lfbMode write format, the RGBA lanes, the word and byte swaps and the
+ * pixel pipeline (lfbMode bit 8) are drawn now (Task 8), so no lfbMode feature is a drop
+ * reason any more; the mask is 0 (drawable). The mode registers are still noted for the
+ * report, and the pipelined path notes fbzMode as a triangle does. The CENSUS_LFB_* bits and
+ * their names are kept (hw.h) so an older census file still reads, but none is ever set. */
+static void census_lfb(uint32_t lfb, uint32_t fbz)
+{
+    census_note(CENSUS_LFB, R_LFBMODE, lfb);
+    if (lfb & 0x100u)
+        census_note(CENSUS_LFB, R_FBZMODE, fbz);
+    census_draw(CENSUS_LFB, 0);
+}
+
+void vfb_census_take(struct vfb_census_frame *fr)
+{
+    *fr = cen.frame;
+    memset(&cen.frame, 0, sizeof cen.frame);
+}
+
+uint64_t vfb_census_total(int kind, int drawable)
+{
+    if (kind < 0 || kind >= CENSUS_KINDS)
+        return 0;
+    return drawable ? cen.drawable[kind] : cen.total[kind];
+}
+
+uint64_t vfb_census_reason(int kind, int bit)
+{
+    return kind >= 0 && kind < CENSUS_KINDS && bit >= 0 && bit < CENSUS_BITS
+               ? cen.reason[kind][bit]
+               : 0;
+}
+
+int vfb_census_combo(int kind, int i, uint32_t *mask, uint64_t *n)
+{
+    for (int j = 0, k = 0; j < cen.ncombo; j++)
+        if (cen.combo[j].kind == kind && k++ == i) {
+            *mask = cen.combo[j].mask, *n = cen.combo[j].n;
+            return 1;
+        }
+    return 0;
+}
+
+int vfb_census_mode(int i, int *kind, uint32_t *reg, uint32_t *value, uint64_t *n)
+{
+    if (i < 0 || i >= cen.nmode)
+        return 0;
+    *kind = cen.mode[i].kind, *reg = cen.mode[i].reg, *value = cen.mode[i].value;
+    *n = cen.mode[i].n;
+    return 1;
+}
+
+uint64_t vfb_census_errors(void)
+{
+    return cen.disagree + cen.overflow;
 }
 
 /* --- LFB ---------------------------------------------------------------------------------- */
@@ -303,48 +581,175 @@ int vfb_lfb_read(uint32_t off, int size, uint32_t *value, const char **why)
     return 0;
 }
 
-/* internal_lfb_w in raw mode for the two formats the game writes: 0 (RGB 565, expanded to 8
- * bits by bit replication, then dithered as fbzMode says, into the buffer of lfbMode bits 4
- * and 5) and 15 (two 16-bit depths into the aux buffer, nothing under fbzMode bit 18). Two
- * pixels per word, the halfword's lane by address bit 1; a pixel past the end of the memory
- * is not written; write buffer 2 or 3 writes nothing. Any other mode is counted and dropped,
- * and flags both its write buffer and the aux buffer. */
+/* 5, 6 and 4-bit channels to 8 by bit replication (MAME's expansion of an LFB source word). */
+static uint8_t ex5(uint32_t v) { return (uint8_t)((v & 0x1Fu) << 3 | ((v >> 2) & 7u)); }
+static uint8_t ex6(uint32_t v) { return (uint8_t)((v & 0x3Fu) << 2 | ((v >> 4) & 3u)); }
+static uint8_t ex4(uint32_t v) { return (uint8_t)((v & 0xFu) << 4 | (v & 0xFu)); }
+
+/* One decoded LFB source pixel: 8-bit colour, 8-bit alpha, a 16-bit depth and whether the
+ * format carries each. */
+struct lfb_pix {
+    uint8_t rgb[3], a;
+    uint16_t depth;
+    int has_color, has_alpha, has_depth;
+};
+
+/* internal_lfb_w's write-format decode (from MAME's model). A unit is one source value of the
+ * format's pixel width: the 16-bit formats (0 RGB 565, 1 RGB x555, 2 ARGB 1555, 3 ARGB 4444,
+ * 15 depth) take a 16-bit unit, the 32-bit ones (4 RGB x888, 5 ARGB 8888, and the
+ * depth-and-colour pairs 12 RGB 565, 13 RGB x555, 14 ARGB 1555 with a 16-bit depth in the top
+ * half) a 32-bit unit. The reserved formats 6 to 11 carry nothing. */
+static struct lfb_pix lfb_decode(uint32_t fmt, uint32_t v)
+{
+    struct lfb_pix p = {{0, 0, 0}, 0xFF, 0, 0, 0, 0};
+    switch (fmt) {
+    case 0: /* RGB 565 */
+        p.rgb[0] = ex5(v >> 11), p.rgb[1] = ex6(v >> 5), p.rgb[2] = ex5(v), p.has_color = 1;
+        break;
+    case 1: /* RGB x555 */
+        p.rgb[0] = ex5(v >> 10), p.rgb[1] = ex5(v >> 5), p.rgb[2] = ex5(v), p.has_color = 1;
+        break;
+    case 2: /* ARGB 1555 */
+        p.rgb[0] = ex5(v >> 10), p.rgb[1] = ex5(v >> 5), p.rgb[2] = ex5(v);
+        p.a = (v & 0x8000u) ? 0xFF : 0, p.has_color = p.has_alpha = 1;
+        break;
+    case 3: /* ARGB 4444 */
+        p.rgb[0] = ex4(v >> 8), p.rgb[1] = ex4(v >> 4), p.rgb[2] = ex4(v);
+        p.a = ex4(v >> 12), p.has_color = p.has_alpha = 1;
+        break;
+    case 4: /* RGB x888 */
+        p.rgb[0] = (uint8_t)(v >> 16), p.rgb[1] = (uint8_t)(v >> 8), p.rgb[2] = (uint8_t)v;
+        p.has_color = 1;
+        break;
+    case 5: /* ARGB 8888 */
+        p.rgb[0] = (uint8_t)(v >> 16), p.rgb[1] = (uint8_t)(v >> 8), p.rgb[2] = (uint8_t)v;
+        p.a = (uint8_t)(v >> 24), p.has_color = p.has_alpha = 1;
+        break;
+    case 12: /* 16-bit depth, RGB 565 */
+        p.rgb[0] = ex5(v >> 11), p.rgb[1] = ex6(v >> 5), p.rgb[2] = ex5(v);
+        p.depth = (uint16_t)(v >> 16), p.has_color = p.has_depth = 1;
+        break;
+    case 13: /* 16-bit depth, RGB x555 (the attract movie) */
+        p.rgb[0] = ex5(v >> 10), p.rgb[1] = ex5(v >> 5), p.rgb[2] = ex5(v);
+        p.depth = (uint16_t)(v >> 16), p.has_color = p.has_depth = 1;
+        break;
+    case 14: /* 16-bit depth, ARGB 1555 */
+        p.rgb[0] = ex5(v >> 10), p.rgb[1] = ex5(v >> 5), p.rgb[2] = ex5(v);
+        p.a = (v & 0x8000u) ? 0xFF : 0, p.depth = (uint16_t)(v >> 16);
+        p.has_color = p.has_alpha = p.has_depth = 1;
+        break;
+    case 15: /* 16-bit depth */
+        p.depth = (uint16_t)v, p.has_depth = 1;
+        break;
+    default: /* 6 to 11: reserved, nothing */
+        break;
+    }
+    return p;
+}
+
+/* The 32-bit formats carry one pixel per source word, the 16-bit ones two (or one per
+ * halfword access). */
+static int lfb_is_32bit(uint32_t fmt)
+{
+    return fmt == 4 || fmt == 5 || (fmt >= 12 && fmt <= 14);
+}
+
+/* The raw write of one decoded pixel at LFB (x, y): the colour (dithered as fbzMode says) to
+ * the write-select buffer, the depth to the aux buffer (nothing under fbzMode bit 18, and only
+ * where there is an aux buffer), each where the format carries it; a pixel past the end of the
+ * memory is not written, one below it (a y-origin flip past 0) is undefined and stops. */
+static const char *lfb_raw(uint32_t base, uint32_t fbz, int64_t x, int64_t y,
+                           const struct lfb_pix *px)
+{
+    if (px->has_color) {
+        int64_t p = (int64_t)base + y * (int64_t)f.rowpixels + x;
+        if (p < 0)
+            return "an LFB write below the frame-buffer memory (the y origin flip gave a "
+                   "negative row), which MAME's model does not define";
+        if (p < (int64_t)FB_PIXELS)
+            put((uint32_t)p, vfb_dither(fbz, x, y, px->rgb));
+    }
+    if (px->has_depth && f.auxoffs != NO_BUFFER && !(fbz & 0x40000u)) {
+        int64_t p = (int64_t)f.auxoffs + y * (int64_t)f.rowpixels + x;
+        if (p < 0)
+            return "an LFB depth write below the frame-buffer memory, which MAME's model does "
+                   "not define";
+        if (p < (int64_t)FB_PIXELS)
+            put((uint32_t)p, px->depth);
+    }
+    return NULL;
+}
+
+/* internal_lfb_w for every write format (from MAME's model). The write format (lfbMode bits 0
+ * to 3) decodes the source word (lfb_decode); a 32-bit format is one pixel a word, a 16-bit
+ * one two (or one per halfword, the lane by address bit 1). lfbMode bit 12 swizzles the bytes
+ * and bit 11 swaps the halfwords of a 32-bit source word before decoding; bits 9 and 10 (RGBA
+ * lanes) reorder a 32-bit colour's channels (the capture uses lane 0, ARGB). With lfbMode bit 8
+ * the pixel goes through the pixel pipeline (pix_draw) with the constant depth and alpha of
+ * zaColor; otherwise it is written raw. x is the low 10 bits of the pixel index, y the rest,
+ * flipped about the y origin under bit 13; write buffer 2 or 3 writes nothing. Every format is
+ * modelled, so no LFB write is dropped. */
 const char *vfb_lfb_write(uint32_t off, int size, uint32_t value)
 {
     uint32_t lfb = voodoo_reg(R_LFBMODE), fbz = voodoo_reg(R_FBZMODE), fmt = lfb & 0xFu;
-    uint32_t pix = (off >> 2) << 1, base = buffer((lfb >> 4) & 3u, 0);
+    uint32_t base = buffer((lfb >> 4) & 3u, 0), zacolor = voodoo_reg(R_ZACOLOR);
+    int is32 = lfb_is_32bit(fmt), pipeline = (lfb & 0x100u) != 0;
+    uint32_t pix = is32 ? (off >> 2) : (off >> 2) << 1;
     int64_t x0 = pix & ((1u << LFB_STRIDE) - 1), y = (pix >> LFB_STRIDE) & 0x3FFu;
-    int first = size == 4 ? 0 : (off >> 1) & 1, last = size == 4 ? 1 : first;
+    int first, last;
     if (lfb & 0x2000u)
         y = yorigin() - y;
+    if (cen.on) {
+        if (base == NO_BUFFER)
+            census_draw(CENSUS_LFB, 1u << DROP_NO_BUFFER);
+        else
+            census_lfb(lfb, fbz);
+    }
     if (base == NO_BUFFER)
         return NULL;
-    if ((fmt != 0 && fmt != 15) || (lfb & 0x1F00u)) { /* pipeline, lanes, swaps */
-        f.drops[DROP_LFB_MODE]++;
-        set_flag(index_of((lfb >> 4) & 3u, 0), 1);
-        set_flag(3, 1);
-        return NULL;
-    }
+    if (pipeline)
+        pix_target(base, f.auxoffs, f.rowpixels);
+    first = is32 ? 0 : (size == 4 ? 0 : (int)((off >> 1) & 1));
+    last = is32 ? 0 : (size == 4 ? 1 : first);
     for (int k = first; k <= last; k++) {
-        uint32_t v = size == 4 ? (value >> (16 * k)) & 0xFFFFu : value & 0xFFFFu;
-        int64_t p;
-        if (fmt == 0) {
-            uint8_t rgb[3] = {(uint8_t)((v >> 11 << 3) | (v >> 13)),
-                              (uint8_t)(((v >> 5) & 0x3Fu) << 2 | ((v >> 9) & 3u)),
-                              (uint8_t)((v & 0x1Fu) << 3 | ((v >> 2) & 7u))};
-            p = (int64_t)base + y * (int64_t)f.rowpixels + x0 + k;
-            if (p < 0)
-                return "an LFB write below the frame-buffer memory (the y origin flip gave a "
-                       "negative row), which MAME's model does not define";
-            if (p < (int64_t)FB_PIXELS)
-                put((uint32_t)p, dither(fbz, x0 + k, y, rgb));
-        } else if (f.auxoffs != NO_BUFFER && !(fbz & 0x40000u)) {
-            p = (int64_t)f.auxoffs + y * (int64_t)f.rowpixels + x0 + k;
-            if (p < 0)
-                return "an LFB depth write below the frame-buffer memory, which MAME's model "
-                       "does not define";
-            if (p < (int64_t)FB_PIXELS)
-                put((uint32_t)p, (uint16_t)v);
+        uint32_t unit;
+        int64_t x = x0 + (is32 ? 0 : k);
+        struct lfb_pix px;
+        if (is32) {
+            unit = value;
+            if (lfb & 0x1000u) /* byte swizzle */
+                unit = (unit >> 24) | ((unit >> 8) & 0xFF00u) | ((unit << 8) & 0xFF0000u) |
+                       (unit << 24);
+            if (lfb & 0x800u) /* word swap */
+                unit = (unit << 16) | (unit >> 16);
+        } else {
+            unit = size == 4 ? (value >> (16 * k)) & 0xFFFFu : value & 0xFFFFu;
+        }
+        px = lfb_decode(fmt, unit);
+        if (is32 && px.has_color && (lfb & 0x600u)) { /* RGBA lanes (untested by the capture) */
+            uint8_t r = px.rgb[0], g = px.rgb[1], b = px.rgb[2], a = px.a;
+            switch ((lfb >> 9) & 3u) {
+            case 1: px.rgb[0] = a, px.rgb[1] = b, px.rgb[2] = g, px.a = r; break;
+            case 2: px.rgb[0] = g, px.rgb[1] = b, px.rgb[2] = a, px.a = r; break;
+            case 3: px.rgb[0] = b, px.rgb[1] = g, px.rgb[2] = r, px.a = a; break;
+            default: break;
+            }
+        }
+        if (!px.has_color && !px.has_depth)
+            continue;
+        if (pipeline) {
+            struct pix_in in = {0};
+            in.x = (int)x, in.y = (int)y;
+            in.r = px.rgb[0], in.g = px.rgb[1], in.b = px.rgb[2];
+            in.a = px.has_alpha ? px.a : (int32_t)(zacolor >> 24);
+            in.z = (int32_t)(zacolor & 0xFFFFu) << 12; /* the constant Z of zaColor */
+            pix_draw(&in);
+            if (pix_stop())
+                return pix_stop();
+        } else {
+            const char *why = lfb_raw(base, fbz, x, y, &px);
+            if (why)
+                return why;
         }
     }
     return NULL;
@@ -379,6 +784,10 @@ uint32_t vfb_fastfill(const char **why)
     int64_t top = (tb >> 16) & 0x3FFu, bottom = tb & 0x3FFu;
     uint32_t base = buffer((fbz >> 14) & 3u, 0), za = voodoo_reg(R_ZACOLOR) & 0xFFFFu, pixels;
     uint8_t rgb[3];
+    if (cen.on) {
+        census_note(CENSUS_FASTFILL, R_FBZMODE, fbz);
+        census_draw(CENSUS_FASTFILL, base == NO_BUFFER ? 1u << DROP_NO_BUFFER : 0);
+    }
     if (base == NO_BUFFER || !(fbz & 0x600u))
         return 0;
     /* render_tile sorts the corners by y, then gives up when the first corner's x is
@@ -403,7 +812,7 @@ uint32_t vfb_fastfill(const char **why)
                            "model does not define";
                     return 0;
                 }
-                put((uint32_t)p, dither(fbz, x, y, rgb));
+                put((uint32_t)p, vfb_dither(fbz, x, y, rgb));
             }
             if ((fbz & 0x400u) && f.auxoffs != NO_BUFFER) {
                 int64_t p = at(f.auxoffs, row, x);
@@ -428,43 +837,51 @@ uint32_t vfb_fastfill(const char **why)
 
 /* --- triangles ------------------------------------------------------------------------------ */
 
-/* The capability rule: the first pipeline feature the mode registers enable that the model
- * does not implement, in the order of MAME's pixel pipeline, or VFB_DRAWABLE. */
+/* vfb_pix_setup: point the pixel pipeline at the current draw buffer (fbzMode bits 14 and 15),
+ * the aux buffer and the row pitch, for a test that drives pix_draw directly (hw_driver.c). */
+void vfb_pix_setup(void)
+{
+    pix_target(buffer((voodoo_reg(R_FBZMODE) >> 14) & 3u, 0), f.auxoffs, f.rowpixels);
+}
+
+/* The capability rule: the first feature the mode registers enable that the model does not
+ * implement, in the order of MAME's pixel pipeline, or VFB_DRAWABLE. Every pixel-pipeline
+ * feature (sub-pixel adjust, iterated colour, the colour and alpha combine, chroma key,
+ * stipple, the depth test, the alpha mask, alpha test, fog, alpha blending and the depth or
+ * alpha write) is now modelled (voodoo_pix.c); a triangle drops only when its colour path
+ * takes the TMU texel and the texture path needs a feature still unimplemented (textures,
+ * Task 7). The order of the surviving reasons is unchanged. */
 int vfb_capability(void)
 {
-    uint32_t cp = voodoo_reg(R_FBZCOLORPATH), fbz = voodoo_reg(R_FBZMODE);
-    uint32_t alpha = voodoo_reg(R_ALPHAMODE), fog = voodoo_reg(R_FOGMODE);
-    uint32_t rgbselect = cp & 3u;
-    if (cp & (1u << 26))
-        return DROP_SUBPIXEL;
-    if (rgbselect == 0)
-        return DROP_GOURAUD;
-    /* other colour passed through: no zero, subtract, factor, reverse, add or invert
-     * (bits 8 to 16), and a select that exists */
-    if (rgbselect == 3 || (cp & 0x1FF00u))
-        return DROP_COLOR_COMBINE;
-    if (fbz & 0x2u)
-        return DROP_CHROMA;
-    if (fbz & 0x4u)
-        return DROP_STIPPLE;
-    if (fbz & 0x10u)
-        return DROP_DEPTH;
-    if (fbz & 0x2000u)
-        return DROP_ALPHA_MASK;
-    if (alpha & 0x1u)
-        return DROP_ALPHA_TEST;
-    if (fog & 0x1u)
-        return DROP_FOG;
-    if (alpha & 0x10u)
-        return DROP_ALPHA_BLEND;
-    if (fbz & 0x400u)
-        return DROP_AUX_WRITE;
-    if (rgbselect == 1) {
+    uint32_t cp = voodoo_reg(R_FBZCOLORPATH);
+    if ((cp & 3u) == 1) { /* the colour path selects the TMU texel */
         if (voodoo_reg(R_FBIINIT3) & 0x40u)
             return DROP_TMUS_DISABLED;
         return tmu_capability();
     }
     return VFB_DRAWABLE;
+}
+
+/* util::sext of a 24-bit value: MAME's sign-extension of the iterated colour registers. */
+static int32_t sext24(uint32_t v)
+{
+    return (int32_t)((v & 0xFFFFFFu) ^ 0x800000u) - 0x800000;
+}
+
+/* clamped_argb of one iterated colour component (voodoo_render.cpp): the iterated value is the
+ * 24-bit fixed start shifted up 8 (a .20 value); shifted down 20 it is the 12-bit integer
+ * colour, clamped to 0..255 under fbzColorPath bit 28 or pseudo-clamped (0xFFF to 0, 0x100 to
+ * 0xFF, else the low byte). */
+static int32_t iter_clamp(int32_t iter, uint32_t fbzcp)
+{
+    uint32_t u = (uint32_t)iter >> 20;
+    if (fbzcp & (1u << 28))
+        return u > 255 ? 255 : (int32_t)u;
+    if (u == 0xFFFu)
+        return 0;
+    if (u == 0x100u)
+        return 0xFF;
+    return (int32_t)(u & 0xFFu);
 }
 
 /* poly.h's round_coordinate: down, and up only above one half */
@@ -495,8 +912,22 @@ uint32_t vfb_triangle(const char **why)
     float d12, d13, d23;
     int32_t y1, y3, cl = (lr >> 16) & 0x3FFu, cr = lr & 0x3FFu;
     int32_t ct = (tb >> 16) & 0x3FFu, cb = tb & 0x3FFu;
-    int cap = vfb_capability(), textured = (voodoo_reg(R_FBZCOLORPATH) & 3u) == 1;
-    uint8_t rgb[3];
+    uint32_t cp = voodoo_reg(R_FBZCOLORPATH);
+    int cap = vfb_capability(), textured = (cp & 3u) == 1;
+    /* the iterated colour, Z and W start values and gradients (MAME's render_triangle setup) */
+    int32_t sr = sext24(voodoo_reg(R_STARTR)), sg = sext24(voodoo_reg(R_STARTG));
+    int32_t sb = sext24(voodoo_reg(R_STARTB)), sa = sext24(voodoo_reg(R_STARTA));
+    int32_t sz = (int32_t)voodoo_reg(R_STARTZ);
+    int32_t drdx = sext24(voodoo_reg(R_DRDX)), dgdx = sext24(voodoo_reg(R_DGDX));
+    int32_t dbdx = sext24(voodoo_reg(R_DBDX)), dadx = sext24(voodoo_reg(R_DADX));
+    int32_t dzdx = (int32_t)voodoo_reg(R_DZDX);
+    int32_t drdy = sext24(voodoo_reg(R_DRDY)), dgdy = sext24(voodoo_reg(R_DGDY));
+    int32_t dbdy = sext24(voodoo_reg(R_DBDY)), dady = sext24(voodoo_reg(R_DADY));
+    int32_t dzdy = (int32_t)voodoo_reg(R_DZDY);
+    int64_t sw, dwdx, dwdy;
+    voodoo_fbi_w(&sw, &dwdx, &dwdy); /* 16.32, from the fixed or the float W registers */
+    if (cen.on)
+        census_triangle(cap, base == NO_BUFFER);
     if (base == NO_BUFFER) {
         f.drops[DROP_NO_BUFFER]++; /* MAME returns at once: nothing is written */
         return TRIANGLE_SETUP_CLOCKS;
@@ -517,17 +948,33 @@ uint32_t vfb_triangle(const char **why)
     d12 = v2[1] == v1[1] ? 0.0f : (v2[0] - v1[0]) / (v2[1] - v1[1]);
     d13 = v3[1] == v1[1] ? 0.0f : (v3[0] - v1[0]) / (v3[1] - v1[1]);
     d23 = v3[1] == v2[1] ? 0.0f : (v3[0] - v2[0]) / (v3[1] - v2[1]);
+    /* sub-pixel adjustment: shift the iterated starts from vertex A's integer position to its
+     * sampled centre (fbzColorPath bit 26; voodoo.cpp's triangle) */
+    if (cp & (1u << 26)) {
+        int32_t dxs = 8 - (ax & 15), dys = 8 - (ay & 15);
+        sr += (dys * drdy + dxs * drdx) >> 4;
+        sg += (dys * dgdy + dxs * dgdx) >> 4;
+        sb += (dys * dbdy + dxs * dbdx) >> 4;
+        sa += (dys * dady + dxs * dadx) >> 4;
+        sz += (dys * dzdy + dxs * dzdx) >> 4;
+        sw += ((int64_t)dys * dwdy + (int64_t)dxs * dwdx) >> 4;
+    }
+    /* the TMU's S, T and W get the same shift (MAME's triangle()), held as a per-triangle
+     * offset reset here for every textured triangle (0 with no sub-pixel adjust) */
+    if (textured)
+        tmu_subpixel((cp & (1u << 26)) ? 8 - (ax & 15) : 0,
+                     (cp & (1u << 26)) ? 8 - (ay & 15) : 0);
     if (cap != VFB_DRAWABLE) {
         f.drops[cap]++;
         set_flag(index_of((fbz >> 14) & 3u, 0), 1);
         if (fbz & 0x400u) /* the mode writes depth or alpha */
             set_flag(3, 1);
     }
-    if (!textured)
-        color1(rgb);
+    pix_target(base, f.auxoffs, f.rowpixels);
     for (int32_t y = y1; y < y3; y++) {
         float fy = (float)y + 0.5f, sx = v1[0] + (fy - v1[1]) * d13, ex;
         int32_t a, b, row;
+        struct tmu_iter it;
         if (fy < v2[1])
             ex = v1[0] + (fy - v1[1]) * d12;
         else
@@ -551,25 +998,43 @@ uint32_t vfb_triangle(const char **why)
             if (a < cl)
                 a = cl;
         }
-        if (!(fbz & 0x200u))
-            continue; /* nothing written: no RGB write and no aux write (capability) */
-        {
-            struct tmu_iter it;
-            if (textured)
-                tmu_iter_start(&it, a - (ax >> 4), y - (ay >> 4));
-            for (int32_t x = a; x < b; x++) {
-                int64_t p = at(base, row, x);
-                if (p < 0) {
-                    *why = "a triangle pixel outside the frame-buffer memory, which MAME's "
-                           "model does not define";
-                    return TRIANGLE_SETUP_CLOCKS + pixels;
-                }
-                if (textured && tmu_texel(&it, rgb) != 0)
-                    unknown((uint32_t)p); /* the texel was never written since reset */
-                else
-                    put((uint32_t)p, dither(fbz, x, row, rgb));
-                if (textured)
+        pix_scanline();
+        if (textured)
+            tmu_iter_start(&it, a - (ax >> 4), y - (ay >> 4));
+        for (int32_t x = a; x < b; x++) {
+            int32_t dx = x - (ax >> 4), dy = y - (ay >> 4);
+            struct pix_in in = {0};
+            in.x = x, in.y = row;
+            in.r = iter_clamp((sr + dy * drdy + dx * drdx) << 8, cp);
+            in.g = iter_clamp((sg + dy * dgdy + dx * dgdx) << 8, cp);
+            in.b = iter_clamp((sb + dy * dbdy + dx * dbdx) << 8, cp);
+            in.a = iter_clamp((sa + dy * dady + dx * dadx) << 8, cp);
+            in.z = sz + dy * dzdy + dx * dzdx;
+            in.w = ((int64_t)sw + (int64_t)dy * dwdy + (int64_t)dx * dwdx) << 16;
+            if (textured) {
+                uint8_t rgba[4];
+                /* x is the pixel's screen column, row its frame-buffer row (the colour
+                 * dither's y), both for the per-pixel LOD dither */
+                if (tmu_texel(&it, rgba, x, row) != 0) { /* a texel never written since reset */
+                    int64_t p = at(base, row, x);
+                    if (p < 0) {
+                        *why = "a triangle pixel outside the frame-buffer memory, which MAME's "
+                               "model does not define";
+                        return TRIANGLE_SETUP_CLOCKS + pixels;
+                    }
+                    unknown((uint32_t)p);
                     tmu_iter_step(&it);
+                    continue;
+                }
+                in.texel[0] = rgba[0], in.texel[1] = rgba[1], in.texel[2] = rgba[2];
+                in.texel[3] = rgba[3];
+                in.has_texel = 1;
+                tmu_iter_step(&it);
+            }
+            pix_draw(&in);
+            if (pix_stop()) {
+                *why = pix_stop();
+                return TRIANGLE_SETUP_CLOCKS + pixels;
             }
         }
     }

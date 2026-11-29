@@ -176,3 +176,14 @@ The design above is kept as written; these are the assumptions M2 showed wrong o
 - **Time (the planning correction).** 100 ns per check point does not give the board's pace: the guest runs up to 5 times ahead of MAME's virtual time in parts of start-up. An instruction-weighted slice in the emitter is needed with M3's real-time pacing.
 - **Tasks (the planning correction).** Host threads hold: at most 6 tasks, task exits through `pthread_exit` from deep inside generated code work on macOS and on glibc, and 1 MB host stacks suffice under the undefined-behaviour sanitizer. The question for M3 is which thread owns the OpenGL context.
 - **Stand-ins and stops (section 4).** The rule that an unmodelled request stops, where the loader would have returned an error code, holds through the whole attract run with no exception listed. Play is expected to stop early until input, the sound processor and more of the Voodoo are modelled.
+
+## Corrections from M3 planning
+
+Taken in `docs/superpowers/plans/2026-11-20-carnevil-recomp-m3.md` on 2026-11-20, from `docs/analysis/M2-report.md` and `docs/analysis/hardware-usage.md`.
+
+- **Software renderer first (user's decision, 2026-11-20).** Section 4 turns Voodoo triangles into OpenGL draws. M2 had to build a software model of the card that answers Glide's read-back checks exactly as MAME does. M3 completes that model (the pixel pipeline, the texture unit, the frame-buffer write modes, the DAC's colour table) and displays it. The OpenGL renderer follows as M3b, checked against the software one in the same process, and the software one stays as the answer to read-backs.
+- **Verification (section 5).** Frames are not compared between two free-running programs with a perceptual difference. MAME's stream of writes to the card is captured with MAME's frames, the stream is replayed into the model, and the frames must be equal pixel for pixel at the screen. The port's own run is checked by how many of its frames occur among MAME's.
+- **Time.** The virtual clock counts instructions executed, charged per basic block by the generated code and identically by the interpreter, at the CPU's rate as MAME accounts it (measured). The native stand-ins charge the time the loader's code took in MAME (measured per slot). This replaces 100 ns per check point.
+- **The window and threads.** The main thread owns the window; the machine runs on its own threads and hands finished frames across under one lock. Pacing sleeps the machine at each retrace. Nothing the game can observe depends on the host. This settles M2's question of which thread owns the graphics context for the software renderer; M3b answers it again for OpenGL.
+- **SDL2.** Fetched as a pinned source release into a git-ignored folder and built as a static library into the build folder; used only by the window code. The headless program has no dependency on it.
+- **Input** stays in M4: the window handles only close, Esc and resize.

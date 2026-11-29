@@ -104,7 +104,8 @@ static int tasks_max;
 static uint64_t now(void)
 {
     int64_t used = (int64_t)machine.slice_loaded - (int64_t)g_cpu->slice;
-    return machine.now + (used > 0 ? (uint64_t)used * VCLOCK_NS_PER_CHECK : 0);
+    /* floor(cycles * 20 / 3), carrying the accounted remainder, as vclock_now does (Task 4) */
+    return machine.now + (used > 0 ? ((uint64_t)used * 20 + machine.now_rem) / 3 : 0);
 }
 
 static int ram_word(uint32_t addr, uint32_t *v)
@@ -322,10 +323,99 @@ static void on_dma(uint32_t records, uint32_t n_other, uint64_t lfb_bytes, uint6
             lfb_bytes, delay);
 }
 
+/* --- the feature census (CARNEVIL_CENSUS; docs/analysis/frame-capture.md) ------------------
+ *
+ * Off unless the environment variable CARNEVIL_CENSUS names a file: then voodoo_fb.c counts,
+ * for every triangle, fastfill and LFB write, every feature it needs that the model does not
+ * implement (hw.h, vfb_census_*), and the file gets, decimal unless 0x:
+ *   frame F T TRI TRI_OK FILL FILL_OK LFB LFB_OK 0xTRIMASK 0xLFBMASK
+ *                          at each VBLANK interrupt (F its number from 1, T the time), the
+ *                          draws since the one before, how many of them are drawable today,
+ *                          and the union of their feature masks (bits as below)
+ * and at the end:
+ *   total KIND N N_OK      KIND triangle, fastfill or lfb
+ *   reason KIND BIT N NAME the draws needing feature BIT, in pipeline order, N > 0 only
+ *   combo KIND 0xMASK N NAMES   each distinct mask, NAMES joined by "; " ("-" for none)
+ *   mode KIND REG VALUE N  the draws per value of each mode register (reg number, 0x)
+ *   errors N               the census's own errors (hw.h, vfb_census_errors), expected 0
+ * The census only counts: the run's guest state, trace and outputs are those of a run
+ * without it. */
+static FILE *census;
+static const char *census_path;
+static const char *const CENSUS_KIND_NAMES[CENSUS_KINDS] = {"triangle", "fastfill", "lfb"};
+
+static void census_frame(void)
+{
+    struct vfb_census_frame fr;
+    vfb_census_take(&fr);
+    fprintf(census, "frame %" PRIu64 " %" PRIu64, vblanks, now());
+    for (int k = 0; k < CENSUS_KINDS; k++)
+        fprintf(census, " %" PRIu64 " %" PRIu64, fr.draws[k], fr.drawable[k]);
+    fprintf(census, " 0x%08" PRIX32 " 0x%08" PRIX32 "\n", fr.mask[CENSUS_TRIANGLE],
+            fr.mask[CENSUS_LFB]);
+}
+
+static void census_close(void)
+{
+    FILE *f = census;
+    uint32_t mask, reg, value;
+    uint64_t n;
+    int kind;
+    if (!census)
+        return;
+    for (int k = 0; k < CENSUS_KINDS; k++)
+        fprintf(f, "total %s %" PRIu64 " %" PRIu64 "\n", CENSUS_KIND_NAMES[k],
+                vfb_census_total(k, 0), vfb_census_total(k, 1));
+    for (int k = 0; k < CENSUS_KINDS; k++)
+        for (int i = 0, b; (b = vfb_census_bit(i)) >= 0; i++)
+            if (vfb_census_reason(k, b))
+                fprintf(f, "reason %s %d %" PRIu64 " %s\n", CENSUS_KIND_NAMES[k], b,
+                        vfb_census_reason(k, b), vfb_census_name(b));
+    for (int k = 0; k < CENSUS_KINDS; k++)
+        for (int i = 0; vfb_census_combo(k, i, &mask, &n); i++) {
+            const char *sep = " ";
+            fprintf(f, "combo %s 0x%08" PRIX32 " %" PRIu64, CENSUS_KIND_NAMES[k], mask, n);
+            for (int j = 0, b; (b = vfb_census_bit(j)) >= 0; j++)
+                if (mask >> b & 1u) {
+                    fprintf(f, "%s%s", sep, vfb_census_name(b));
+                    sep = "; ";
+                }
+            fprintf(f, "%s\n", mask ? "" : " -");
+        }
+    for (int i = 0; vfb_census_mode(i, &kind, &reg, &value, &n); i++)
+        fprintf(f, "mode %s 0x%02" PRIX32 " 0x%08" PRIX32 " %" PRIu64 "\n",
+                CENSUS_KIND_NAMES[kind], reg, value, n);
+    fprintf(f, "errors %" PRIu64 "\n", vfb_census_errors());
+    census = NULL;
+    errno = 0;
+    if (ferror(f) | fclose(f))
+        rt_stop(RT_STOP_STATUS, "the census %s could not be written: %s", census_path,
+                errno ? strerror(errno) : "a write failed");
+}
+
+static void census_open(void)
+{
+    const char *path = getenv("CARNEVIL_CENSUS");
+    if (!path || !*path)
+        return;
+    census = fopen(path, "w");
+    if (!census)
+        rt_stop(RT_STOP_STATUS, "cannot write the census %s (CARNEVIL_CENSUS): %s", path,
+                strerror(errno));
+    census_path = path;
+    setvbuf(census, NULL, _IOFBF, 1u << 20);
+    fprintf(census, "# feature census of one run (runtime/main/trace.c, \"the feature "
+                    "census\"; docs/analysis/frame-capture.md)\n");
+    vfb_census_enable(1);
+    rt_at_stop(census_close);
+}
+
 static void on_vblank(void)
 {
     char how[48];
     vblanks++;
+    if (census)
+        census_frame();
     if (frame_limit && vblanks == frame_limit) {
         snprintf(how, sizeof how, "frames %" PRIu64, frame_limit);
         trace_end(how);
@@ -467,4 +557,5 @@ void trace_attach(uint8_t *ram, cpu_t *c, uint64_t frames, int quiet)
     rt_set_stop_hook(on_stop);
     irq_set_vblank_hook(on_vblank);
     rt_at_stop(trace_close);
+    census_open();
 }

@@ -1014,6 +1014,38 @@ The code is the instruction word at EPC shifted right 6.
   cause bit 4.
 - **console 0x6602** (issued by read and write, not by the game): poll host input, 0.
 
+## 8a. The virtual clock cost of a slot call and the interrupt dispatch (M3 Task 4)
+
+Each slot stand-in charges the measured cost of the loader call to the virtual clock
+(`rt_loader`, `vclock_charge`), so that time counts the work the loader does as well as the
+game's own instructions ([runtime.md](runtime.md), "The clock"). The costs are CPU cycles, the
+medians (or the one fit that holds) from the 150 s run of `slot-costs.txt`
+(docs/analysis/frame-capture.md, "Loader slots"), each **measured**:
+
+- close 0x018 889; find-first 0x038 598,835; open 0x088 3,391 (these three are set by the disk
+  and the cache, so no line in one argument fits, and the median is taken).
+- read 0x090: 466 from the CMOS (fd 3), median 10,209 from a file (fd 7).
+- write 0x0C0: to the console (fd 1, 2) the exact fit **443 + 35 × n** cycles for n bytes (error
+  0 over all 24 calls); 472 to the CMOS (fd 3); median 4,520 to a file (fd 7).
+- ioctl 0x0C8, per request code (the command, a1), nearly constant: 61 for 0x6908 (and 0x6906,
+  0x690F, 0x6910, 0x6300), 62 for 0x6909 and the other 0x69xx, 80 for 0x7401 and 0x7402, 85 for
+  0x7403, 74 for 0x7405 and 0x7406, 70 for 0x7409 and 0x740A, 69 for 0x740B, 66 for 0x690A, 60
+  for 0x7301 and 0x6911, 64 for 0x7000 to 0x7002, 51 for 0x6301, 56 for 0x6302.
+- isatty 0x0E0 38; dcache_flush 0x0E8 3,084; pci_cfg_read 0x0F0 and pci_probe 0x108 59; pci_map
+  0x110 305; disk_select 0x118 15; partition table 0x128 4; raw sector read 0x158 3,416;
+  exec_args 0x1A8 4; disk_set_callback 0x1D8 19; gt_set_handler 0x1E0 31; fpe_set_handler 0x1E8
+  22; break hooks 0x1F0, 0x1F8 4; irq_set_handler 0x200 77; install_disk_info 0x220 34.
+- The slots the measured run never called without an exception (creat 0x028, _exit 0x0D8,
+  pci_cfg_write 0x0F8, unlink 0x190, exec 0x198, rename 0x1B8, lseek 0x1C0) have no measured
+  cost and charge 0.
+
+The interrupt dispatch (`irq.c`) charges the dispatcher's measured cost from the exception vector
+to the game handler's first instruction (the entry cost, before the handler) and from its return
+to the loader's eret (the exit cost, after), both **measured** (frame-capture.md, "Interrupts"):
+the VBLANK handler (line 0) **301** cycles in and **178** out, the GT64010 handler (IP2, one per
+DMA chain) **400** in and **660** out. Other lines and exception codes are rare and their
+dispatch cost is not charged.
+
 ## Open questions that need a MAME run
 
 Answered on 2026-11-19 from MAME runs in the Linux container (MAME 0.276, blank NVRAM, `-nodrc`, the

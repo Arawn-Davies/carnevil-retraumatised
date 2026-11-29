@@ -25,10 +25,11 @@
  *   call bus_read ADDR SIZE
  *   call bus_write ADDR SIZE VALUE
  *   call loader SLOT
- *   call break PC CODE
+ *   call break PC CODE SLOT  rt_break; SLOT: its in_delay_slot (PC is then the branch's)
  *   call tick PC R0 .. R31 rt_tick, with c->pc and the general registers at the check point
  *   call host_switch KIND SP
- *   call fp_trap CAUSE PC  rt_fp_trap, with c->pc (the dividing instruction's address)
+ *   call fp_trap CAUSE PC SLOT  rt_fp_trap, with c->pc (the dividing instruction's address,
+ *                          or with SLOT 1, in a delay slot, the branch's) and in_delay_slot
  *   unrecompiled ADDR      rt_log_unrecompiled
  *   then the state after the case:
  *   r R0 .. R31
@@ -136,6 +137,36 @@ int rt_switch_kind(uint32_t pc)
     return -1;
 }
 
+/* --- the registry of basic-block costs (Task 4) ---------------------------------------- */
+
+static uint32_t block_addr[REGISTRY_SIZE];
+static uint32_t block_cost[REGISTRY_SIZE];
+static uint8_t block_set[REGISTRY_SIZE];
+static uint32_t block_count;
+
+void harness_register_block(uint32_t addr, uint32_t cost)
+{
+    uint32_t i = (addr >> 2) * 2654435761u & (REGISTRY_SIZE - 1);
+    while (block_set[i] && block_addr[i] != addr)
+        i = (i + 1) & (REGISTRY_SIZE - 1);
+    if (!block_set[i] && ++block_count > REGISTRY_SIZE / 2)
+        die("too many registered blocks", NULL);
+    block_addr[i] = addr;
+    block_cost[i] = cost;
+    block_set[i] = 1;
+}
+
+uint32_t rt_block_cost(uint32_t addr)
+{
+    uint32_t i = (addr >> 2) * 2654435761u & (REGISTRY_SIZE - 1);
+    while (block_set[i]) {
+        if (block_addr[i] == addr)
+            return block_cost[i];
+        i = (i + 1) & (REGISTRY_SIZE - 1);
+    }
+    return 0;
+}
+
 /* --- the registry of functions by name, for "recomp" mode ------------------------------ */
 
 struct named {
@@ -194,10 +225,10 @@ void rt_loader(uint8_t *ram, cpu_t *c, uint32_t slot)
     printf("call loader %08" PRIX32 "\n", slot);
 }
 
-void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code)
+void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code, int in_delay_slot)
 {
     (void)ram, (void)c;
-    printf("call break %08" PRIX32 " %08" PRIX32 "\n", pc, code);
+    printf("call break %08" PRIX32 " %08" PRIX32 " %X\n", pc, code, (unsigned)in_delay_slot);
 }
 
 static int32_t slice_reload = HARNESS_SLICE;
@@ -218,9 +249,10 @@ void rt_host_switch(uint8_t *ram, cpu_t *c, int kind)
     printf("call host_switch %X %08" PRIX32 "\n", (unsigned)kind, c->r[29]);
 }
 
-void rt_fp_trap(cpu_t *c, uint32_t cause_bit)
+void rt_fp_trap(cpu_t *c, uint32_t cause_bit, int in_delay_slot)
 {
-    printf("call fp_trap %08" PRIX32 " %08" PRIX32 "\n", cause_bit, c->pc);
+    printf("call fp_trap %08" PRIX32 " %08" PRIX32 " %X\n", cause_bit, c->pc,
+           (unsigned)in_delay_slot);
 }
 
 /* Returning lets the interpreter stop with its own message naming the address. */

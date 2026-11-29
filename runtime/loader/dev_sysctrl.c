@@ -36,7 +36,11 @@
 #define GT_DMA0_NEXT 0x830u
 #define GT_DMA0_CTRL 0x840u
 #define CTRL_ENABLE 0x1000u
-#define CHAIN_MAX 4096u
+/* The guard against a runaway or malformed DMA chain. 4096 fit attract, whose chains run 28 to
+ * 576 records; a level load walks a far longer chain, so the cap is raised well above that. A
+ * chain that fit under the old cap walks identically, so attract output and determinism are
+ * unchanged — only chains that previously overran the cap (level loads) are now delivered. */
+#define CHAIN_MAX 262144u
 #define RECORD 16u
 #define DMA0_CAUSE_BIT 4
 #define LFB_FIRST 0x08400000u /* the Voodoo's frame buffer, physical (hardware-usage.md) */
@@ -180,7 +184,7 @@ static void dma0_resume(void *arg)
 /* The enable write: walk and check the chain from gt.next, then deliver it. */
 static void dma0_start(void)
 {
-    uint32_t rec = gt.next, n = 0, n_other = 0, walked[CHAIN_MAX];
+    uint32_t rec = gt.next, n = 0, n_other = 0;
     uint64_t lfb_bytes = 0;
     if (gt.pending)
         ld_stop("DMA channel 0 enabled while the chain started before is still pending (the "
@@ -199,7 +203,7 @@ static void dma0_start(void)
             ld_stop("DMA channel 0: the chain runs past %u records (at record 0x%08X)",
                     CHAIN_MAX, (unsigned)rec);
         visited[rec / 32] |= (uint8_t)(1u << (rec / 4 % 8));
-        walked[n++] = rec;
+        n++;
         uint32_t count = ram_word(rec), src = ram_word(rec + 4), dst = ram_word(rec + 8);
         uint32_t next = ram_word(rec + 12);
         if (count == 0 || count > 0xFFFFu)
@@ -214,8 +218,7 @@ static void dma0_start(void)
             n_other++;
         rec = next;
     }
-    for (uint32_t i = 0; i < n; i++)
-        visited[walked[i] / 32] = 0;
+    memset(visited, 0, sizeof visited); /* clear every loop-check bit this walk set */
     gt.next = 0; /* the channel has followed the chain to its end (inferred) */
     gt.pending = 1;
     gt.ram = ld.ram, gt.c = ld.c;

@@ -48,7 +48,8 @@ def build_driver():
     st = os.stat(os.path.realpath(cc))
     h.update(f"{os.path.realpath(cc)}\0{st.st_size}\0{st.st_mtime_ns}\0".encode())
     h.update("\0".join(flags).encode())
-    for path in SOURCES + [DRIVER, os.path.join(DISK_DIR, "disk.h")]:
+    for path in SOURCES + [DRIVER, os.path.join(DISK_DIR, "disk.h"),
+                           os.path.join(charness.INCLUDE, "le.h")]:
         with open(path, "rb") as f:
             h.update(path.encode() + b"\0" + hashlib.sha256(f.read()).digest())
     out = os.path.join(CACHE, h.hexdigest()[:32])
@@ -61,7 +62,8 @@ def build_driver():
         objs = []
         for i, src in enumerate(SOURCES + [DRIVER]):
             obj = os.path.join(tmp, f"{i}-{os.path.basename(src)}.o")
-            charness._cc_run([cc, *flags, "-I", DISK_DIR, "-c", src, "-o", obj])
+            charness._cc_run([cc, *flags, "-I", DISK_DIR, "-I", charness.INCLUDE, "-c", src,
+                              "-o", obj])
             objs.append(obj)
         charness._cc_run([cc, *charness.SANITIZE, *objs, "-o", os.path.join(tmp, "disk_driver")])
         try:
@@ -264,6 +266,43 @@ class ImageTests(DriverTestCase):
         bigger = synthetic_image(sectors=128, seed=1)
         c = self.write("c.raw", bigger)
         self.refused(c, ovl, "32768", "65536", a_hash, sha(bigger[:SECTOR]))
+
+    def test_two_runs_one_overlay(self):
+        """An overlay is held by the program that opened it (an advisory lock on the file,
+        M2 review M12): a second program opening it is refused, naming it, while the first
+        runs, whether the first created the overlay or found it; once the first ends the
+        overlay opens again."""
+        raw = self.write("img.raw", synthetic_image())
+        ovl = self.path("img.ovl")
+        for created in (True, False):
+            with self.subTest(created=created):
+                self.assertEqual(os.path.exists(ovl), not created)
+                first = subprocess.Popen([build_driver(), raw, ovl], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual(first.stdout.readline(), "open 0\n")
+                    self.refused(raw, ovl, ovl, "in use by another program")
+                finally:
+                    first.stdin.close()
+                    first.stdout.close()
+                    self.assertEqual(first.wait(timeout=120), 0)
+                self.assertEqual(self.opened(raw, ovl, ["sectors"]), ["sectors 64"])
+
+    def test_empty_overlay_opens_as_a_new_one(self):
+        """A 0-byte overlay (two first runs at the same instant can leave the file created
+        but its header not yet written) holds no committed record, so it opens as a new
+        overlay and gets its header."""
+        image = synthetic_image()
+        raw = self.write("img.raw", image)
+        ovl = self.write("img.ovl", b"")
+        self.assertEqual(self.opened(raw, ovl, ["write 3 1 7"]), ["write 0"])
+        with open(ovl, "rb") as f:
+            data = f.read()
+        self.assertEqual(len(data), OVERLAY_HEADER + OVERLAY_RECORD)
+        self.assertEqual(data[:8], b"CEOVRLAY")
+        self.assertEqual(struct.unpack_from("<IIQ", data, 8), (1, 1, len(image)))
+        self.assertEqual(data[24:56], hashlib.sha256(image[:SECTOR]).digest())
+        self.assertEqual(self.opened(raw, ovl, ["read 3 1"]), ["read 0 " + sha(b"\x07" * 512)])
 
     def test_damaged_overlays_are_refused(self):
         raw = self.write("img.raw", synthetic_image())

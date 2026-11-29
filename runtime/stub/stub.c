@@ -76,10 +76,11 @@ void rt_loader(uint8_t *ram, cpu_t *c, uint32_t slot)
     fprintf(stderr, "stub: rt_loader slot 0x%03" PRIX32 "\n", slot);
 }
 
-void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code)
+void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code, int in_delay_slot)
 {
     (void)ram;
     (void)c;
+    (void)in_delay_slot;
     fprintf(stderr, "stub: rt_break pc 0x%08" PRIX32 " code 0x%05" PRIX32 "\n", pc, code);
 }
 
@@ -95,9 +96,10 @@ void rt_host_switch(uint8_t *ram, cpu_t *c, int kind)
     fprintf(stderr, "stub: rt_host_switch kind %d sp 0x%08" PRIX32 "\n", kind, c->r[29]);
 }
 
-void rt_fp_trap(cpu_t *c, uint32_t cause_bit)
+void rt_fp_trap(cpu_t *c, uint32_t cause_bit, int in_delay_slot)
 {
     (void)c;
+    (void)in_delay_slot;
     fprintf(stderr, "stub: rt_fp_trap cause 0x%05" PRIX32 "\n", cause_bit);
 }
 

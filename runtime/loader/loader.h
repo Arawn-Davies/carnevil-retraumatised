@@ -67,21 +67,21 @@ void loader_set_call_hook(void (*fn)(cpu_t *c, uint32_t slot, int after));
  * it does not exist; a file of another size, or one that cannot be read or created, stops.
  * It registers cmos_save with rt_at_stop. cmos_save writes them back to the path through a
  * temporary file next to it and a rename, so a crash never leaves half a file; without a
- * path it does nothing. cmos_byte: byte offset (0 to 0x7FFF; others stop), for the bus. */
-#define CMOS_SIZE 0x8000u
+ * path it does nothing. The bus reads the CMOS through cmos_byte, which dev_cmos.c provides
+ * and runtime/hw/hw.h declares, with CMOS_SIZE. */
 #define CMOS_BLANK 0xFFu
 void cmos_load(const char *path);
 void cmos_save(void);
-uint8_t cmos_byte(uint32_t offset);
 
 /* ioasic_set_inputs: the four input ports (PORT0 to PORT3, which ioctls 0x6900 to 0x6903
  * read: section 3), replacing the measured no-input values loader_reset gives them. */
 void ioasic_set_inputs(const uint16_t ports[4]);
 
-/* dcs_ioctl: the `ioasic:` sound-board commands 0x6906 to 0x690A and 0x6911 (section 3),
- * with the guest state of the call: the sound board's responder, runtime/hw/dcs_stub.c.
- * Returns the ioctl's result. */
-int dcs_ioctl(cpu_t *c, uint32_t cmd, uint32_t arg);
+/* ioasic_live_clear_port1: the UI/window thread's live PORT1 override for on-demand coin and
+ * Start keypresses. PORT1 is active-low; `mask`'s bits are forced CLEAR (pressed) on the machine
+ * thread's 0x6901 read, AND'd under the measured/injected base. A single atomic word (UI thread
+ * writes, machine thread reads), so there is no data race with ports[]. */
+void ioasic_live_clear_port1(uint16_t mask);
 
 /* --- between runtime/loader's files ------------------------------------------------------ */
 
@@ -129,10 +129,12 @@ int ld_ret0_close(int fd);
 int ld_ret0_rw(int fd, uint32_t buf, uint32_t n);
 
 /* The descriptor table (section 2). flags as the loader's: bits 0 to 1 the access mode (0
- * free), 0x04 non-blocking console, 0x08 console polled, 0x20 set by ioctl 0x6603. dev is
- * the name-table entry's driver; it outlives a close, as the loader's entry pointer does
- * (isatty reads it). fh is the file system's handle of a file descriptor. */
+ * free), 0x04 non-blocking console, 0x08 console polled (FL_POLLED, set by the console's
+ * open), 0x20 set by ioctl 0x6603. dev is the name-table entry's driver; it outlives a close,
+ * as the loader's entry pointer does (isatty reads it). fh is the file system's handle of a
+ * file descriptor. */
 #define LD_FDS 16
+#define FL_POLLED 0x08u
 struct ldesc {
     uint32_t flags;
     const struct ldev *dev;
@@ -170,6 +172,8 @@ int ld_open(uint32_t name, uint32_t mode);
  * MAME showed them returning to: loader-services.md, open question 5). */
 #define LD_PART_TABLE 0x800B7160u
 #define LD_DISK_CALLBACK_RA 0x800124D4u
+/* the link register of the loader's call to the process hook's wait() (read, 0x80011DE4) */
+#define LD_DISK_WAIT_RA 0x80011DE8u
 
 /* loader_set_dma_hook: fn (or NULL) is called as each DMA channel 0 chain raises cause bit 4,
  * with its record count, the records not writing the frame buffer, the bytes of those that
@@ -193,5 +197,8 @@ void ld_timer_reset(void);
 void ld_ioasic_reset(void);
 void ld_sysctrl_reset(void);
 void ld_disk_reset(void);
+/* ld_disk_wait_transfer: a file read's IDE time ns; 1 when the reading process slept in the
+ * game's scheduler for it (process hook installed), 0 when the caller charges it (diskslots.c). */
+int ld_disk_wait_transfer(cpu_t *c, uint64_t ns);
 
 #endif

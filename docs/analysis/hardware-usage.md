@@ -430,7 +430,13 @@ only maps the board through PCI configuration. Note added 2026-11-20: this infer
 probably wrong. In M2 the port, which runs GAME.EXE alone, makes exactly the texture-memory
 and trexInit1 write totals that this tap counts only once these "outside GAME.EXE" writes are
 added to the game's own, so they are the game's, made through code this tap did not
-attribute to GAME.EXE (inferred; `M2-report.md`, "The Voodoo's write counts").
+attribute to GAME.EXE (inferred; `M2-report.md`, "The Voodoo's write counts"). Settled in
+M3 (measured, `frame-capture.md`): MAME's Voodoo write stream, taken under `-nodrc` from
+GAME.EXE's entry, holds by 90 s after power-on exactly this tap's write counts, offset by
+offset, the "outside" ones included, and none of its CPU stores has a pc outside GAME.EXE.
+So every write this tap counted was made after the hand-off, by GAME.EXE; the "outside" pcs
+were an artefact of this run's recompiler (this tap ran without `-nodrc`). The boot ROM's POST
+program writes nothing to the card that this tap could have counted.
 
 **Reconciliation.** These are the static census figures before the holder rule was made
 sound (fix round 1). The static census as it now stands lists 6 registers, all of them also
@@ -552,8 +558,8 @@ mode.
 
 ## Measured values the runtime answers with
 
-The values the runtime's bus and loader stand-ins give the game (`runtime/hw`,
-`runtime/core/bus.c`, `runtime/loader/slots.c` and `dev_sysctrl.c`), each from a file of
+The values the runtime's bus and loader stand-ins give the game (`runtime/hw`, with the bus
+in `runtime/hw/bus.c`, `runtime/loader/slots.c` and `dev_sysctrl.c`), each from a file of
 `mame/m2-facts/` on the share (run A of `tools/mame/README.md`, "M2 facts": facts-A2, blank
 NVRAM, no input; the Voodoo file covers the first 15 s after the entry, the others 150 s).
 The code cites the paragraph of each constant.
@@ -725,9 +731,71 @@ from one per large byte, since every large record has 0x640 bytes.
 
 ## The Voodoo model
 
-The runtime models the card in `runtime/hw/voodoo_null.c` (registers, status, FIFOs, video
-timing), `voodoo_fb.c` (frame buffer, LFB, fastfill, triangles, swap) and `voodoo_tmu.c`
-(texture unit).
+The runtime models the card in `runtime/hw/voodoo.c` (registers, status, FIFOs, the hold,
+the DAC, dispatch), `voodoo_video.c` (video timing, retrace, swaps), `voodoo_pci.c` (PCI
+configuration), `voodoo_fb.c` (frame buffer, LFB, fastfill, triangles, swap), `voodoo_tmu.c`
+(texture unit) and `voodoo_screen.c` (the output stage: the DAC colour table, the pens and the
+displayed buffer read out as a frame).
+
+**The DAC colour table and the pens** (from MAME's model; MAME 0.276's voodoo.cpp, `reg_clut_w`
+and the `screen_update` CLUT-to-pen recompute). The card holds a 33-entry colour lookup table,
+written one entry at a time through the clutData register (0x228): a write stores its whole
+32-bit value, read as an RGB triple (red bits 16 to 23, green 8 to 15, blue 0 to 7), at the
+index in bits 24 to 31 when that index is 0 to 32, unless fbiInit1's video-timing-reset bit
+(bit 8) is set, in which case it is ignored. At power-on the first 32 entries are a 5-bit grey
+ramp (entry n is `rgb(pal5(n), pal5(n), pal5(n))`, `pal5(x) = x << 3 | x >> 2`) and entry 32 is
+white. When a 16-bit RGB 565 pixel is shown, its red and blue 5-bit fields and its green 6-bit
+field are each scaled to 8 bits (`pal5` and `pal6(x) = x << 2 | x >> 4`) and then interpolated
+in the table: for a scaled value v, the pen component is `(clut[v>>3].c * (8 - (v & 7)) +
+clut[(v>>3)+1].c * (v & 7)) >> 3`, taking the matching colour component c of the two entries
+its top five bits straddle. One Midway quirk is reproduced before the interpolation: a last
+entry whose RGB is 0 while entry 31's is not is treated as white. The 0x00RRGGBB pen assembled
+from the three components is what the DAC drives and what MAME's capture dumped.
+
+The pens the output stage shows lag the live clut by one frame (`voodoo_screen.c`'s `rsh`/`gsh`/
+`bsh`, latched at each retrace in `vscr_vblank` after the frame is read). A clutData write during
+a frame's vertical blank reaches the screen only from the next frame, exactly as a buffer swap
+does (the swap latch below); MAME captures a frame before that blank's clut writes. Without this
+latch the attract movie's palette fades (it dims its grey ramp through clutData every frame or
+two) run one step ahead of MAME — the uniform ±1 to ±3 darkening that the frame-exact replay
+caught.
+
+**The displayed buffer and frames** (from MAME's model; `screen_update`/`update_common`, and
+`screen.cpp`). `voodoo_screen` reads the visible area (videoDimensions' width and height) of
+the displayed buffer, which is the front colour buffer at the row pitch fbiInit1 sets, each
+pixel through the (latched) pen table, and returns the frame's number, or -1 before the game
+programs the video timing. The number is MAME's screen frame number, which counts frames from
+power-on; the model seeds it from the card time at the first programming and steps it at each
+retrace. A frame hook (`voodoo_set_frame_hook`) is called once per frame, at the card's retrace,
+for the frame dumps (`runtime/main/frames.c`, `carnevil --dump-frames`) and the replay harness
+(`tests/harness/frames_driver.c`). With the pixel pipeline, the texture unit and the
+frame-buffer write modes all modelled, the whole 150 s attract capture now draws in full:
+`voodoo_frame_dropped` is false for every frame, and the movie's format-13 LFB frames and the
+text and logos come out pixel for pixel. Measured against MAME's capture (`tests/test_frames.py`,
+`test_replay_frames_exact`): from the frame where attract mode's picture settles (frame 522),
+every frame the model renders is MAME's to the pixel, bar a handful at the very end of the final
+fade-to-black. The frames of the boot transition before 522 (frames 374 to 521, after the screen
+reconfiguration at 6.567 s) are MAME's composite of the partial updates it made across that
+reconfiguration (frame-capture.md, "Note for Task 5"), which a replay that renders the displayed
+buffer once per frame cannot reproduce; they differ though they hold no dropped drawing. The same
+once-per-frame limit leaves about six frames at the end of the final palette fade one step out,
+where a clutData write lands within the retrace and the replay places it on MAME's other side.
+Both sets hold no dropped drawing and differ by at most that one step; everything else is exact.
+
+The port's own 150 s run (not a replay: the game drives the card) is checked by how many of its
+frames occur among MAME's (`test_run_frames_occur_in_mame`): after 10 s, 88% of the frames it
+writes have a SHA-256 MAME produced (the port's timing is not yet instruction-weighted, so not
+every frame lands on a MAME frame boundary). Its trace shows zero dropped triangles, fastfills
+or LFB words over the whole run (`test_no_drops_in_attract`).
+
+**Replay host time.** The frame-exact replay of the 1.48 GB write stream (8,122 frames) with
+`CARNEVIL_TIME_FRAMES` set records, per frame, the wall-clock interval from one rendered frame
+to the next (stream processing plus the frame read). Built at `-O2`: on the Mac (Apple silicon,
+the stream read over the share) mean 4.1 ms, 99th percentile 12.8 ms; in the Linux container
+(an Intel i5-6500T, the stream on local disk) mean 6.2 ms, 99th percentile 29.0 ms. Both builds
+produce byte-identical frames (the same exact and dropped counts), so the model is
+platform-independent; the per-frame cost is dominated by the movie's bulk LFB writes and the
+stream I/O, not the frame read.
 
 **Source.** The capture cannot fix the card's rules, so they come from MAME's model of the
 Voodoo Graphics. That is MAME 0.276 (tag `mame0276`, BSD-3-Clause), read, not built: the
@@ -797,13 +865,27 @@ Every one of its 274,967 reads returns the value MAME returned (`tests/test_vood
     the end of the memory.
   - Bits 15 and 16 swap words and bytes.
   - A halfword is the half that address bit 1 selects (little-endian).
-- Writes:
-  - The game writes raw format 0 (RGB 565, expanded to 8 bits by bit replication and
-    dithered as fbzMode says) and raw format 15 (16-bit depth into the aux buffer, nothing
-    under fbzMode bit 18).
-  - A pixel past the end of the memory is not written.
-  - Any other mode (the pixel pipeline, the 32-bit formats, the lanes and swaps) is counted
-    and dropped, and flags its buffers (above).
+- Writes (every lfbMode write format is modelled; nothing is dropped):
+  - The write format (lfbMode bits 0 to 3) decodes the source word. The 16-bit formats carry
+    two pixels a word (or one per halfword, the lane by address bit 1): 0 RGB 565, 1 RGB x555,
+    2 ARGB 1555, 3 ARGB 4444, 15 a 16-bit depth. The 32-bit formats carry one pixel a word:
+    4 RGB x888, 5 ARGB 8888, and the depth-and-colour pairs 12 (RGB 565), 13 (RGB x555) and 14
+    (ARGB 1555), each a 16-bit depth in the top half. The colour channels expand to 8 bits by
+    bit replication. Formats 6 to 11 are reserved and carry nothing.
+  - A raw write puts the colour, dithered as fbzMode says, into the write-select buffer
+    (lfbMode bits 4 and 5), and the depth (for the depth formats) into the aux buffer (nothing
+    under fbzMode bit 18, or without an aux buffer). Under lfbMode bit 8 the pixel goes through
+    the pixel pipeline (pix_draw) with the constant depth and alpha of zaColor, as a triangle
+    pixel does.
+  - lfbMode bit 12 swizzles the bytes and bit 11 swaps the halfwords of a 32-bit source word
+    before it is decoded; bits 9 and 10 (RGBA lanes) reorder a 32-bit colour's channels. The
+    capture uses lane 0 (ARGB) and neither swap.
+  - A pixel past the end of the memory is not written; write buffer 2 or 3 writes nothing.
+  - **The attract movie** is 335,155,200 format-13 LFB writes (lfbMode 0x201D: format 13, write
+    buffer back, y origin flip), one 399x256 frame at a time into the back buffer, swapped to
+    the screen. Each word is one pixel, its low 16 bits an RGB x555 colour (dithered to 565),
+    its top 16 bits a depth of 0xFFFF. (Derived fresh from MAME's model and the capture: the
+    census pins lfbMode 0x201D across all 335,155,200 of them.)
 
 **Dither** (from MAME's model, "hardware-verified" there).
 - Red and blue go from 8 to 5 bits as (2v - v/16 + v/128 + d) / 16, green to 6 bits as
@@ -825,21 +907,88 @@ Every one of its 274,967 reads returns the value MAME returned (`tests/test_vood
   - The ramp's triangle covers 630 pixels, 35 - y in row y.
 - The card is busy for 100 clocks plus one per pixel of the unclipped extents, at 50 MHz.
 - triangleCMD and ftriangleCMD are the same command. The float registers write their
-  fixed-point twins: vertices in .4, colours in .12 (MAME's float_to_int32), and the TMU's S,
-  T and W in .32.
-- The capability rule decides what is drawn. At each triangle the model reads the mode
-  registers and draws only if every feature they enable is one it implements:
-  - the colour path selecting color1 or the texel, with no zero, subtraction, factor,
-    reverse, add or invert;
-  - clipping, the y origin, dither and the RGB write.
-- The rule is not from MAME's model. Otherwise the first feature missing, in pipeline order,
-  names the reason: subpixel adjust, iterated (Gouraud) colour, the colour combine, chroma
-  key, stipple, the depth test, the alpha mask, alpha test, fog, alpha blending, a depth or
-  alpha buffer write, the TMUs disabled, TMU0 off, or a texture-path reason below.
-- A triangle that fails is counted under that reason, dropped, and its buffers are flagged
-  (Frame buffer, above). A triangle for draw buffer 2 or 3, which MAME writes nowhere, is
-  counted under a reason of its own and flags nothing.
+  fixed-point twins: vertices in .4, colours in .12 (MAME's float_to_int32), the FBI's Z raw
+  and W in a 2.30 form left-shifted 2, and the TMU's S, T and W in .32.
+- Set-up gives each pixel its iterated inputs (from MAME's model: render_triangle). The
+  iterated colour component at (x, y) is the sign-extended 24-bit start plus the d/dX and d/dY
+  gradients scaled by dx = x - (Ax >> 4) and dy = y - (Ay >> 4), shifted up 8 and then down 20
+  to the 12-bit integer colour, clamped (fbzColorPath bit 28) or pseudo-clamped (0xFFF to 0,
+  0x100 to 0xFF, else the low byte). Z is iterated the same way without the shifts (clamped at
+  >> 12); W as a 16.48 value shifted up 16. With fbzColorPath bit 26 (the sub-pixel adjust) the
+  starts are first moved to vertex A's sampled centre by (8 - (Ax & 15)) and (8 - (Ay & 15))
+  along the gradients.
+- The capability rule decides what is drawn (not from MAME's model: the never-guess rule).
+  Every pixel-pipeline feature is now modelled (the next section), so a triangle draws unless
+  its colour path takes the TMU texel (fbzColorPath bits 0 and 1 select the texture) and the
+  texture path needs a feature the model does not implement; then the first such feature, in
+  pipeline order (the TMUs disabled, TMU0 off, or a texture-path reason below), names the
+  reason. A triangle that fails is counted under that reason, dropped, and its buffers are
+  flagged (Frame buffer, above). A triangle for draw buffer 2 or 3, which MAME writes nowhere,
+  is counted under a reason of its own and flags nothing.
 - A drawn pixel outside the memory, which MAME leaves undefined, stops.
+- In this game nothing exercises the pixel pipeline on its own: every non-flat triangle of the
+  capture is also textured (feature-census.txt: each triangle combination carries a texture
+  reason), and the movie is LFB writes, so the pipeline is built here but its output is drawn
+  only once textures (Task 7) and the movie (Task 8) land. The exact-frame floor therefore does
+  not rise with this task, which the replay and test_voodoo_pix confirm (measured).
+
+**The pixel pipeline** (from MAME's model: voodoo_render.cpp's rasterizer and its helpers;
+`runtime/hw/voodoo_pix.c`). A drawable triangle runs each pixel through the pipeline in the
+card's order; a test discards the pixel at any stage, and the writes land only at the end.
+- Stipple (fbzMode bit 2). With bit 12 clear the stipple register rotates right one bit per
+  pixel of the scanline and the pixel draws when the top bit is 1; with it set, bit
+  ((y & 3) << 3 | (~x & 7)) of the register decides.
+- The depth value is the iterated Z (clamped) or, with fbzMode bit 3, the 16-bit pseudo-float
+  of the iterated W (its leading-zero count gives a 4-bit exponent and a 12-bit mantissa);
+  fbzMode bit 21 selects a pseudo-float of Z instead. fbzMode bit 16 adds the signed low half
+  of zaColor as a depth bias, clamped to 0..0xFFFF.
+- The depth test (fbzMode bit 4) compares the source (the depth value, or zaColor's low half
+  under fbzMode bit 20) against the buffer with one of eight functions (bits 5 to 7: never,
+  less, equal, less-or-equal, greater, not-equal, greater-or-equal, always).
+- Chroma key (fbzMode bit 1): the selected other colour's RGB equal to chromaKey discards the
+  pixel. The chroma range (Voodoo 2) is never enabled, so only the plain compare runs.
+- The alpha mask (fbzMode bit 13): an even selected other alpha discards the pixel.
+- The alpha test (alphaMode bit 0): the combined alpha against alphaRef, with the same eight
+  functions as the depth test (alphaMode bits 1 to 3).
+- The colour and alpha combine of fbzColorPath, in full (MAME's combine_color). The other
+  colour is the iterated RGB, the texel or color1 (bits 0 and 1), its alpha the iterated, texel
+  or color1 alpha (bits 2 and 3); the local colour is the iterated RGB or color0 (bit 4, or the
+  texel's top alpha bit under bit 7), its alpha the iterated, color0, clamped Z[27:20] or
+  clamped W (bits 5 and 6). The blend takes zero or the other colour (bits 8 and 17), subtracts
+  the local colour (bits 9 and 18), scales by one of the multiply factors (bits 10 to 12 and 19
+  to 21: zero, the local colour, the other or local alpha, the texel alpha, or the texel),
+  optionally reversed (bits 13 and 22), adds the local colour or alpha (bits 14, 15 and 23, 24)
+  and may invert the result (bits 16 and 25). The scale is `(value * (factor + 1)) >> 8` with
+  the saturating byte arithmetic of MAME's rgbaint (rgbgen.cpp).
+- Fog (fogMode bit 0). A constant fog (bit 5) adds fogColor. Otherwise the fog blend comes
+  from the fog table indexed by the W pseudo-float (fogTable builds 64 entries of a blend base
+  and a delta, two per register; the delta times the low 8 bits of the depth, shifted, adds to
+  the base), or from the iterated alpha, Z or W (bits 3 and 4); fog_add (bit 1) and fog_mult
+  (bit 2) choose whether the fog colour starts at zero and whether the pixel colour is folded
+  in. fog_dither and fog_zones (Voodoo 2) are never set. Fog does not change the alpha.
+- Alpha blending (alphaMode bit 4): the source and destination colours are each scaled by a
+  factor (alphaMode bits 8 to 23: zero, source or destination alpha, the colour or its
+  complement, one, source saturate, and the destination colour-before-fog) and added, with the
+  destination read as RGB 565 expanded to 8 bits (or its alpha from the aux buffer under
+  fbzMode bit 18). The alpha-dither subtract (fbzMode bit 19) IS set on the attract text (not a
+  Voodoo 2-only field, as first assumed): it adds the subtractive dither `(15 - raw) >> 1` of
+  the active dither matrix to the destination RGB before the blend (MAME's `dither_helper::
+  subtract` and `add_imm_rgba(0, d, d>>1, d)`), which the alpha-blended text needs to the pixel.
+- Dither and the writes. fbzMode bit 9 writes the dithered final colour to the frame buffer;
+  bit 10 writes the depth value, or the colour's alpha under fbzMode bit 18, to the aux buffer.
+  The two masks are independent, so a mode may write only colour or only depth.
+- A drawn pixel outside the memory, which MAME leaves undefined, stops.
+- The FBI's iterated W (for depth and fog) is kept from either the fixed W registers (startW,
+  dWdX, dWdY, shifted up 2) or their float twins (fstartW, fdWdX, fdWdY, MAME's reg_fstartw_w),
+  so the pipeline reads the real per-pixel W whichever the game wrote (the earlier gap, where
+  the float W registers kept no fixed twin, is closed).
+
+**The displayed buffer and the swap.** A swapBuffer command flips the displayed buffer at a
+retrace once its interval has passed (voodoo_video.c), but the new buffer is first shown on the
+*next* frame, not the one whose retrace ran the swap: MAME captures a frame before that frame's
+vblank swap, so the output stage displays the front buffer as it was at the last frame boundary
+(voodoo_fb.c's `shown`, latched before the swap). Without this one-frame display latency the
+replayed frames in which a swap lands at the capture retrace are one swap ahead of MAME.
 
 **Fastfill** (from MAME's model).
 - It fills the rectangle [clipLeft, clipRight) by [clipLowY, clipHighY) of the draw buffer
@@ -849,24 +998,40 @@ Every one of its 274,967 reads returns the value MAME returned (`tests/test_vood
 - The capture's one fastfill, 100 by 100, keeps the card busy for 100 µs, with the
   following nopCMD queued. That gives the 16 reads of 0x0FFFF3BE (measured agreement).
 
-**Texture unit** (from MAME's model, implemented as far as the TMU check needs).
+**Texture unit** (from MAME's model; the whole texel fetch, as the attract textured triangles
+need it). The attract text and logos are textured triangles (feature-census.txt: format 13,
+perspective, mip-mapping, bilinear and a reverse-blend combine); the texture unit draws them.
 - Texture memory:
   - One TMU with 4 MB (seattle.cpp `set_tmumem(4, 0)`).
   - Registers reach it with chip bits 0 or 0x800. Writes for TMU1 and TMU2, absent, are
     dropped.
   - A texture word is placed by texBaseAddr × 8 and the LOD layout of tLOD and the format, as
-    MAME's `internal_texture_w`.
+    MAME's `internal_texture_w`; the write layout matches the fetch's (`lookup_single_texel`).
   - A texel never written since reset leaves its pixel's content unknown, so a read of that
     pixel stops.
-- Drawn: a non-perspective, point-sampled RGB 565 texture of one LOD (lod_min = lod_max).
-  - S and T are iterated in 32.32 from vertex A, converted to 24.8 by truncation (out of
-    range 0x80000000, as MAME's x86-64 build), shifted by the LOD, then clamped or wrapped.
-  - The texture combine must pass the TMU's own texel through: zero other, add c_local.
-  - Under trexInit1 bit 18 the texel is MAME's TMU configuration word, 0x11 in blue. The
-    check's 0x0002 and 0x0003 follow from it under the 4 by 4 dither, and from no other blue
-    of 0x10 to 0x12 (measured).
-- Otherwise the reason is perspective-corrected texturing, trilinear filtering, more than one
-  LOD, bilinear filtering, a texture format other than RGB 565, or another texture combine.
+- The texel (MAME's `fetch_texel`, `lookup_single_texel`, `combine_texture`):
+  - S and T are iterated in 32.32 from vertex A, with the fbzColorPath sub-pixel adjust; the
+    perspective divide is S×256/W and T×256/W as doubles to 24.8 (truncation, 0x80000000 out
+    of range, as MAME's x86-64 build). The base LOD is `compute_lodbase` of the S/T gradients;
+    the per-pixel LOD subtracts `fast_log2(W)`, adds the tLOD bias and the per-pixel LOD dither
+    (textureMode bit 4), and is clamped to tLOD's min/max.
+  - Every format decodes: the 8-bit ones (RGB 332, the NCC/YIQ tables, alpha, intensity, the
+    alpha-intensity 4-4, the two palettes) and the 16-bit ones (RGB 565, ARGB 1555/4444/8332,
+    the AYIQ and palette-alpha forms, AI 88). The palettes and NCC tables are written through
+    the nccTable aliases (top bit set), as MAME's `ncc_w`.
+  - Point and bilinear filtering, per the magnification (one LOD) and minification filters. The
+    bilinear is MAME's x86-64 SSE `bilinear_filter_rgbaint`: it keeps the X interpolation at
+    full precision and rounds only once at the Y stage (a channel-packed lerp with an
+    intermediate shift is ~1 LSB low and does not match the capture). The fraction resolution
+    is the Voodoo 1's 4-bit (bilinear_mask 0xf0), not the Voodoo 2's 8-bit.
+  - Clamp or wrap per axis, the mip-map LOD layout, and the texture combine unit in full
+    (zero/other, subtract, blend factor including the detail/LOD fraction and tDetail, reverse,
+    add, invert).
+  - Under trexInit1 bit 18 the texel is MAME's TMU configuration word, 0x11 in blue. The TMU
+    check's 0x0002 and 0x0003 follow from it under the 4 by 4 dither, and from no other blue of
+    0x10 to 0x12 (measured).
+- Trilinear filtering (textureMode bit 30) is the one texture feature left unimplemented; the
+  census names no triangle that enables it, so it stays a drop reason that never fires.
 
 **Busy and the FIFOs** (from MAME's model; measured agreement over the ramp).
 - Queueing:
@@ -897,7 +1062,7 @@ Every one of its 274,967 reads returns the value MAME returned (`tests/test_vood
   off, the PCI FIFO has more than twice its low-water mark (fbiInit0 bits 6 to 10) in free
   entries, or when the card is idle. MAME checks at the running command's end and at a
   swap; the model checks at the earlier of the two. (Correction, 2026-11-20: this item said
-  "more than its low-water mark free"; the code, `check_release` in `voodoo_null.c`, holds
+  "more than its low-water mark free"; the code, `check_release` in `voodoo.c`, holds
   while the free entries are at most twice the mark, the same quantity that starts the hold.)
 - A CPU store returns only when the hold ends: virtual time passes in the store
   (`vclock_advance`, machine.h) while the card runs its queue. The clock's events run on the
@@ -1011,7 +1176,7 @@ fastfillCMD and 7,159 nopCMD.
     such read.
 - A CPU store that arrives while the card is holding the DMA channel (a hold the DMA
   started) is queued at once and then held until the release (read, `enqueue` and `hold` in
-  `voodoo_null.c`). MAME's model instead saves the CPU's write without passing it to the
+  `voodoo.c`). MAME's model instead saves the CPU's write without passing it to the
   card, stalls the CPU, and re-issues the saved write when the card releases (from MAME's
   model: gt64xxx.cpp, `master_mem0_w` and `pci_stall`, read 2026-11-20). The
   order in which the card sees the CPU's word and the remaining DMA words can therefore

@@ -143,8 +143,32 @@ class InterpTest(unittest.TestCase):
 
     def test_break_calls_rt_break_and_continues(self):
         got = self.run_one(_case("break", 0x0007000D, A("ori", rt=T0, imm=1)))
-        self.assertEqual(got.calls, [("break", vectors.CODE_BASE, 0x1C00)])
+        self.assertEqual(got.calls, [("break", vectors.CODE_BASE, 0x1C00, 0)])
         self.assertEqual(got.r[T0], 1)
+
+    def test_trap_in_a_delay_slot_names_the_branch(self):
+        # The R5000 records a trap in a delay slot with EPC = the branch's address and Cause
+        # bit 31 (BD) set: rt_break and rt_fp_trap get the branch's address and the flag set,
+        # in both modes. Reached by a branch to it, the same word is not in a delay slot.
+        brk = A("break", code=0x1C00)
+        div_s = A("div.s", fd=0, fs=2, ft=4)
+        beq_2 = A("beq", rs=0, rt=0, imm=2)  # to CODE_BASE + 12, the jr ra's slot
+        fp = {2: _f32(1.0), 4: 0}
+        cases = [_case("slot-break", NOP, JR_RA, brk),
+                 _case("slot-bne-break", A("bne", rs=0, rt=0, imm=1), brk),
+                 _case("slot-likely-break", A("beql", rs=0, rt=0, imm=1), brk),
+                 _case("slot-jal-div", NOP, A("jal", target=vectors.CODE_BASE + 16), div_s,
+                       NOP, JR_RA, NOP, fpr=fp, fcsr=FCSR_EZ),
+                 _case("target-break", beq_2, NOP, JR_RA, brk),
+                 _case("target-div", beq_2, NOP, JR_RA, div_s, fpr=fp, fcsr=FCSR_EZ)]
+        got = self.assertSameInBothModes(cases)
+        base = vectors.CODE_BASE
+        self.assertEqual(got[0].calls, [("break", base + 4, 0x1C00, 1)])
+        self.assertEqual(got[1].calls, [("break", base, 0x1C00, 1)])
+        self.assertEqual(got[2].calls, [("break", base, 0x1C00, 1)])
+        self.assertEqual(got[3].calls, [("fp_trap", CAUSE_Z, base + 4, 1)])
+        self.assertEqual(got[4].calls, [("break", base + 12, 0x1C00, 0)])
+        self.assertEqual(got[5].calls, [("fp_trap", CAUSE_Z, base + 12, 0)])
 
     def test_fcsr_round_trip_and_rounding(self):
         written = 0x00800001 | 1 << 26 | 0x7C  # cc0, cc2, flags, rounding mode 1 (to zero)
@@ -205,30 +229,53 @@ class InterpTest(unittest.TestCase):
             self.assertEqual(u.calls, v.calls, case.name)
         return want
 
-    def test_slice_counts_checks(self):
-        # a0 = 10, then a loop whose bgez is taken 10 times (a0 = 9 down to 0): 11 check
-        # points, the entry and 10 back edges; at the k-th back edge a0 = 10 - k. Each check
-        # decrements slice and calls rt_tick when it reaches 0; the harness's rt_tick records
-        # the general registers and reloads slice with the case's reload value.
+    def test_slice_counts_cost(self):
+        # a0 = 10, then a loop whose bgez is taken 10 times (a0 = 9 down to 0): the entry check
+        # and 10 back-edge checks, at the k-th back edge a0 = 10 - k. Task 4: RT_CHECK no longer
+        # counts time; it ticks when the slice has run out, and RT_COST charges each block its
+        # cost (the entry block, ori alone, 1; the loop block addiu, bgez and its slot, 3). The
+        # tick fires at the first check once the cost since the last reload has driven the slice
+        # to 0 or below. The harness's rt_tick records the registers and reloads the slice.
+        BASE = vectors.CODE_BASE
         loop = [A("ori", rt=A0, rs=0, imm=10), A("addiu", rt=A0, rs=A0, imm=-1),
                 A("bgez", rs=A0, imm=-2), NOP]
-        runs = [((4, 4), [7, 3]), ((11, 100), [0]), ((12, 100), []),
-                ((1, 1), [0, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]), (None, [])]
+        # the check points and the cost charged between them, in order (charge before each
+        # back-edge check: the loop block's RT_COST at the loop leader runs before its bgez)
+        events = [("check", BASE, 0), ("charge", 1)]  # the entry check, then the entry block
+        a0 = 10
+        while True:
+            events.append(("charge", 3))  # the loop block
+            a0 -= 1
+            if a0 < 0:                     # bgez not taken: the loop exits, no check
+                break
+            events.append(("check", BASE + 4, a0))
+
+        def simulate(start, reload):
+            slice_, ticks = start, []
+            for ev in events:
+                if ev[0] == "check":
+                    if slice_ <= 0:
+                        ticks.append((ev[1], ev[2]))
+                        slice_ = reload
+                else:
+                    slice_ -= ev[1]
+            return ticks
+
+        # (start, reload): slice 0 reload 1 ticks at every check; the others tick as the cost
+        # drives the slice out; a large slice never ticks
+        runs = [(0, 1), (4, 4), (11, 100), (12, 100), None]
         cases = []
-        for k, (slice_, _a0s) in enumerate(runs):
+        for k, slice_ in enumerate(runs):
             case = _case(f"slice{k}", *loop)
             if slice_ is not None:
                 case.slice = slice_
             cases.append(case)
-        for case, (slice_, a0s), got in zip(cases, runs, self.assertSameInBothModes(cases)):
-            self.assertEqual([call[0] for call in got.calls], ["tick"] * len(a0s), case.name)
-            self.assertEqual([call[2 + A0] for call in got.calls], a0s, case.name)
-            # c->pc at each tick: the entry's address at the entry check (only slice (1, 1)
-            # ticks there), the back edge's target (the addiu) at the others
-            entry_ticks = 1 if slice_ == (1, 1) else 0
-            pcs = [vectors.CODE_BASE] * entry_ticks + [vectors.CODE_BASE + 4] * (
-                len(a0s) - entry_ticks)
-            self.assertEqual([call[1] for call in got.calls], pcs, case.name)
+        for case, slice_, got in zip(cases, runs, self.assertSameInBothModes(cases)):
+            ticks = simulate(*slice_) if slice_ is not None else []
+            self.assertEqual([call[0] for call in got.calls], ["tick"] * len(ticks), case.name)
+            self.assertEqual([call[1] for call in got.calls], [pc for pc, _ in ticks], case.name)
+            self.assertEqual([call[2 + A0] for call in got.calls], [a for _, a in ticks],
+                             case.name)
             self.assertEqual(got.r[A0], 0xFFFFFFFF)
 
     def test_fp_trap_seam(self):
@@ -254,8 +301,9 @@ class InterpTest(unittest.TestCase):
             ("recip-not-enabled", recip, None, zero, 0, False, INF),
         ]
         # Each divide is the case's second instruction, so the pc rt_fp_trap sees (the
-        # dividing instruction's address, stored before it in both modes) is CODE_BASE + 4;
-        # the last case divides in the delay slot of a jr ra, at CODE_BASE + 8.
+        # dividing instruction's address, stored before it in both modes) is CODE_BASE + 4,
+        # not in a delay slot (the flag clear); the last case divides in the delay slot of
+        # the jr ra at CODE_BASE + 4, so rt_fp_trap sees the jr's address with the flag set.
         at = vectors.CODE_BASE + 4
         cases = []
         for name, word, fs, ft, fcsr, _t, _r in runs:
@@ -267,14 +315,15 @@ class InterpTest(unittest.TestCase):
                            fcsr=FCSR_EZ))
         got = self.assertSameInBothModes(cases)
         for (name, _w, _fs, _ft, fcsr, trapped, result), state in zip(runs, got):
-            self.assertEqual(state.calls, [("fp_trap", CAUSE_Z, at)] if trapped else [], name)
+            self.assertEqual(state.calls, [("fp_trap", CAUSE_Z, at, 0)] if trapped else [],
+                             name)
             if result is not None:
                 self.assertEqual(state.fpr[0], result, name)
             self.assertEqual(state.fcsr, fcsr, name)
-        self.assertEqual(got[-3].calls, [("fp_trap", CAUSE_Z, at)])
+        self.assertEqual(got[-3].calls, [("fp_trap", CAUSE_Z, at, 0)])
         self.assertEqual((got[-3].fpr[0], got[-3].fpr[1]), (0, 0x7FF00000))
         self.assertEqual(got[-2].calls, [])
-        self.assertEqual(got[-1].calls, [("fp_trap", CAUSE_Z, at + 4)])
+        self.assertEqual(got[-1].calls, [("fp_trap", CAUSE_Z, at, 1)])
 
     def test_flush_to_zero_when_fs_is_honoured(self):
         # built with RT_HONOUR_FS = 1: FS = 1 flushes, as the R5000 documents

@@ -38,8 +38,21 @@ PROBE = 0x80300000
 FRAME = 0x80014328
 FRAME_SIZE = 0x320
 EXC_SP = 0x800C1400
-NS_PER_CHECK = 100
-P = 100_000  # the tests' VBLANK period: 1,000 check points
+# Task 4: time counts CPU cycles, one cycle is 20/3 ns (VCLOCK_CPU_HZ 150 MHz). The guest LOOP
+# charges one cycle per instruction in the interpreter, so a taken iteration (addiu, bne, its
+# slot) is CYC_PER_ITER = 3 cycles. P is the tests' VBLANK period, 1,000 iterations' worth, so
+# the iteration-to-period relationship the tests rely on is unchanged.
+CYC_PER_ITER = 3
+
+
+def ns(cycles):
+    """Nanoseconds for a count of CPU cycles, floor(cycles * 20 / 3) from a zero remainder (the
+    clock carries the remainder, so this is exact when the cycles so far are a multiple of 3)."""
+    return cycles * 20 // 3
+
+
+P = ns(1000 * CYC_PER_ITER)  # 20,000 ns: 1,000 loop iterations
+ITERS_PER_P = P // ns(CYC_PER_ITER)  # 1,000 loop iterations per VBLANK period
 STATUS = 0x30010401
 EXL = 2
 MARK = 0xA5A5A5A5
@@ -233,19 +246,21 @@ class ClockIrqTest(unittest.TestCase):
                       A("ori", rt=RA, rs=0, imm=0xB01F), A("or", rd=RA, rs=S7, rt=0),
                       A("ori", rt=S7, rs=0, imm=0xB017), ret(1))
         r, hi, lo, fpr = pattern()
-        # 10,210 check points (main's entry, the 10,199 taken backward branches of 10,200
-        # iterations, ten handler entries): ten periods and a fraction
+        # 10,200 loop iterations: with the VBLANK handler's own cost (Task 4), the run spans a
+        # dozen periods, one delivery each, and the handler counts them in CNT. The exact count
+        # is a consequence; the invariant is that it equals the deliveries and one lands per
+        # period.
         out, _ = self.drive(place(MAIN, LOOP) + place(H, handler) + set_state(r, hi, lo, fpr)
                             + [f"line 0 {H:08X}", f"vblank {P}"] + run_main(10200)
                             + [f"dump {CNT:08X} 1"])
         probes = out.probes()
-        self.assertEqual(len(probes), 10)
-        self.assertEqual(out.dump(), [10])
+        self.assertGreaterEqual(len(probes), 10)
+        self.assertEqual(out.dump(), [len(probes)])  # the handler counted every delivery
         for k, p in enumerate(probes):
             self.assertEqual((p["a0"], p["a1"], p["sp"]), (0x4000, FRAME, EXC_SP))
             self.assertEqual(p["status"], STATUS | 0x4000 | 1 | EXL)
-            self.assertGreaterEqual(p["now"], (k + 1) * P)
-            self.assertLess(p["now"], (k + 1) * P + 10 * NS_PER_CHECK)
+            self.assertGreaterEqual(p["now"], (k + 1) * P)  # one delivery per period
+            self.assertLess(p["now"], (k + 1) * P + ns(500))  # within a few hundred cycles of it
         want = list(r)
         want[T0] = 0
         got = out.regs()
@@ -258,7 +273,9 @@ class ClockIrqTest(unittest.TestCase):
         self.assertEqual(m["status"], STATUS | 0x4000 | 1)
         self.assertEqual(m["cause"], 0)
         self.assertTrue(m["intctl"] & 0x4000)
-        self.assertEqual(m["now"], 10210 * NS_PER_CHECK)
+        # the run ended in the (last delivery + 1)th period, after the last probe
+        self.assertGreater(m["now"], len(probes) * P)
+        self.assertLess(m["now"], (len(probes) + 1) * P)
 
     def test_no_nesting(self):
         # The first call loops for 3 periods and returns 0 (no default work, so the VBLANK
@@ -266,7 +283,7 @@ class ClockIrqTest(unittest.TestCase):
         handler = asm(call_probe(1), li(T0, FLAG), A("lw", rt=T1, base=T0, imm=0),
                       ("bne", T1, 0, "quick"), NOP,
                       A("ori", rt=T1, rs=0, imm=1), A("sw", rt=T1, base=T0, imm=0),
-                      A("ori", rt=T2, rs=0, imm=3 * P // NS_PER_CHECK + 1),  # 3,000 checks
+                      A("ori", rt=T2, rs=0, imm=3 * ITERS_PER_P + 1),  # ~3 periods of busy wait
                       "busy", A("addiu", rt=T2, rs=T2, imm=-1), ("bne", T2, 0, "busy"), NOP,
                       call_probe(2), ret(0),
                       "quick", call_probe(2), ret(1))
@@ -276,15 +293,15 @@ class ClockIrqTest(unittest.TestCase):
         self.assertEqual([p["a2"] for p in probes], [1, 2] * (len(probes) // 2))
         entries = [p["now"] for p in probes if p["a2"] == 1]
         exits = [p["now"] for p in probes if p["a2"] == 2]
-        self.assertTrue(P <= entries[0] < P + 1000, entries)
+        self.assertTrue(P <= entries[0] < P + ns(500), entries)
         self.assertGreaterEqual(exits[0] - entries[0], 3 * P)
         # the VBLANKs due during the long call are one pending bit, delivered once at once
-        self.assertLess(entries[1] - exits[0], 1000)
+        self.assertLess(entries[1] - exits[0], ns(500))
         self.assertGreater(entries[1], 4 * P)
         # then one per period again, starting with the first VBLANK after the second call
         for k, t in enumerate(entries[2:]):
             self.assertEqual(t // P, 5 + k)
-            self.assertLess(t % P, 1000)
+            self.assertLess(t % P, ns(500))
         self.assertEqual(len(entries), 2 + out.m()["now"] // P - 4)
         for p in probes:
             self.assertTrue(p["status"] & EXL)
@@ -327,7 +344,7 @@ class ClockIrqTest(unittest.TestCase):
         marks = place(FRAME, [MARK] * (FRAME_SIZE // 4))
         out, _ = self.drive(place(MAIN, LOOP) + place(H, handler) + marks
                             + set_state(r, hi, lo, fpr) + [f"line 0 {H:08X}", f"vblank {P}"]
-                            + run_main(P // NS_PER_CHECK + 50)
+                            + run_main(ITERS_PER_P + 50)
                             + [f"dump {COPY:08X} {FRAME_SIZE // 4:X}",
                                f"dump {FRAME:08X} {FRAME_SIZE // 4:X}"])
         w = out.dump(0)
@@ -403,15 +420,16 @@ class ClockIrqTest(unittest.TestCase):
                             + [f"line 0 {H:08X}", "tick", "irqraise 6", "reload"]
                             + run_main(10))
         [p] = out.probes()
-        # delivered at main's entry check; the probe also sees the handler's entry check
-        self.assertEqual(p["now"], 2 * NS_PER_CHECK)
+        # delivered promptly (at the first back-edge after the reload), well inside one period,
+        # not when a full slice of up to a million cycles runs out
+        self.assertLess(p["now"], ns(500))
 
     def test_pending_after_exception_delivered_next_check(self):
         # A VBLANK that comes due while a break hook runs (EXL set) is delivered at the first
         # check after the exception returns: exc_raise reloads the slice once EXL is clear.
         hook = asm(A("lw", rt=T0, base=A1, imm=0x110), A("addiu", rt=T0, rs=T0, imm=4),
                    A("sw", rt=T0, base=A1, imm=0x110),
-                   A("ori", rt=T2, rs=0, imm=3 * P // NS_PER_CHECK // 2),  # 1,500 checks
+                   A("ori", rt=T2, rs=0, imm=3 * ITERS_PER_P // 2),  # ~1.5 periods of busy wait
                    "busy", A("addiu", rt=T2, rs=T2, imm=-1), ("bne", T2, 0, "busy"), NOP,
                    call_probe(2), ret(0))
         main = [A("break", code=0x1C00)] + LOOP
@@ -422,7 +440,7 @@ class ClockIrqTest(unittest.TestCase):
         probes = out.probes()
         self.assertEqual([p["a2"] for p in probes], [2, 1])
         self.assertGreater(probes[0]["now"], P)  # the VBLANK came due inside the hook
-        self.assertLess(probes[1]["now"] - probes[0]["now"], 10 * NS_PER_CHECK)
+        self.assertLess(probes[1]["now"] - probes[0]["now"], ns(500))
 
     def test_ip3_default_lowers_the_line(self):
         # the default IP3 work clears INTCTL bit 0 and the pending IP3 bit, so one raise is
@@ -452,7 +470,7 @@ class ClockIrqTest(unittest.TestCase):
         handler = asm(call_probe(1), li(T0, FLAG), A("lw", rt=T1, base=T0, imm=0),
                       ("bne", T1, 0, "quick"), NOP,
                       A("ori", rt=T1, rs=0, imm=1), A("sw", rt=T1, base=T0, imm=0),
-                      A("ori", rt=T2, rs=0, imm=3 * P // NS_PER_CHECK + 1),  # 3,001 checks
+                      A("ori", rt=T2, rs=0, imm=3 * ITERS_PER_P + 1),  # ~3 periods of busy wait
                       "busy", A("addiu", rt=T2, rs=T2, imm=-1), ("bne", T2, 0, "busy"), NOP,
                       "quick", call_probe(2), ret(1))
         out, _ = self.drive(place(MAIN, LOOP) + place(H, handler)
@@ -461,10 +479,10 @@ class ClockIrqTest(unittest.TestCase):
         self.assertEqual([p["a2"] for p in probes], [1, 2] * (len(probes) // 2))
         entries = [p["now"] for p in probes if p["a2"] == 1]
         exits = [p["now"] for p in probes if p["a2"] == 2]
-        self.assertTrue(P <= entries[0] < P + 1000, entries)
+        self.assertTrue(P <= entries[0] < P + ns(500), entries)
         self.assertGreaterEqual(exits[0] - entries[0], 3 * P)
         self.assertEqual(entries[1] // P, exits[0] // P + 1)
-        self.assertLess(entries[1] % P, 1000)
+        self.assertLess(entries[1] % P, ns(500))
         for k, t in enumerate(entries[1:]):
             self.assertEqual(t // P, entries[1] // P + k)
 
@@ -508,6 +526,44 @@ class ClockIrqTest(unittest.TestCase):
                    + ["fpr 2 3F800000", "fpr 4 0", "fcsr 400", f"run {MAIN:08X}"],
                    "reset vector", "0xBFC00000")
 
+    def test_trap_in_a_delay_slot_sets_bd(self):
+        """With the delay-slot flag (driver command "bd 1"), exc_raise records EPC = the
+        branch's address it is given and sets Cause bit 31 (BD), in a0 and in the frame;
+        without it bit 31 is clear. A handler returning from a trap in a delay slot stops,
+        naming the branch and the slot, whatever the resume pc (runtime.md, "The resume
+        pc")."""
+        bd, br, slot = 1 << 31, 0x80100024, 0x80100028
+        for flag in (0, 1):
+            out, _ = self.drive(place(H, asm(call_probe(1), ret(0)))
+                                + [f"exc D {H:08X}", f"bd {flag}", f"raise D {br:08X}",
+                                   f"dump {FRAME + 0x180:08X} 1"])
+            [p] = out.probes()
+            self.assertEqual((p["a0"], p["epc"], p["resume"]), (bd * flag | 13 << 2, br, br))
+            self.assertEqual(out.dump(), [bd * flag | 13 << 2])
+            self.assertEqual(out.last("resume"), [f"{br:08X}"])
+        # break 7 in a delay slot: the hook sees BD and EPC = the branch; leaving the resume
+        # pc at the branch would run the branch and the slot again
+        out, _ = self.stops(place(H, asm(call_probe(6), ret(0)))
+                            + [f"hook 7 {H:08X}", "bd 1", f"break {br:08X} 1C00"],
+                            f"0x{br:08X}", f"0x{slot:08X}", "delay slot", "run again")
+        [p] = out.probes()
+        self.assertEqual((p["a0"], p["epc"]), (bd | 9 << 2, br))
+
+        def moves(by):
+            return asm(A("lw", rt=T0, base=A1, imm=0x110), A("addiu", rt=T0, rs=T0, imm=by),
+                       A("sw", rt=T0, base=A1, imm=0x110), ret(0))
+        for by in (4, 8):  # to the slot, past the slot: generated code can follow neither
+            self.stops(place(H, moves(by)) + [f"hook 7 {H:08X}", "bd 1",
+                                              f"break {br:08X} 1C00"],
+                       f"0x{br:08X}", f"0x{slot:08X}", f"0x{br + by:08X}", "delay slot")
+        # the FP trap in a delay slot: the FPU handler stepping past the slot stops too
+        skip = asm(A("lw", rt=T0, base=A0, imm=0x110), A("addiu", rt=T0, rs=T0, imm=8),
+                   A("sw", rt=T0, base=A0, imm=0x110), ret(9))
+        self.stops(place(H, skip) + [f"fpe 3 {H:08X}", "fcsr 400", "break 80100000 409",
+                                     f"pc {br:08X}", "bd 1", "fptrap 8000"],
+                   f"0x{br:08X}", f"0x{slot:08X}", f"0x{br + 8:08X}", "delay slot",
+                   "(the branch")
+
     def test_fpe_handler_advances(self):
         # no code-15 handler: the default calls the FPU handler of each FCSR cause bit with
         # a0 = frame and clears the bit in the saved FCSR; this one skips the instruction
@@ -532,14 +588,14 @@ class ClockIrqTest(unittest.TestCase):
         events = [(int(i), int(now)) for i, now in out.all("event")]
         self.assertEqual([i for i, _ in events], [1, 2, 3])
         for _i, now in events:
-            self.assertTrue(t <= now < t + NS_PER_CHECK, now)
+            self.assertTrue(t <= now < t + 10, now)  # the tick lands within a cycle of t
         now, ticks, max_slice, min_slice, backwards = map(int, out.last("advanced"))
         self.assertGreaterEqual(now, t + 1000)
         self.assertEqual(backwards, 0)
         self.assertTrue(1 <= min_slice <= max_slice <= 1_000_000, (min_slice, max_slice))
-        self.assertGreater(ticks, t // NS_PER_CHECK // 1_000_000)
+        self.assertGreater(ticks, t // ns(1_000_000))  # at least t over the max slice's time
         later, same = (int(x[0]) for x in out.all("now"))
-        self.assertEqual(later, now + 5 * NS_PER_CHECK)
+        self.assertIn(later - now, (ns(5), ns(5) + 1))  # the 5 cycles of `checks 5`, with carry
         self.assertEqual(same, later)
 
     def test_event_order(self):
@@ -557,10 +613,16 @@ class ClockIrqTest(unittest.TestCase):
         reloaded for it."""
         out, _ = self.drive(["checks 5", "event 1 1000", "chain 2 1500", "event 4 5000",
                              "advanceby 2000", "checks 3", "advance 6000"])
-        self.assertEqual(out.all("now"), [["500"], ["2800"]])
-        self.assertEqual(out.all("event"), [["1", "1000"], ["2", "1500"], ["3", "1500"],
-                                            ["4", "5000"]])
-        self.assertEqual(out.all("advancedby"), [["2500", "25"]])
+        # checks 5 is 5 cycles (33 ns); after advanceby to 2,033 ns, checks 3 reads 2,053 ns
+        self.assertEqual(out.all("now"), [[str(ns(5))], ["2053"]])
+        events = [(i, int(t)) for i, t in out.all("event")]
+        self.assertEqual([i for i, _ in events], ["1", "2", "3", "4"])
+        # events 1, 2 and 3 run inside advanceby at their exact times; event 4 waits for the
+        # later `advance`, whose tick lands within a cycle of its 5,000 ns
+        self.assertEqual([t for _, t in events[:3]], [1000, 1500, 1500])
+        self.assertTrue(5000 <= events[3][1] < 5010, events[3])
+        # advanceby: now 33 + 2,000 = 2,033 ns, then the slice holds the cycles to event 4
+        self.assertEqual(out.all("advancedby"), [["2033", "446"]])
 
     def test_vclock_advance_delivers_nothing(self):
         """An interrupt raised by an event inside vclock_advance is pending afterwards, with
@@ -569,16 +631,21 @@ class ClockIrqTest(unittest.TestCase):
                              "advanceby 3500", "state", "tick", "state"])
         keys = [line[0] for line in out.lines]
         self.assertLess(keys.index("m"), keys.index("probe"), keys)  # none inside the advance
-        self.assertEqual(out.all("advancedby"), [["3500", "1"]])
+        # the slice reloads to 0 so the next check takes the pending IP6 (Task 4)
+        self.assertEqual(out.all("advancedby"), [["3500", "0"]])
         self.assertTrue(int(out.all("m")[0][1], 16) & 0x4000)  # IP6 pending after it
         probes = out.probes()
         self.assertEqual(len(probes), 1)
-        self.assertEqual((probes[0]["a0"], probes[0]["now"]), (0x4000, 3600))
+        self.assertEqual(probes[0]["a0"], 0x4000)
+        # delivered after the advance, at the tick: now is 3,500 plus the VBLANK dispatch's
+        # measured entry cost (301 cycles)
+        self.assertEqual(probes[0]["now"], 3500 + ns(301))
 
     # --- stops -----------------------------------------------------------------------------
 
     def test_stop_paths(self):
         nested = asm(A("break", code=0x409), ret(0))
+        nested_fp_in_slot = asm(A("jr", rs=RA), A("div.s", fd=0, fs=2, ft=4))
         moves = asm(A("lw", rt=T0, base=A1, imm=0x110), A("addiu", rt=T0, rs=T0, imm=8),
                     A("sw", rt=T0, base=A1, imm=0x110), ret(1))
         cases = [
@@ -589,6 +656,12 @@ class ClockIrqTest(unittest.TestCase):
              ["0x80100024", "0x8010002C"]),
             (place(H, nested) + [f"exc D {H:08X}", "raise D 80100040"],
              ["exception inside a handler", f"0x{H:08X}", "code 9"]),
+            # an FP trap in a handler's delay slot: the pc named is the branch's, and the
+            # message says so
+            (place(H, nested_fp_in_slot) + ["fpr 2 3F800000", "fpr 4 0", "fcsr 400",
+                                            f"exc D {H:08X}", "raise D 80100040"],
+             [f"exception inside a handler: code 15 at pc 0x{H:08X} (the branch; the "
+              f"instruction that raised it is in its delay slot at 0x{H + 4:08X})"]),
             (["raise E 80100040"], ["0x80100040", "code 14"]),
             (place(H, ret(1)) + [f"exc D {H:08X}", "raise D 80100040"],
              ["0x80100040", "code 13"]),
@@ -601,7 +674,7 @@ class ClockIrqTest(unittest.TestCase):
             (["badtarget 9FC00000"], ["reset vector", "0x9FC00000"]),
             (["badtarget 10000000"], ["0x10000000"]),
             (place(MAIN, LOOP) + place(H, moves) + [f"line 0 {H:08X}", f"vblank {P}"]
-             + run_main(P // NS_PER_CHECK + 50),
+             + run_main(ITERS_PER_P + 50),
              [f"0x{LOOP_EPC:08X}", f"0x{LOOP_EPC + 8:08X}"]),
             (place(MAIN, LOOP) + place(H, ret(1)) + [f"line 2 {H:08X}", "irqraise 4"]
              + run_main(10), ["IP4"]),
@@ -669,6 +742,19 @@ class ClockIrqTest(unittest.TestCase):
                                      "stop_hook 3 at_stop fail: the save failed",
                                      "at_stop 1", "at_stop 2"])
 
+    def test_stop_in_stop_hook_keeps_trace_line(self):
+        """A stop inside the stop hook (the program's hook writes the trace's stop line) while
+        an at-stop function's stop is being reported does not leave the hook switched off: a
+        later stop, from the next at-stop function, still reaches the hook."""
+        fail = "at_stop fail: the save failed"
+        res = subprocess.run([self.exe], input="reset\nstophookfail\natfail\natfail\nexit 0\n",
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual((res.returncode, res.stderr.splitlines()),
+                         (3, ["at_stop fail", f"carnevil: stop: {fail}", f"stop_hook 3 {fail}",
+                              "carnevil: stop: stop_hook fail: the trace write failed",
+                              "at_stop fail", f"carnevil: stop: {fail}",
+                              f"stop_hook 3 {fail}"]))
+
     def test_signal_ends_the_run_at_the_next_check_point(self):
         """rt_catch_signals (final review I1): SIGTERM, SIGINT and SIGHUP only set a flag; the
         next rt_tick calls the end function, which ends the run through rt_exit with status
@@ -694,15 +780,15 @@ class ClockIrqTest(unittest.TestCase):
         enable set by line 0's handler), not at a retrace with the enable clear."""
         handler = asm(ret(1))
         out, _ = self.drive(place(MAIN, LOOP) + place(H, handler) + ["vbhook", f"vblank {P}"]
-                            + run_main(2 * P // NS_PER_CHECK + 50) + [f"line 0 {H:08X}"]
-                            + run_main(3 * P // NS_PER_CHECK))
+                            + run_main(2 * ITERS_PER_P + 50) + [f"line 0 {H:08X}"]
+                            + run_main(3 * ITERS_PER_P))
         # the first two retraces (at 0.1 and 0.2 ms) come before line 0 is installed, the
         # next three (0.3 to 0.5 ms) after it
         hooks = [int(t[0]) for t in out.all("vblank_hook")]
         self.assertEqual(len(hooks), 3, out.lines)
         for k, t in enumerate(hooks):
             self.assertGreaterEqual(t, (k + 3) * P)
-            self.assertLess(t, (k + 3) * P + 10 * NS_PER_CHECK)
+            self.assertLess(t, (k + 3) * P + ns(50))
 
 
 # Recompiled guest code (final review I3): a loop whose back edge targets an address other
@@ -711,26 +797,49 @@ GEN = 0x80120000
 GEN_LOOP = GEN + 4
 GEN_DIV = GEN + 0x40
 GEN_DIV_AT = GEN_DIV + 4
+GEN_SLOT = GEN + 0x60  # nop; jr ra; div.s in the jr's delay slot
+GEN_SLOT_JR = GEN_SLOT + 4
+GEN_TLOOP = GEN + 0x80  # a 4-instruction loop body (Task 4, the time-parity test)
+GEN_BUS = GEN + 0xA0    # a 4-instruction loop body with a bus read (the bus-access-parity test)
+BUS_ADDR = 0xB0000000   # not RAM (mem_is_ram rejects it): the recording bus (machine_driver.c)
 
 
 def generated_program():
-    """(the words from GEN, the C of both functions with extra_lookup)."""
+    """(the words from GEN, the C of the functions with extra_lookup and extra_block_cost)."""
     from carnevil_tools import exe, functions, recomp
     import struct
     loop = asm(A("ori", rt=T1, rs=0, imm=1), "loop", A("addiu", rt=T0, rs=T0, imm=-1),
                ("bne", T0, 0, "loop"), NOP, A("jr", rs=RA), NOP)
     div = [NOP, A("div.s", fd=0, fs=2, ft=4), A("jr", rs=RA), NOP]
+    slot = [NOP, A("jr", rs=RA), A("div.s", fd=0, fs=2, ft=4)]
+    # a loop whose body is exactly four instructions (addiu, or, bne, its slot)
+    tloop = asm("t", A("addiu", rt=T0, rs=T0, imm=-1), A("or", rd=T1, rs=T1, rt=0),
+                ("bne", T0, 0, "t"), NOP, A("jr", rs=RA), NOP)
+    # the same with a bus read (lw from a non-RAM address) in place of the `or`
+    busloop = asm("b", A("addiu", rt=T0, rs=T0, imm=-1), A("lw", rt=T2, base=T1, imm=0),
+                  ("bne", T0, 0, "b"), NOP, A("jr", rs=RA), NOP)
     words = loop + [0] * ((GEN_DIV - GEN) // 4 - len(loop)) + div
+    words += [0] * ((GEN_SLOT - GEN) // 4 - len(words)) + slot
+    words += [0] * ((GEN_TLOOP - GEN) // 4 - len(words)) + tloop
+    words += [0] * ((GEN_BUS - GEN) // 4 - len(words)) + busloop
     image = exe.ExeImage(0, GEN, struct.pack("<%dI" % len(words), *words), "")
-    analysis = functions.analyse(image, GEN, manual=[GEN_DIV])
+    analysis = functions.analyse(image, GEN, manual=[GEN_DIV, GEN_SLOT, GEN_TLOOP, GEN_BUS])
     fns = sorted(analysis.functions, key=lambda f: f.addr)
-    assert [f.addr for f in fns] == [GEN, GEN_DIV], [hex(f.addr) for f in fns]
+    assert [f.addr for f in fns] == [GEN, GEN_DIV, GEN_SLOT, GEN_TLOOP, GEN_BUS], \
+        [hex(f.addr) for f in fns]
     text = '#include "recomp.h"\n\n' + "\n".join(
         recomp.function_c(image, analysis, f) for f in fns)
     text += ("\nrecomp_fn extra_lookup(uint32_t addr);\n"
              "recomp_fn extra_lookup(uint32_t addr)\n{\n"
-             f"    return addr == 0x{GEN:08X}u ? {recomp.c_name(GEN)} : addr == 0x{GEN_DIV:08X}u "
-             f"? {recomp.c_name(GEN_DIV)} : NULL;\n}}\n")
+             + "".join(f"    if (addr == 0x{f.addr:08X}u)\n"
+                       f"        return {recomp.c_name(f.addr)};\n" for f in fns)
+             + "    return NULL;\n}\n")
+    # the block costs for the interpreter (Task 4), so "run" charges each block as "call" does
+    text += ("\nuint32_t extra_block_cost(uint32_t addr);\n"
+             "uint32_t extra_block_cost(uint32_t addr)\n{\n"
+             + "".join(f"    if (addr == 0x{a:08X}u)\n        return {n}u;\n"
+                       for a, n in recomp.all_blocks(image, analysis))
+             + "    return 0;\n}\n")
     return words, text
 
 
@@ -767,7 +876,7 @@ class CheckPointPcTest(unittest.TestCase):
         # back edge, whose target is GEN + 4
         handler = asm(call_probe(1), ret(1))
         for mode, out in self.both(lambda m: place(H, handler) + [
-                f"line 0 {H:08X}", f"vblank {P}", f"r {T0:X} {5 * P // (2 * NS_PER_CHECK):X}",
+                f"line 0 {H:08X}", f"vblank {P}", f"r {T0:X} {5 * ITERS_PER_P // 2:X}",
                 f"{m} {GEN:08X}"]).items():
             probes = out.probes()
             self.assertEqual(len(probes), 2, mode)
@@ -782,10 +891,53 @@ class CheckPointPcTest(unittest.TestCase):
         for mode, out in self.both(lambda m: place(H, skip) + [
                 f"fpe 3 {H:08X}", "fpr 2 3F800000", "fpr 4 0", "fcsr 400",
                 "break 80100000 409",
-                f"{m} {GEN_DIV:08X}"]).items():
+                f"{m} {GEN_DIV:08X}", f"dump {FRAME + 0x180:08X} 1"]).items():
             [p] = out.probes()
             self.assertEqual((p["resume"], p["epc"]), (GEN_DIV_AT, GEN_DIV_AT), mode)
             self.assertEqual(out.all("ran"), [[]], mode)
+            self.assertEqual(out.dump(), [15 << 2], mode)  # the frame's Cause: BD clear
+
+    def test_fp_trap_in_a_delay_slot_names_the_branch(self):
+        # the divide in the jr's delay slot: a code-15 handler sees Cause with BD (bit 31)
+        # and EPC = the jr, in both modes; returning with the resume pc there stops, naming
+        # the branch and the slot
+        handler = asm(call_probe(7), ret(0))
+        for mode in ("run", "call"):
+            res = subprocess.run(
+                [self.exe], input="\n".join(
+                    ["reset"] + place(GEN, self.words) + place(H, handler)
+                    + [f"exc F {H:08X}", "fpr 2 3F800000", "fpr 4 0", "fcsr 400",
+                       "break 80100000 409", f"{mode} {GEN_SLOT:08X}"]) + "\n",
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(res.returncode, 3, res.stderr)
+            [p] = Out(res.stdout).probes()
+            self.assertEqual((p["a0"], p["epc"], p["resume"]),
+                             (1 << 31 | 15 << 2, GEN_SLOT_JR, GEN_SLOT_JR), mode)
+            [stop] = [line for line in res.stderr.splitlines()
+                      if line.startswith("carnevil: stop: ")]
+            for needle in (f"0x{GEN_SLOT_JR:08X}", f"0x{GEN_SLOT_JR + 4:08X}", "delay slot"):
+                self.assertIn(needle, stop, mode)
+
+    def test_time_is_instructions(self):
+        """A 1,000-iteration loop of 4 instructions advances vclock_now by 4,000 instructions'
+        time (floor(4,000 * 20 / 3) ns), within one block, in generated C ("call") and in the
+        interpreter ("run"), equal to each other exactly (Task 4)."""
+        outs = self.both(lambda m: [f"r {T0:X} 3E8", f"{m} {GEN_TLOOP:08X}"])  # t0 = 1,000
+        now = {mode: out.m()["now"] for mode, out in outs.items()}
+        self.assertEqual(now["run"], now["call"])  # the two modes agree to the nanosecond
+        # 4,000 cycles of the loop plus the jr ra exit block (2): within one block of ns(4,000)
+        self.assertLessEqual(abs(now["run"] - ns(4000)), ns(4))
+
+    def test_parity_at_bus_access(self):
+        """At a bus read inside a loop, generated C and the interpreter report the same
+        vclock_now: the whole block is charged on entry, so the time at the mid-block access is
+        the same in both (Task 4)."""
+        outs = self.both(lambda m: [f"r {T0:X} 3", f"r {T1:X} {BUS_ADDR:08X}",
+                                    f"{m} {GEN_BUS:08X}"])  # t0 = 3, three bus reads
+        reads = {mode: out.all("busread") for mode, out in outs.items()}
+        self.assertEqual(len(reads["run"]), 3)  # one bus read per iteration
+        self.assertEqual([r[0] for r in reads["run"]], [f"{BUS_ADDR:08X}"] * 3)
+        self.assertEqual(reads["run"], reads["call"])  # same address and virtual time at each
 
 
 if __name__ == "__main__":

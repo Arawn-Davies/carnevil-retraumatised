@@ -275,6 +275,7 @@ Inserted by the controller after Task 5 found a load-bearing defect in Task 1's 
 - Exit: the game runs its attract-mode loop headless on the Mac with no interpreter fallbacks left unexplained.
 
 ### M3: Voodoo to OpenGL
+- **Planned in detail in [2026-11-20-carnevil-recomp-m3.md](2026-11-20-carnevil-recomp-m3.md).** That plan replaces this outline for the first half: by the user's decision of 2026-11-20, M3 completes M2's software model of the card until attract mode's frames are exactly MAME's and shows it in a window at the board's speed. The OpenGL renderer below becomes M3b, planned after M3 and tested against the software renderer.
 - Register-level Voodoo 1: triangle setup to GL draws, a shader for the colour/alpha combine, fog, depth, alpha test and blend; texture memory to GL textures with a cache; LFB paths the census found. SDL2 built in-tree for the window.
 - Tests: golden frames dumped from MAME at fixed frame numbers in attract mode compared with the port's frames (per-pixel tolerance and a maximum differing-pixel fraction).
 - Exit: attract mode matches MAME visually on the Mac.
