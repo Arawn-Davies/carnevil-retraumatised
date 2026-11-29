@@ -11,10 +11,15 @@
  * card's, so they live here beside the screen read; voodoo.c calls vscr_clut_write at each
  * clutData write and vscr_vblank once per retrace, the video timing and the displayed buffer
  * come from voodoo_video.c and voodoo_fb.c.
+ *
+ * For the renderers that redraw the card's drawing for display (vdraw.h), each clut latch is
+ * sent as a VD_CLUT event and each retrace, before the frame hook, as a VD_FRAME carrying what
+ * the output stage reads for that frame.
  */
 #include <string.h>
 
 #include "hw.h"
+#include "vdraw.h"
 
 /* MAME's pal5bit and pal6bit (src/lib/util/palette.h): a 5- or 6-bit value scaled to 8 bits
  * by replicating its top bits into the low ones. */
@@ -118,6 +123,17 @@ static void latch_pens(void)
     memcpy(s.bsh, s.btab, sizeof s.bsh);
     memcpy(s.clut_sh, s.clut, sizeof s.clut_sh);
     s.shown_valid = 1;
+    if (vdraw_on()) {
+        struct vdraw_event e;
+        e.kind = VD_CLUT;
+        memcpy(e.u.clut.clut, s.clut_sh, sizeof e.u.clut.clut);
+        vdraw_emit(&e);
+    }
+}
+
+void vscr_shown_clut(uint32_t clut[33])
+{
+    memcpy(clut, s.clut_sh, sizeof s.clut_sh);
 }
 
 uint32_t voodoo_pen(uint16_t px)
@@ -148,46 +164,6 @@ int voodoo_screen(uint32_t *xrgb, int cap, int *w, int *h)
     return (int)vvid_frame_number();
 }
 
-/* The ENHANCED output (voodoo_hd.c's shadow): the displayed buffer's S x S samples a pixel,
- * through 8-bit pens built from the latched clut by the card's own rule (recompute): an 8-bit
- * channel value's top 5 bits pick two neighbouring clut entries and its low 3 bits weigh them,
- * exactly what the 5- and 6-bit pens do with their values scaled to 8 bits. */
-int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h)
-{
-    uint32_t vw, vh, rowpix, base, n, S = (uint32_t)vhd_scale();
-    const uint32_t *sm = vhd_samples();
-    uint8_t r8[256], g8[256], b8[256];
-    if (!S || !sm || !vvid_visible(&vw, &vh))
-        return -1;
-    if (!s.shown_valid)
-        latch_pens();
-    for (uint32_t v = 0; v < 256; v++) {
-        uint32_t lo = v >> 3, f = v & 7u;
-        r8[v] = (uint8_t)((RGB_R(s.clut_sh[lo]) * (8 - f) + RGB_R(s.clut_sh[lo + 1]) * f) >> 3);
-        g8[v] = (uint8_t)((RGB_G(s.clut_sh[lo]) * (8 - f) + RGB_G(s.clut_sh[lo + 1]) * f) >> 3);
-        b8[v] = (uint8_t)((RGB_B(s.clut_sh[lo]) * (8 - f) + RGB_B(s.clut_sh[lo + 1]) * f) >> 3);
-    }
-    *w = (int)(vw * S);
-    *h = (int)(vh * S);
-    if ((uint64_t)vw * vh * S * S > (uint64_t)cap)
-        return -1;
-    base = vfb_front_base(&rowpix);
-    n = S * S;
-    for (uint32_t r = 0; r < vh; r++)
-        for (uint32_t c = 0; c < vw; c++) {
-            uint64_t idx = (uint64_t)base + (uint64_t)r * rowpix + c;
-            for (uint32_t k = 0; k < n; k++) {
-                uint32_t px = 0, sy = k / S, sx = k % S;
-                if (base != VFB_NO_BUFFER && idx < VFB_PIXELS)
-                    px = sm[idx * n + k];
-                xrgb[(size_t)(r * S + sy) * (vw * S) + c * S + sx] =
-                    (uint32_t)r8[(px >> 16) & 0xFFu] << 16 | (uint32_t)g8[(px >> 8) & 0xFFu] << 8 |
-                    b8[px & 0xFFu];
-            }
-        }
-    return (int)vvid_frame_number();
-}
-
 int voodoo_frame_dropped(void)
 {
     return vfb_front_dropped();
@@ -211,6 +187,17 @@ void vscr_vblank(uint64_t at)
      * of MAME, which captures the frame before the blank's clut writes. */
     if (!s.shown_valid)
         latch_pens(); /* the first frame shows the live pens (nothing earlier to show) */
+    if (vdraw_on()) { /* what the output stage reads for this frame, before the hook shows it */
+        struct vdraw_event e;
+        struct vdraw_frame *fr = &e.u.frame;
+        e.kind = VD_FRAME;
+        fr->number = vvid_frame_number();
+        fr->visible = vvid_visible(&fr->vw, &fr->vh);
+        if (!fr->visible)
+            fr->vw = fr->vh = 0;
+        fr->shown_base = vfb_front_base(&fr->rowpixels);
+        vdraw_emit(&e);
+    }
     if (s.hook)
         s.hook(s.arg);
     latch_pens(); /* latch the live pens for the next frame */

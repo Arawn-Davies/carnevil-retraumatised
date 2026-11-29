@@ -74,6 +74,7 @@
 #include "buildinfo.h" /* $(BUILD)/buildinfo.h: BUILD_COMMIT, BUILD_DATE, BUILD_VERSION */
 #include "../disk/disk.h"
 #include "../hw/hw.h"
+#include "../hw/vdraw.h"
 #include "../loader/loader.h"
 #include "../ui/ui.h"
 #include "boot_state.h"
@@ -926,6 +927,24 @@ static void frame_stats_tick(uint64_t slept_ns)
     fstats.last = now;
 }
 
+/* CARNEVIL_VDRAW_COUNT (diagnostic): count the draw events the model emits (runtime/hw/vdraw.h)
+ * and write the totals on stderr at the end of the run, one line. It turns the event hooks on
+ * without a renderer, so a run can show the events change nothing the machine does. */
+static void vdraw_count_end(void)
+{
+    char line[256];
+    vdraw_count_line(line, sizeof line);
+    fprintf(stderr, "%s\n", line);
+}
+
+static void vdraw_count_begin(void)
+{
+    if (!getenv("CARNEVIL_VDRAW_COUNT"))
+        return;
+    vdraw_count_enable(1);
+    rt_at_stop(vdraw_count_end);
+}
+
 /* CARNEVIL_SNAP_DIR=DIR (diagnostic): every 270th frame the window shows, as DIR/NNNNN.ppm,
  * exactly what it was handed (the card's frame, or the ENHANCED renderer's). */
 static void snap_frame(int number, int w, int h)
@@ -1038,6 +1057,7 @@ static _Noreturn void run_machine(void)
     cmos_load(opt.nvram);
     rt_at_stop(img_flush);
     rt_at_stop(report_sound); /* the PCM the live board streamed, at the end of a --sound-rom run */
+    vdraw_count_begin();      /* CARNEVIL_VDRAW_COUNT: the draw events, counted */
     wav_begin();              /* --wav: the capture file, drained once per frame */
     /* from here a host I/O error on the image or the overlay stops, naming the file: it is
      * not the game's disk error, so it must not reach the game as the loader's -1 */

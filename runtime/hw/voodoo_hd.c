@@ -1,46 +1,61 @@
-/* voodoo_hd.c: the ENHANCED renderer's shadow frame buffer, a display-only copy of the card's
- * memory at S x S samples per pixel, in 24-bit colour, with no dither.
+/* voodoo_hd.c: the ENHANCED renderer, a display-only shadow of the card's memory at S x S
+ * samples per pixel, in 24-bit colour, with no dither, drawn from the draw events (vdraw.h).
  *
  * The card's own 2 MB of 16-bit pixels (voodoo_fb.c) stays exactly as the model draws it: the
  * game reads it back, the frame dumps and traces come from it, and it is what is compared
- * with MAME. Alongside it, when a scale is on, every write to that memory is made again here:
+ * with MAME. This renderer is a sink of the events the model sends where its drawing lands,
+ * and it reads nothing else of the model: every draw is made again here from its event alone.
  *
  *   - an LFB raw write or a fastfill puts its undithered 24-bit colour (or its 16-bit depth)
- *     into all S x S samples of the pixel (vhd_put_rgb, vhd_put_raw);
- *   - a triangle is rasterised again at S x S sample positions through the same pixel
- *     pipeline in its shadow mode (voodoo_fb.c's vfb_triangle, voodoo_pix.c's pix_draw_hd),
- *     which reads and writes these samples, never dithers and never stops the run, and
- *     samples textures a mipmap level finer per doubling (voodoo_tmu.c's tmu_iter_start_hd).
+ *     into all S x S samples of the pixel;
+ *   - a triangle is rasterised again at S x S sample positions (hd_triangle) through the same
+ *     pixel pipeline in its shadow mode (voodoo_pix.c's pix_draw_hd, on the event's mode words
+ *     and target), which reads and writes these samples, never dithers and never stops the
+ *     run, and samples textures a mipmap level finer per doubling (voodoo_tmu.c's
+ *     tmu_iter_start_hd and tmu_texel_hd, on the event's TMU snapshot and this renderer's own
+ *     copy of the texture memory, kept by the VD_TEX_WRITE events);
+ *   - an LFB write through the pipeline is that pixel through pix_draw_hd in every sample.
  *
  * The shadow is indexed by the card's own pixel index, sample k of pixel p at p * S*S + k
  * (row-major within the pixel), so colour and depth share it as they share the card's memory,
  * and the buffers, the aux buffer, swaps, the y-origin flip and rows past a buffer's end need
  * nothing of their own. A colour sample is 0x00RRGGBB; a depth or alpha sample its 16 bits.
  *
- * The output stage (voodoo_screen_hd) reads the displayed buffer's samples through the
- * card's colour table as 8-bit pens, giving a frame S times the card's in each direction.
+ * The output stage (voodoo_screen_hd) reads the displayed buffer's samples, as the last
+ * VD_FRAME names it, through the last VD_CLUT as 8-bit pens, giving a frame S times the card's
+ * in each direction.
  *
  * The scale is asked for from any thread (voodoo_hd_request, the window's menu) and taken at
- * the next retrace on the machine thread (vhd_apply), where a new shadow is filled from the
- * card's memory as it is. Nothing here writes the card's state, so a run with the shadow on
- * does exactly what it does without it. */
+ * the next retrace on the machine thread (vhd_apply), which installs this renderer's sink and
+ * sends a VD_RESEED holding a copy of the card's memory, the texture memory and the clut
+ * (ruling R3); the renderer seeds its shadow from that copy, never from live memory. Nothing
+ * here writes the card's state, so a run with the shadow on does exactly what it does without
+ * it. In this form the sink runs synchronously on the machine thread.
+ */
+#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "hw.h"
+#include "vdraw.h"
 
 static _Atomic int requested; /* 0 off, else the scale asked for */
-static int scale;             /* the scale in force (machine thread) */
-static uint32_t *sh;          /* VFB_PIXELS * scale * scale samples */
+static int applied;           /* the scale the last VD_RESEED asked for (machine thread) */
+
+/* The renderer's own state, built from events only. */
+static struct {
+    int scale;                  /* the scale in force (0 off) */
+    uint32_t *sh;               /* VFB_PIXELS * scale * scale samples */
+    uint8_t *tex, *tex_known;   /* the texture memory and its written-since-reset bitmap */
+    uint32_t clut[33];          /* the clut as last latched */
+    struct vdraw_frame frame;   /* the last retrace */
+    int have_frame;
+} r;
 
 int vhd_scale(void)
 {
-    return scale;
-}
-
-uint32_t *vhd_samples(void)
-{
-    return sh;
+    return r.scale;
 }
 
 void voodoo_hd_request(int s)
@@ -55,54 +70,320 @@ int voodoo_hd_requested(void)
     return atomic_load_explicit(&requested, memory_order_relaxed);
 }
 
+/* --- the consumer ------------------------------------------------------------------------ */
+
 static uint32_t expand565(uint16_t px)
 {
-    uint32_t r = (px >> 11) & 0x1Fu, g = (px >> 5) & 0x3Fu, b = px & 0x1Fu;
-    return ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+    uint32_t cr = (px >> 11) & 0x1Fu, cg = (px >> 5) & 0x3Fu, cb = px & 0x1Fu;
+    return ((cr << 3 | cr >> 2) << 16) | ((cg << 2 | cg >> 4) << 8) | (cb << 3 | cb >> 2);
 }
 
-void vhd_apply(void)
+static void drop_all(void)
 {
-    int want = atomic_load_explicit(&requested, memory_order_relaxed);
-    uint32_t aux_lo, aux_hi, n;
-    if (want == scale)
+    free(r.sh);
+    free(r.tex);
+    free(r.tex_known);
+    r.sh = NULL;
+    r.tex = r.tex_known = NULL;
+    r.scale = 0;
+    r.have_frame = 0;
+}
+
+/* Start again from a VD_RESEED's copy: colour expanded to 24 bits, the aux buffer's depth or
+ * alpha as it is, in every sample; the texture memory and the clut as they are. */
+static void reseed(const struct vdraw_reseed *rs)
+{
+    uint32_t n;
+    drop_all();
+    if (!rs->scale)
         return;
-    free(sh);
-    sh = NULL;
-    scale = 0;
-    if (!want)
+    n = (uint32_t)(rs->scale * rs->scale);
+    r.sh = malloc((size_t)VFB_PIXELS * n * sizeof *r.sh);
+    r.tex = malloc(TMU_TEX_BYTES);
+    r.tex_known = malloc(TMU_TEX_BYTES / 8);
+    if (!r.sh || !r.tex || !r.tex_known) {
+        drop_all(); /* no memory: the window keeps the card's own picture */
         return;
-    n = (uint32_t)(want * want);
-    sh = malloc((size_t)VFB_PIXELS * n * sizeof *sh);
-    if (!sh)
-        return; /* no memory: the window keeps the card's own picture */
-    /* start from the card's memory as it is: colour expanded to 24 bits, the aux buffer's
-     * depth or alpha as it is */
-    vfb_aux_range(&aux_lo, &aux_hi);
-    for (uint32_t p = 0; p < VFB_PIXELS; p++) {
-        uint16_t v = vfb_peek(p);
-        uint32_t c = (p >= aux_lo && p < aux_hi) ? v : expand565(v);
-        for (uint32_t k = 0; k < n; k++)
-            sh[(size_t)p * n + k] = c;
     }
-    scale = want;
+    for (uint32_t p = 0; p < VFB_PIXELS; p++) {
+        uint16_t v = rs->fb[p];
+        uint32_t c = (p >= rs->aux_lo && p < rs->aux_hi) ? v : expand565(v);
+        for (uint32_t k = 0; k < n; k++)
+            r.sh[(size_t)p * n + k] = c;
+    }
+    memcpy(r.tex, rs->tex, TMU_TEX_BYTES);
+    memcpy(r.tex_known, rs->tex_known, TMU_TEX_BYTES / 8);
+    memcpy(r.clut, rs->clut, sizeof r.clut);
+    r.scale = rs->scale;
 }
 
-void vhd_put_rgb(uint32_t p, const uint8_t rgb[3])
+static void put_rgb(int64_t p, const uint8_t rgb[3])
 {
-    uint32_t n = (uint32_t)(scale * scale), c;
-    if (!sh || p >= VFB_PIXELS)
+    uint32_t n = (uint32_t)(r.scale * r.scale), c;
+    if (p < 0 || p >= (int64_t)VFB_PIXELS)
         return;
     c = (uint32_t)rgb[0] << 16 | (uint32_t)rgb[1] << 8 | rgb[2];
     for (uint32_t k = 0; k < n; k++)
-        sh[(size_t)p * n + k] = c;
+        r.sh[(size_t)p * n + k] = c;
 }
 
-void vhd_put_raw(uint32_t p, uint16_t v)
+static void put_raw(int64_t p, uint16_t v)
 {
-    uint32_t n = (uint32_t)(scale * scale);
-    if (!sh || p >= VFB_PIXELS)
+    uint32_t n = (uint32_t)(r.scale * r.scale);
+    if (p < 0 || p >= (int64_t)VFB_PIXELS)
         return;
     for (uint32_t k = 0; k < n; k++)
-        sh[(size_t)p * n + k] = v;
+        r.sh[(size_t)p * n + k] = v;
+}
+
+/* A completed fastfill: every pixel of its rectangle, rows flipped about the y origin under
+ * fbzMode bit 17, as vfb_fastfill writes them. */
+static void fastfill(const struct vdraw_fill *fl)
+{
+    for (int64_t y = fl->top; y < fl->bottom; y++) {
+        int64_t row = (fl->fbz & 0x20000u) ? (int64_t)(int32_t)fl->yorigin - y : y;
+        for (int64_t x = fl->left; x < fl->right; x++) {
+            if (fl->fbz & 0x200u)
+                put_rgb((int64_t)fl->rgb_base + row * (int64_t)fl->rowpixels + x, fl->rgb);
+            if ((fl->fbz & 0x400u) && fl->aux_base != VFB_NO_BUFFER)
+                put_raw((int64_t)fl->aux_base + row * (int64_t)fl->rowpixels + x, fl->za);
+        }
+    }
+}
+
+static void lfb_pixel(const struct vdraw_lfb *l)
+{
+    if (l->pipeline) { /* every sample of the pixel, undithered */
+        struct pix_hd t = {&l->m, l->rgb_base, l->aux_base, l->rowpixels, r.sh,
+                           (uint32_t)(r.scale * r.scale)};
+        for (int k = 0; k < r.scale * r.scale; k++)
+            pix_draw_hd(&t, &l->in, k);
+        return;
+    }
+    if (l->has_color)
+        put_rgb(l->p, l->rgb);
+    if (l->has_depth)
+        put_raw(l->p, l->depth);
+}
+
+static void tex_write(const struct vdraw_tex *tw)
+{
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t a = (tw->addr + i) & (TMU_TEX_BYTES - 1u);
+        r.tex[a] = tw->bytes[i];
+        r.tex_known[a / 8] |= (uint8_t)(1u << (a % 8));
+    }
+}
+
+/* A double to int32, floored and saturated (the shadow's iterated values; no undefined cast). */
+static int32_t d2i(double v)
+{
+    v = floor(v);
+    return v < -2147483648.0 ? INT32_MIN : v > 2147483647.0 ? INT32_MAX : (int32_t)v;
+}
+
+static int64_t d2l(double v)
+{
+    v = floor(v);
+    return v < -9.2e18 ? INT64_MIN : v > 9.2e18 ? INT64_MAX : (int64_t)v;
+}
+
+/* A triangle again, from its event: the card's edges, iterated values and pipeline, sampled
+ * on a grid S times finer each way. Shadow scanline Y is sampled at (Y + 0.5) / S, shadow
+ * column X spans [round(S * start), round(S * stop)), and sample (X, Y) takes its iterated
+ * values at (X + 0.5) / S - 0.5 pixels across and (Y + 0.5) / S - 0.5 down: with S = 1 every
+ * one of these is the card's own rule. Pixel (X / S, Y / S) of the card gets sample
+ * (Y % S) * S + X % S, the row within the pixel reversed under the y-origin flip so the
+ * samples keep the picture's orientation. Clipping is the card's, in its own pixels. A texel
+ * never written since reset leaves the sample as it was. */
+static void hd_triangle(const struct vdraw_tri *t)
+{
+    int S = r.scale;
+    const float *v1 = t->v[0], *v2 = t->v[1], *v3 = t->v[2];
+    uint32_t fbz = t->m.fbz, cp = t->m.cp;
+    int32_t lr = (int32_t)t->cliplr, tb = (int32_t)t->cliptb, yorigin = (int32_t)t->yorigin;
+    int32_t cl = (lr >> 16) & 0x3FF, cr = lr & 0x3FF, ct = (tb >> 16) & 0x3FF, cb = tb & 0x3FF;
+    int32_t Y1 = vfb_round_coord(v1[1] * (float)S), Y3 = vfb_round_coord(v3[1] * (float)S);
+    double ox = (double)(t->ax >> 4), oy = (double)(t->ay >> 4);
+    struct pix_hd target = {&t->m, t->rgb_base, t->aux_base, t->rowpixels, r.sh,
+                            (uint32_t)(S * S)};
+    for (int32_t Y = Y1; Y < Y3; Y++) {
+        float fy = ((float)Y + 0.5f) / (float)S, sx = v1[0] + (fy - v1[1]) * t->d13, ex;
+        int32_t a, b, y = (int32_t)floorf((float)Y / (float)S), row, sy;
+        double dy = ((double)Y + 0.5) / S - 0.5 - oy;
+        struct tmu_iter it;
+        if (fy < v2[1])
+            ex = v1[0] + (fy - v1[1]) * t->d12;
+        else
+            ex = v2[0] + (fy - v2[1]) * t->d23;
+        a = vfb_round_coord(sx * (float)S), b = vfb_round_coord(ex * (float)S);
+        if (a > b) {
+            int32_t swap = a;
+            a = b, b = swap;
+        }
+        if (a >= b)
+            continue;
+        row = (fbz & 0x20000u) ? yorigin - y : y;
+        sy = Y - y * S;
+        if (fbz & 0x20000u)
+            sy = S - 1 - sy;
+        if (fbz & 0x1u) {
+            if (row < ct || row >= cb || a >= cr * S)
+                continue;
+            if (b > cr * S)
+                b = cr * S;
+            if (a < cl * S)
+                a = cl * S;
+        }
+        if (t->textured)
+            tmu_iter_start_hd(&it, &t->tmu, ((double)a + 0.5) / S - 0.5 - ox, dy, S);
+        for (int32_t X = a; X < b; X++) {
+            double dx = ((double)X + 0.5) / S - 0.5 - ox;
+            int32_t x = (int32_t)floor((double)X / S);
+            struct pix_in in = {0};
+            in.x = x, in.y = row;
+            in.r = vfb_iter_clamp((int32_t)((uint32_t)d2i(t->sr + dy * t->drdy + dx * t->drdx)
+                                            << 8), cp);
+            in.g = vfb_iter_clamp((int32_t)((uint32_t)d2i(t->sg + dy * t->dgdy + dx * t->dgdx)
+                                            << 8), cp);
+            in.b = vfb_iter_clamp((int32_t)((uint32_t)d2i(t->sb + dy * t->dbdy + dx * t->dbdx)
+                                            << 8), cp);
+            in.a = vfb_iter_clamp((int32_t)((uint32_t)d2i(t->sa + dy * t->dady + dx * t->dadx)
+                                            << 8), cp);
+            in.z = d2i(t->sz + dy * t->dzdy + dx * t->dzdx);
+            in.w = (int64_t)((uint64_t)d2l((double)t->sw + dy * (double)t->dwdy +
+                                           dx * (double)t->dwdx)
+                             << 16);
+            if (t->textured) {
+                uint8_t rgba[4];
+                int known =
+                    tmu_texel_hd(&t->tmu, r.tex, r.tex_known, &it, rgba, x, row) == 0;
+                tmu_iter_step(&it);
+                if (!known)
+                    continue;
+                in.texel[0] = rgba[0], in.texel[1] = rgba[1], in.texel[2] = rgba[2];
+                in.texel[3] = rgba[3];
+                in.has_texel = 1;
+            }
+            pix_draw_hd(&target, &in, sy * S + (X - x * S));
+        }
+    }
+}
+
+static void sink(const struct vdraw_event *e, void *arg)
+{
+    (void)arg;
+    if (e->kind == VD_RESEED) {
+        reseed(&e->u.reseed);
+        return;
+    }
+    if (!r.sh)
+        return;
+    switch (e->kind) {
+    case VD_TRIANGLE: hd_triangle(&e->u.tri); break;
+    case VD_FASTFILL: fastfill(&e->u.fill); break;
+    case VD_LFB_PIXEL: lfb_pixel(&e->u.lfb); break;
+    case VD_TEX_WRITE: tex_write(&e->u.tex); break;
+    case VD_CLUT: memcpy(r.clut, e->u.clut.clut, sizeof r.clut); break;
+    case VD_FRAME:
+        r.frame = e->u.frame;
+        r.have_frame = 1;
+        break;
+    default: break; /* VD_SWAP: the frame names the displayed buffer */
+    }
+}
+
+/* --- the machine side -------------------------------------------------------------------- */
+
+/* At a retrace (machine thread): a scale the window asked for takes effect. The sink is this
+ * renderer's while a scale is on (another sink, a test's, is left alone and the shadow stays
+ * off), and a VD_RESEED carries the copy it starts from. */
+void vhd_apply(void)
+{
+    int want = atomic_load_explicit(&requested, memory_order_relaxed);
+    struct vdraw_event e;
+    struct vdraw_reseed *rs = &e.u.reseed;
+    uint16_t *fb = NULL;
+    uint8_t *tex = NULL, *known = NULL;
+    if (want == applied)
+        return;
+    if (vdraw_sink() != NULL && vdraw_sink() != sink)
+        return;
+    memset(&e, 0, sizeof e);
+    e.kind = VD_RESEED;
+    rs->scale = want;
+    if (want) {
+        const uint8_t *live_known, *live = tmu_memory(&live_known);
+        fb = malloc((size_t)VFB_PIXELS * sizeof *fb);
+        tex = malloc(TMU_TEX_BYTES);
+        known = malloc(TMU_TEX_BYTES / 8);
+        if (!fb || !tex || !known) {
+            free(fb);
+            free(tex);
+            free(known);
+            return; /* no memory: try again at the next retrace */
+        }
+        for (uint32_t p = 0; p < VFB_PIXELS; p++)
+            fb[p] = vfb_peek(p);
+        memcpy(tex, live, TMU_TEX_BYTES);
+        memcpy(known, live_known, TMU_TEX_BYTES / 8);
+        vfb_aux_range(&rs->aux_lo, &rs->aux_hi);
+        rs->fb = fb, rs->tex = tex, rs->tex_known = known;
+        rs->tex_gen = tmu_tex_generation();
+        vscr_shown_clut(rs->clut);
+        vdraw_set_sink(sink, NULL);
+    }
+    vdraw_emit(&e);
+    if (!want)
+        vdraw_set_sink(NULL, NULL);
+    free(fb);
+    free(tex);
+    free(known);
+    applied = want;
+}
+
+/* --- the output --------------------------------------------------------------------------- */
+
+#define RGB_R(w) (((w) >> 16) & 0xFFu)
+#define RGB_G(w) (((w) >> 8) & 0xFFu)
+#define RGB_B(w) ((w) & 0xFFu)
+
+/* The ENHANCED output: the displayed buffer's S x S samples a pixel, through 8-bit pens built
+ * from the latched clut by the card's own rule (voodoo_screen.c's recompute): an 8-bit channel
+ * value's top 5 bits pick two neighbouring clut entries and its low 3 bits weigh them, exactly
+ * what the 5- and 6-bit pens do with their values scaled to 8 bits. */
+int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h)
+{
+    uint32_t vw, vh, rowpix, base, n, S = (uint32_t)r.scale;
+    const uint32_t *sm = r.sh;
+    uint8_t r8[256], g8[256], b8[256];
+    if (!S || !sm || !r.have_frame || !r.frame.visible)
+        return -1;
+    vw = r.frame.vw, vh = r.frame.vh;
+    for (uint32_t v = 0; v < 256; v++) {
+        uint32_t lo = v >> 3, f = v & 7u;
+        r8[v] = (uint8_t)((RGB_R(r.clut[lo]) * (8 - f) + RGB_R(r.clut[lo + 1]) * f) >> 3);
+        g8[v] = (uint8_t)((RGB_G(r.clut[lo]) * (8 - f) + RGB_G(r.clut[lo + 1]) * f) >> 3);
+        b8[v] = (uint8_t)((RGB_B(r.clut[lo]) * (8 - f) + RGB_B(r.clut[lo + 1]) * f) >> 3);
+    }
+    *w = (int)(vw * S);
+    *h = (int)(vh * S);
+    if ((uint64_t)vw * vh * S * S > (uint64_t)cap)
+        return -1;
+    base = r.frame.shown_base;
+    rowpix = r.frame.rowpixels;
+    n = S * S;
+    for (uint32_t row = 0; row < vh; row++)
+        for (uint32_t c = 0; c < vw; c++) {
+            uint64_t idx = (uint64_t)base + (uint64_t)row * rowpix + c;
+            for (uint32_t k = 0; k < n; k++) {
+                uint32_t px = 0, sy = k / S, sx = k % S;
+                if (base != VFB_NO_BUFFER && idx < VFB_PIXELS)
+                    px = sm[idx * n + k];
+                xrgb[(size_t)(row * S + sy) * (vw * S) + c * S + sx] =
+                    (uint32_t)r8[(px >> 16) & 0xFFu] << 16 | (uint32_t)g8[(px >> 8) & 0xFFu] << 8 |
+                    b8[px & 0xFFu];
+            }
+        }
+    return (int)r.frame.number;
 }

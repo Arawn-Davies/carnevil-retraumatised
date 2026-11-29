@@ -48,6 +48,14 @@
  *                        FIFO sound-FIFO word writes through the bus (0xB3000000) right after
  *                        the IP3 handler's first INTSTAT read; prints the summary lines its
  *                        comment lists
+ *   vdcapture            installs a draw-event sink (runtime/hw/vdraw.h) that keeps the last
+ *                        VD_TRIANGLE event and counts them
+ *   vdtri                "vdtri V0X V0Y V1X V1Y V2X V2Y AX AY SR SG SB SA SZ SW DRDX DGDX DBDX
+ *                        DADX DZDX DWDX DRDY DGDY DBDY DADY DZDY DWDY FBZ CP TEXTURED STARTS
+ *                        STARTT STARTW DSDX DTDX DWDX DSDY DTDY DWDY TEXMODE TLOD TEXGEN COUNT"
+ *                        (decimal): the last captured triangle, vertices in 1/16 pixels, then
+ *                        TMU0's S/T/W and gradients, textureMode, tLOD, the texture
+ *                        generation, and the number captured
  * A stop (rt_stop) ends the run with status 3 and its message on stderr.
  *
  * recomp_lookup knows one function, PROBE (0x80300000), which prints "probe A0 SP RA NOW"
@@ -64,6 +72,7 @@
 #include "hw.h"
 #include "loader.h"
 #include "machine.h"
+#include "vdraw.h"
 
 #define PROBE 0x80300000u
 #define SCREEN_CAP (1u << 20) /* the frame buffer's pixels: the largest visible area */
@@ -72,6 +81,39 @@ static uint8_t *ram;
 static cpu_t cpu;
 static uint32_t probe_calls;
 static uint32_t *screenbuf;
+static struct vdraw_tri captured_tri; /* vdcapture: the last VD_TRIANGLE */
+static uint32_t captured_tris;
+
+static void capture_sink(const struct vdraw_event *e, void *arg)
+{
+    (void)arg;
+    if (e->kind == VD_TRIANGLE) {
+        captured_tri = e->u.tri;
+        captured_tris++;
+    }
+}
+
+static void print_vdtri(void)
+{
+    const struct vdraw_tri *t = &captured_tri;
+    const struct tmu_snapshot *s = &t->tmu;
+    printf("vdtri");
+    for (int i = 0; i < 3; i++)
+        printf(" %d %d", (int)(t->v[i][0] * 16.0f), (int)(t->v[i][1] * 16.0f));
+    printf(" %" PRId32 " %" PRId32, t->ax, t->ay);
+    printf(" %" PRId32 " %" PRId32 " %" PRId32 " %" PRId32 " %" PRId32 " %" PRId64, t->sr, t->sg,
+           t->sb, t->sa, t->sz, t->sw);
+    printf(" %" PRId32 " %" PRId32 " %" PRId32 " %" PRId32 " %" PRId32 " %" PRId64, t->drdx,
+           t->dgdx, t->dbdx, t->dadx, t->dzdx, t->dwdx);
+    printf(" %" PRId32 " %" PRId32 " %" PRId32 " %" PRId32 " %" PRId32 " %" PRId64, t->drdy,
+           t->dgdy, t->dbdy, t->dady, t->dzdy, t->dwdy);
+    printf(" %" PRIu32 " %" PRIu32 " %d", t->m.fbz, t->m.cp, t->textured);
+    printf(" %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64
+           " %" PRId64 " %" PRId64,
+           s->starts, s->startt, s->startw, s->dsdx, s->dtdx, s->dwdx, s->dsdy, s->dtdy, s->dwdy);
+    printf(" %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 "\n", s->texmode, s->tlod, s->tex_gen,
+           captured_tris);
+}
 
 static _Noreturn void die(const char *what, const char *detail)
 {
@@ -473,6 +515,10 @@ int main(void)
             for (int i = 0; i < DROP_COUNT; i++)
                 printf(" %" PRIu32, vfb_dropped(i));
             putchar('\n');
+        } else if (strcmp(key, "vdcapture") == 0) {
+            vdraw_set_sink(capture_sink, NULL);
+        } else if (strcmp(key, "vdtri") == 0) {
+            print_vdtri();
         } else if (strcmp(key, "pixsetup") == 0) {
             /* point the pixel pipeline at the current draw buffer (voodoo_fb.c) */
             vfb_pix_setup();

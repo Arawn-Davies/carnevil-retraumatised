@@ -14,11 +14,16 @@
  * not implement. An LFB read of a flagged buffer, or of a pixel never written since reset
  * (the power-on content is not measured), returns an error for the caller to stop on. A
  * buffer's flag clears only when a fastfill overwrites the whole buffer (full_fill).
+ *
+ * Where a draw lands in the memory (a drawable triangle, a completed fastfill, each LFB pixel
+ * written, a swap), it is also sent as a draw event (vdraw.h) when anyone listens, carrying
+ * the draw's decoded state; the renderers that redraw it for display read only those.
  */
 #include <math.h>
 #include <string.h>
 
 #include "hw.h"
+#include "vdraw.h"
 
 #define FB_BYTES (2u << 20)
 #define FB_PIXELS (FB_BYTES / 2)
@@ -156,11 +161,25 @@ void vfb_layout(uint32_t fbiinit1, uint32_t fbiinit2)
     f.rowpixels = ((fbiinit1 >> 4) & 0xFu) * 64;
 }
 
+/* The buffers as they now stand, as a VD_SWAP event. */
+static void emit_swap(void)
+{
+    struct vdraw_event e;
+    e.kind = VD_SWAP;
+    e.u.swap.front = f.front, e.u.swap.back = f.back, e.u.swap.shown = f.shown;
+    e.u.swap.front_base = f.rgboffs[f.front];
+    e.u.swap.back_base = f.rgboffs[f.back];
+    e.u.swap.shown_base = f.rgboffs[f.shown];
+    vdraw_emit(&e);
+}
+
 void vfb_swap(void)
 {
     int buffers = f.rgboffs[2] == NO_BUFFER ? 2 : 3;
     f.front = (f.front + 1) % buffers;
     f.back = (f.front + 1) % buffers;
+    if (vdraw_on())
+        emit_swap();
 }
 
 int vfb_front(void)
@@ -173,7 +192,10 @@ int vfb_front(void)
  * the next frame, as on the card (MAME captures a frame before its vblank swap). */
 void vfb_latch_shown(void)
 {
+    int was = f.shown;
     f.shown = f.front;
+    if (f.shown != was && vdraw_on())
+        emit_swap();
 }
 
 /* The displayed buffer, for the output stage (voodoo_screen.c): MAME's update_common reads
@@ -330,6 +352,21 @@ static void color1(uint8_t rgb[3])
 static int32_t yorigin(void)
 {
     return (int32_t)(voodoo_reg(R_FBIINIT3) >> 22);
+}
+
+/* An LFB raw write's colour (undithered) or depth at pixel index p, as a VD_LFB_PIXEL. */
+static void emit_lfb_raw(uint32_t p, const uint8_t *rgb, int has_depth, uint16_t depth)
+{
+    struct vdraw_event e;
+    struct vdraw_lfb *l = &e.u.lfb;
+    e.kind = VD_LFB_PIXEL;
+    l->p = p;
+    l->pipeline = 0;
+    l->has_color = rgb != NULL;
+    l->has_depth = (uint8_t)has_depth;
+    l->rgb[0] = rgb ? rgb[0] : 0, l->rgb[1] = rgb ? rgb[1] : 0, l->rgb[2] = rgb ? rgb[2] : 0;
+    l->depth = depth;
+    vdraw_emit(&e);
 }
 
 /* --- the feature census (hw.h; off unless vfb_census_enable(1)) ------------------------- */
@@ -683,8 +720,8 @@ static const char *lfb_raw(uint32_t base, uint32_t fbz, int64_t x, int64_t y,
                    "negative row), which MAME's model does not define";
         if (p < (int64_t)FB_PIXELS) {
             put((uint32_t)p, vfb_dither(fbz, x, y, px->rgb));
-            if (vhd_scale())
-                vhd_put_rgb((uint32_t)p, px->rgb); /* the shadow: undithered */
+            if (vdraw_on())
+                emit_lfb_raw((uint32_t)p, px->rgb, 0, 0);
         }
     }
     if (px->has_depth && f.auxoffs != NO_BUFFER && !(fbz & 0x40000u)) {
@@ -694,8 +731,8 @@ static const char *lfb_raw(uint32_t base, uint32_t fbz, int64_t x, int64_t y,
                    "not define";
         if (p < (int64_t)FB_PIXELS) {
             put((uint32_t)p, px->depth);
-            if (vhd_scale())
-                vhd_put_raw((uint32_t)p, px->depth);
+            if (vdraw_on())
+                emit_lfb_raw((uint32_t)p, NULL, 1, px->depth);
         }
     }
     return NULL;
@@ -767,8 +804,18 @@ const char *vfb_lfb_write(uint32_t off, int size, uint32_t value)
             pix_draw(&in);
             if (pix_stop())
                 return pix_stop();
-            for (int k = 0; k < vhd_scale() * vhd_scale(); k++)
-                pix_draw_hd(&in, k); /* the shadow: every sample of the pixel, undithered */
+            if (vdraw_on()) { /* the pixel as it entered the pipeline, with its modes */
+                struct vdraw_event e;
+                struct vdraw_lfb *l = &e.u.lfb;
+                e.kind = VD_LFB_PIXEL;
+                l->pipeline = 1;
+                l->p = 0, l->has_color = l->has_depth = 0, l->depth = 0;
+                l->rgb[0] = l->rgb[1] = l->rgb[2] = 0;
+                l->in = in;
+                pix_modes_live(&l->m);
+                l->rgb_base = base, l->aux_base = f.auxoffs, l->rowpixels = f.rowpixels;
+                vdraw_emit(&e);
+            }
         } else {
             const char *why = lfb_raw(base, fbz, x, y, &px);
             if (why)
@@ -836,8 +883,6 @@ uint32_t vfb_fastfill(const char **why)
                     return 0;
                 }
                 put((uint32_t)p, vfb_dither(fbz, x, y, rgb));
-                if (vhd_scale())
-                    vhd_put_rgb((uint32_t)p, rgb);
             }
             if ((fbz & 0x400u) && f.auxoffs != NO_BUFFER) {
                 int64_t p = at(f.auxoffs, row, x);
@@ -847,10 +892,22 @@ uint32_t vfb_fastfill(const char **why)
                     return 0;
                 }
                 put((uint32_t)p, (uint16_t)za);
-                if (vhd_scale())
-                    vhd_put_raw((uint32_t)p, (uint16_t)za);
             }
         }
+    }
+    /* sent once the fill is complete (a fill that stops part-way ends the run): every pixel
+     * of the rectangle was inside the memory */
+    if (vdraw_on()) {
+        struct vdraw_event e;
+        struct vdraw_fill *fl = &e.u.fill;
+        e.kind = VD_FASTFILL;
+        fl->left = (int32_t)left, fl->right = (int32_t)right;
+        fl->top = (int32_t)top, fl->bottom = (int32_t)bottom;
+        fl->fbz = fbz, fl->rgb_base = base, fl->aux_base = f.auxoffs;
+        fl->rowpixels = f.rowpixels, fl->yorigin = (uint32_t)yorigin();
+        fl->rgb[0] = rgb[0], fl->rgb[1] = rgb[1], fl->rgb[2] = rgb[2];
+        fl->za = (uint16_t)za;
+        vdraw_emit(&e);
     }
     if (full_fill(left, right, top, bottom, (fbz & 0x20000u) != 0)) {
         if (fbz & 0x200u)
@@ -923,95 +980,41 @@ static float vertex(uint32_t n)
     return (float)(int16_t)(uint16_t)voodoo_reg(n) * (1.0f / 16.0f);
 }
 
-/* A double to int32, floored and saturated (the shadow's iterated values; no undefined cast). */
-static int32_t d2i(double v)
+int32_t vfb_round_coord(float v)
 {
-    v = floor(v);
-    return v < -2147483648.0 ? INT32_MIN : v > 2147483647.0 ? INT32_MAX : (int32_t)v;
+    return round_coord(v);
 }
 
-static int64_t d2l(double v)
+int32_t vfb_iter_clamp(int32_t iter, uint32_t fbzcp)
 {
-    v = floor(v);
-    return v < -9.2e18 ? INT64_MIN : v > 9.2e18 ? INT64_MAX : (int64_t)v;
+    return iter_clamp(iter, fbzcp);
 }
 
-/* The shadow renderer's pass over a triangle (voodoo_hd.c), after the card's own: the same
- * edges, iterated values and pipeline, sampled on a grid S times finer each way. Shadow
- * scanline Y is sampled at (Y + 0.5) / S, shadow column X spans [round(S * start),
- * round(S * stop)), and sample (X, Y) takes its iterated values at (X + 0.5) / S - 0.5 pixels
- * across and (Y + 0.5) / S - 0.5 down: with S = 1 every one of these is the card's own rule.
- * Pixel (X / S, Y / S) of the card gets sample (Y % S) * S + X % S, the row within the pixel
- * reversed under the y-origin flip so the samples keep the picture's orientation. Clipping
- * is the card's, in its own pixels. A texel never written since reset leaves the sample as it
- * was. Display only: nothing here writes the card's memory or stops the run. */
-static void hd_triangle(const float *v1, const float *v2, const float *v3, float d12, float d13,
-                        float d23, int32_t ax, int32_t ay, uint32_t fbz, uint32_t cp, int textured,
-                        int32_t sr, int32_t sg, int32_t sb, int32_t sa, int32_t sz, int64_t sw,
-                        int32_t drdx, int32_t dgdx, int32_t dbdx, int32_t dadx, int32_t dzdx,
-                        int64_t dwdx, int32_t drdy, int32_t dgdy, int32_t dbdy, int32_t dady,
-                        int32_t dzdy, int64_t dwdy)
+/* A drawable triangle as a VD_TRIANGLE event: what the fill used, after the card's own pass
+ * (the sub-pixel shift applied, the TMU's per-triangle shift set). */
+static void emit_triangle(const float *v1, const float *v2, const float *v3, float d12,
+                          float d13, float d23, int32_t ax, int32_t ay, uint32_t base,
+                          int textured, const int32_t st[5], const int32_t gx[5],
+                          const int32_t gy[5], int64_t sw, int64_t dwdx, int64_t dwdy)
 {
-    int S = vhd_scale();
-    int32_t lr = (int32_t)voodoo_reg(R_CLIPLR), tb = (int32_t)voodoo_reg(R_CLIPTB);
-    int32_t cl = (lr >> 16) & 0x3FF, cr = lr & 0x3FF, ct = (tb >> 16) & 0x3FF, cb = tb & 0x3FF;
-    int32_t Y1 = round_coord(v1[1] * (float)S), Y3 = round_coord(v3[1] * (float)S);
-    double ox = (double)(ax >> 4), oy = (double)(ay >> 4);
-    for (int32_t Y = Y1; Y < Y3; Y++) {
-        float fy = ((float)Y + 0.5f) / (float)S, sx = v1[0] + (fy - v1[1]) * d13, ex;
-        int32_t a, b, y = (int32_t)floorf((float)Y / (float)S), row, sy;
-        double dy = ((double)Y + 0.5) / S - 0.5 - oy;
-        struct tmu_iter it;
-        if (fy < v2[1])
-            ex = v1[0] + (fy - v1[1]) * d12;
-        else
-            ex = v2[0] + (fy - v2[1]) * d23;
-        a = round_coord(sx * (float)S), b = round_coord(ex * (float)S);
-        if (a > b) {
-            int32_t swap = a;
-            a = b, b = swap;
-        }
-        if (a >= b)
-            continue;
-        row = (fbz & 0x20000u) ? yorigin() - y : y;
-        sy = Y - y * S;
-        if (fbz & 0x20000u)
-            sy = S - 1 - sy;
-        if (fbz & 0x1u) {
-            if (row < ct || row >= cb || a >= cr * S)
-                continue;
-            if (b > cr * S)
-                b = cr * S;
-            if (a < cl * S)
-                a = cl * S;
-        }
-        if (textured)
-            tmu_iter_start_hd(&it, ((double)a + 0.5) / S - 0.5 - ox, dy, S);
-        for (int32_t X = a; X < b; X++) {
-            double dx = ((double)X + 0.5) / S - 0.5 - ox;
-            int32_t x = (int32_t)floor((double)X / S);
-            struct pix_in in = {0};
-            in.x = x, in.y = row;
-            in.r = iter_clamp((int32_t)((uint32_t)d2i(sr + dy * drdy + dx * drdx) << 8), cp);
-            in.g = iter_clamp((int32_t)((uint32_t)d2i(sg + dy * dgdy + dx * dgdx) << 8), cp);
-            in.b = iter_clamp((int32_t)((uint32_t)d2i(sb + dy * dbdy + dx * dbdx) << 8), cp);
-            in.a = iter_clamp((int32_t)((uint32_t)d2i(sa + dy * dady + dx * dadx) << 8), cp);
-            in.z = d2i(sz + dy * dzdy + dx * dzdx);
-            in.w = (int64_t)((uint64_t)d2l((double)sw + dy * (double)dwdy + dx * (double)dwdx)
-                             << 16);
-            if (textured) {
-                uint8_t rgba[4];
-                int known = tmu_texel(&it, rgba, x, row) == 0;
-                tmu_iter_step(&it);
-                if (!known)
-                    continue;
-                in.texel[0] = rgba[0], in.texel[1] = rgba[1], in.texel[2] = rgba[2];
-                in.texel[3] = rgba[3];
-                in.has_texel = 1;
-            }
-            pix_draw_hd(&in, sy * S + (X - x * S));
-        }
-    }
+    struct vdraw_event e;
+    struct vdraw_tri *t = &e.u.tri;
+    e.kind = VD_TRIANGLE;
+    for (int i = 0; i < 2; i++)
+        t->v[0][i] = v1[i], t->v[1][i] = v2[i], t->v[2][i] = v3[i];
+    t->d12 = d12, t->d13 = d13, t->d23 = d23;
+    t->ax = ax, t->ay = ay;
+    t->sr = st[0], t->sg = st[1], t->sb = st[2], t->sa = st[3], t->sz = st[4];
+    t->drdx = gx[0], t->dgdx = gx[1], t->dbdx = gx[2], t->dadx = gx[3], t->dzdx = gx[4];
+    t->drdy = gy[0], t->dgdy = gy[1], t->dbdy = gy[2], t->dady = gy[3], t->dzdy = gy[4];
+    t->sw = sw, t->dwdx = dwdx, t->dwdy = dwdy;
+    pix_modes_live(&t->m);
+    t->cliplr = voodoo_reg(R_CLIPLR), t->cliptb = voodoo_reg(R_CLIPTB);
+    t->yorigin = (uint32_t)yorigin();
+    t->rgb_base = base, t->aux_base = f.auxoffs, t->rowpixels = f.rowpixels;
+    t->textured = textured;
+    tmu_snapshot(&t->tmu);
+    vdraw_emit(&e);
 }
 
 /* reg_triangle_w: MAME's render_triangle in single precision without clipping in the
@@ -1156,8 +1159,11 @@ uint32_t vfb_triangle(const char **why)
             }
         }
     }
-    if (cap == VFB_DRAWABLE && vhd_scale())
-        hd_triangle(v1, v2, v3, d12, d13, d23, ax, ay, fbz, cp, textured, sr, sg, sb, sa, sz, sw,
-                    drdx, dgdx, dbdx, dadx, dzdx, dwdx, drdy, dgdy, dbdy, dady, dzdy, dwdy);
+    if (cap == VFB_DRAWABLE && vdraw_on()) {
+        const int32_t st[5] = {sr, sg, sb, sa, sz}, gx[5] = {drdx, dgdx, dbdx, dadx, dzdx};
+        const int32_t gy[5] = {drdy, dgdy, dbdy, dady, dzdy};
+        emit_triangle(v1, v2, v3, d12, d13, d23, ax, ay, base, textured, st, gx, gy, sw, dwdx,
+                      dwdy);
+    }
     return TRIANGLE_SETUP_CLOCKS + pixels;
 }
