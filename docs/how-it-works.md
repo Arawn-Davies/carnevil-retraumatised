@@ -24,10 +24,10 @@ The translated C is not a decompilation. It is not meant to be read: every line 
 The game's code expects an arcade board. It writes to hardware registers to draw triangles and talks to a sound board. For files, the disk, settings and most devices it calls a loader that the boot ROM leaves in memory, and that loader also handles the interrupts. A **runtime** stands in for all of that:
 
 - **Memory:** 8 MB of RAM laid out the way the game expects.
-- **Graphics:** the game's writes to the Voodoo 1's registers are turned into OpenGL draw calls, so the GPU does the rendering. For now the runtime has a software model of the card that does just enough for the game's start-up checks, which draw a few triangles and read the pixels back; the rest is counted and dropped until the OpenGL work.
+- **Graphics:** the game's writes to the Voodoo 1's registers go to a software model of the card: its rasteriser, texture unit and frame buffer, built to draw what MAME's Voodoo draws, byte for byte. The finished frame goes to the window. Moving the drawing onto the GPU comes with phase 2, below.
 - **The loader's services:** files, the disk, settings and device control. The port replaces each of the 29 services the game calls with native code, rather than running the loader on top of an emulated disk controller and system controller; the [M0 report](analysis/M0-report.md) sets out why. Every call into the loader reaches the runtime as one function call naming the service.
 - **Inputs:** the light guns, coin and start buttons, fed from a mouse or a game controller.
-- **Sound:** the DCS board has its own processor (an ADSP-2115) running its own program. That part is still emulated, on a separate thread. It is cheap. Until then, a small stand-in answers the game's messages to the sound board the way the board answered them in MAME, so the game takes the same path; nothing is played.
+- **Sound:** the DCS board has its own processor (an ADSP-2115) running its own program, which the game downloads from the disk. That processor is emulated: an interpreter adapted from MAME's runs the board's boot EPROM and the downloaded program, interleaved with the game on the same virtual clock. It is cheap next to the main CPU. Without the EPROM, a small stand-in answers the game's messages the way the board answered them in MAME, so the game takes the same path, but nothing is played.
 - **Everything else on the board:** interrupts, the battery-backed settings (which the game reads directly), and three values from the security chip, which the game asks the loader for instead of checking the chip itself.
 
 Every memory access the translated code makes checks whether the address is RAM; anything else goes to the runtime, which is where the graphics chip, the guns, the sound port and the settings memory are modelled.
@@ -36,7 +36,43 @@ A small MIPS interpreter is kept as a safety net for any code that was not trans
 
 The game switches between its own tasks by swapping stacks, which ordinary translated C cannot follow, because the C keeps each call chain on the host's stack. The port gives each of the game's tasks a host thread of its own, and only one of them runs at a time: the three places where the game's hand-written switch jumps between a task and its scheduler are translated as calls into the runtime, which hands over from one thread to the other. Everything else about the switch stays the game's own translated code.
 
-The runtime as it stands (milestone M2) runs the game headless: no window, no sound, no input yet. Time inside it is a virtual clock that the translated code advances as it runs, so a run is the same every time and does not depend on the computer's speed. [The runtime notes](analysis/runtime.md) describe it in detail.
+The runtime runs the game headless, or in a window with sound and input (milestones M3 to M5). Time inside it is a virtual clock that the translated code advances as it runs, so a headless run is the same every time and does not depend on the computer's speed; in a window it is paced to real time. [The runtime notes](analysis/runtime.md) describe it in detail.
+
+## How this differs from emulation
+
+MAME is an emulator. It runs the arcade board's chips as they ran in 1998. The main processor's MIPS instructions are decoded and executed one at a time (or recompiled on the fly by its dynamic recompiler), while the game runs, and every other chip on the board is modelled beside it. MAME knows nothing about CarnEvil in particular. Give it a different game's disk and the same code runs that game.
+
+This port runs the game's own code as native code that was compiled before the game started:
+
+```mermaid
+flowchart LR
+    subgraph EMU["Emulation (MAME)"]
+        direction TB
+        E1["GAME.EXE bytes in emulated RAM"] --> E2["fetch, decode, execute<br/>each instruction, at run time"]
+        E2 --> E3["emulated board:<br/>CPU, Voodoo, IOASIC, IDE,<br/>GT64010, boot ROM loader, DCS"]
+    end
+    subgraph SR["Static recompilation (this port)"]
+        direction TB
+        S1["GAME.EXE"] -->|"once, ahead of time"| S2["C source, one function<br/>per MIPS function"]
+        S2 -->|"cc -O2"| S3["native code for your CPU"]
+        S3 --> S4["runtime: the board's devices<br/>and the loader's services"]
+    end
+```
+
+| | MAME (emulation) | This port (static recompilation) |
+|---|---|---|
+| The game's MIPS code | interpreted or JIT-compiled while it runs | translated to C once; compiled by `cc` with full optimisation |
+| Code it can run | any code, including code written at run time | the code found when `GAME.EXE` was analysed; an interpreter covers the rest, and logs it |
+| Which games | any game on the board | this one `GAME.EXE` revision (checked by SHA-256) |
+| The boot ROM and its loader | runs them on an emulated disk controller and system controller | skips them: the 29 loader services the game calls are native C |
+| Task switching | follows the emulated stack pointer | each game task on its own host thread, one running at a time |
+| Graphics | software Voodoo | software Voodoo now; phase 2 replaces the game's Glide routines with native GPU code |
+| Sound | the DSP emulated | the same: the DSP is still emulated, with code adapted from MAME |
+| Timing | cycle-accounted for every chip | a virtual clock charged by the generated code; measured against MAME where the game depends on it (disk reads, video timing, the sound board) |
+
+So the port is not purely one technique. The main CPU, where nearly all the work is, runs as recompiled native code, and so does the loader's work, which becomes plain C. The chips the game drives itself (the Voodoo, the DCS board, the gun registers) are modelled at register level, which is emulation in all but name, because the game's code talks to them register by register. The second phase moves graphics up a level as well, from the Voodoo's registers to the Glide library calls above them.
+
+MAME still matters here: it is the reference. Every model in the runtime was built from measurements of MAME running the same disk, and the tests compare the port against them. MAME's BSD-licensed DSP and DCS code was adapted directly ([third-party code](third-party.md)).
 
 ## Two phases
 

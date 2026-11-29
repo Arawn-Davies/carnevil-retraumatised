@@ -1,10 +1,16 @@
 # Roadmap and status
 
-Last updated: 20 November 2026.
+Last updated: 29 November 2026.
 
 ## Where things stand
 
-The first milestone, M0 (tools that extract the game's files and analyse its executable), is complete and summarised in the [M0 report](analysis/M0-report.md). The second, M1 (the recompiler), is complete and summarised in the [M1 report](analysis/M1-report.md). The third, M2 (the runtime), is complete on its branch, pending its final review, and summarised in the [M2 report](analysis/M2-report.md): the game boots headless and runs its attract mode, matching MAME's console output, file activity and tasks. The next step is planning M3, the picture. Nothing is playable yet.
+M0 (extraction and analysis), M1 (the recompiler) and M2 (the runtime) are complete and summarised in the [M0](analysis/M0-report.md), [M1](analysis/M1-report.md) and [M2](analysis/M2-report.md) reports. Since then the picture (M3), input (M4) and the sound board (M5) have landed, and the game is **playable on macOS with sound**: attract mode, coin and Start, and the first level, Rickety Town, from the Umlaut loading screen to its boss. M3 to M5 have no milestone reports yet; their plans are in `docs/superpowers/plans/`, and the sound board's notes in [analysis/dcs-board.md](analysis/dcs-board.md) and [analysis/dcs-handshake.md](analysis/dcs-handshake.md).
+
+Known open problems, in the order they will be taken:
+
+- The in-level music can stop before Evil Marie (the grave pit), and the second level's load may not finish. Both look like a game task left waiting; `CARNEVIL_SOUND_LOG` ([getting started](getting-started.md#playing-it-in-a-window)) records what is needed to find it.
+- The audio is quieter than MAME's.
+- Levels after the first have not been played through yet, so a level may still meet something the port does not model (a `carnevil: stop:` line).
 
 ## Milestones
 
@@ -28,7 +34,7 @@ The first milestone, M0 (tools that extract the game's files and analyse its exe
 - Real game code against MAME: done. From the entry, the recompiled code reaches the game's first loader call with MAME's registers and RAM, and 127 game functions captured in MAME's attract mode replay with MAME's results.
 - M1 report: done.
 
-**M2: boots without graphics** (done on its branch, pending the final review)
+**M2: boots without graphics** (done)
 
 - Runtime: done. Native stand-ins for the 29 loader services, the hardware the game drives itself (the Voodoo, the guns, the sound port, the settings memory), interrupt delivery to the handlers the game registers, and the game's cooperative tasks, each on a host thread of its own with only one running at a time. [analysis/runtime.md](analysis/runtime.md) describes it.
 - The disk, read-only: the game reads its files from your raw image; its writes go to an overlay file and its settings to an NVRAM file.
@@ -37,11 +43,19 @@ The first milestone, M0 (tools that extract the game's files and analyse its exe
 - The program `carnevil`: done. It runs 150 seconds of game time into attract mode on macOS, and on Linux as its implementation task reported (with the same trace as the Mac's; not repeated independently), and its console output, the files it opens, its tasks and its first loader calls match MAME's.
 - M2 report: done.
 
-**M3: graphics.** Voodoo 1 register writes become OpenGL draws, building on M2's frame buffer. Attract mode should match MAME frame for frame. This is also where the game gets a window and runs in real time.
+**M3: graphics** (done; report to come)
 
-**M4: input.** Guns from a mouse or controller, coin and start. A level is playable.
+- The Voodoo 1 in software: the rasteriser, the texture unit and the frame-buffer write modes, built on M2's frame buffer, following MAME's BSD-licensed Voodoo rules. Fed the writes MAME recorded from attract mode, it draws MAME's frames byte for byte, all but a pinned set of six frames of the closing fade.
+- An SDL2 window (SDL built project-local by `make sdl`), paced to the board's speed, with whole-factor 4:3 scaling.
 
-**M5: sound.** The DCS sound board, emulated on its own thread. This completes the first playable build, on macOS: everything from M1 to M5 is developed and tested on a Mac.
+**M4: input** (done)
+
+- Coin and Start, and the light gun on the mouse or a game controller (DualShock 4 tested): aim, fire, off-screen reload. Auto-fire, free play and an options menu on Esc; a drawn crosshair.
+
+**M5: sound** (done, with known problems above)
+
+- The DCS2 sound board itself: its ADSP-2115 DSP and SDRC, adapted from MAME's BSD-3 sources, run the cabinet's sound EPROM and the sound program the game downloads. The start-up exchange passes (`DCS2: 0223`), the game's banks download, and the music the game streams through the sound FIFO plays, through SDL audio or into a `--wav` file.
+- Disk timing measured against MAME: file reads cost the IDE drive's time through the loader's sector cache, and a reading task sleeps in the game's scheduler while the rest runs, so the Umlaut loading screen keeps animating and runs its full length (about 12 seconds, as in MAME).
 
 **M6: Linux.** The same code built and tested on Linux x86-64, both native and under WSL2 on a Windows PC.
 
