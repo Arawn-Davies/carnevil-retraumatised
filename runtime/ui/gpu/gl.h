@@ -47,6 +47,9 @@
     X(void, TexSubImage2D, (GLenum target, GLint level, GLint xoffset, GLint yoffset,         \
                             GLsizei width, GLsizei height, GLenum format, GLenum type,        \
                             const void *pixels))                                              \
+    X(void, GetTexImage, (GLenum target, GLint level, GLenum format, GLenum type,             \
+                          void *pixels))                                                      \
+    X(void, GetTexLevelParameteriv, (GLenum target, GLint level, GLenum pname, GLint *params)) \
     X(void, GenFramebuffers, (GLsizei n, GLuint *framebuffers))                               \
     X(void, DeleteFramebuffers, (GLsizei n, const GLuint *framebuffers))                      \
     X(void, BindFramebuffer, (GLenum target, GLuint framebuffer))                             \

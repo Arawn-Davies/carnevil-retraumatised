@@ -1,7 +1,7 @@
 """The GPU renderer backend (runtime/ui/gpu/: gl.c, the GL context and function table; gpu.c,
 the Voodoo's buffers as render targets, the event replay and the read-back).
 
-Two kinds of check:
+The checks:
 
 - GpuReadbackTest (tests/harness/gpu_driver.c, no game data, SDL2 from `make sdl`): the driver
   draws the same synthetic events through the CPU ENHANCED renderer and through the GPU
@@ -9,6 +9,8 @@ Two kinds of check:
   frames pixel for pixel. It needs a real GL context, so it runs with the platform's own SDL
   video driver (a hidden window; the dummy driver cannot make GL contexts) and skips with
   "no GL context" where none can be made, or where the driver does not answer in time.
+- GpuTextureTest (the same driver, its tex* scenarios): the texture cache's GL textures, read
+  back, against the card's own texel samples (tmu_texel), and its invalidation and LRU bound.
 - GpuFallbackTest (game data, the WINDOW=1 program of tests/test_window.py): a GPU renderer
   that cannot start (CARNEVIL_GPU_FORCE_FAIL=1) says so in one line and the run carries on with
   the accurate picture, writing the same trace as CARNEVIL_RENDER=accurate (design decision 6).
@@ -29,8 +31,8 @@ from tests.test_window import DUMMY, ensure_sdl, window_program
 
 REPO = charness.REPO
 GPU_DIR = os.path.join(REPO, "runtime", "ui", "gpu")
-GPU_SOURCES = [os.path.join(GPU_DIR, f) for f in ("gl.c", "gpu.c")]
-GPU_HEADERS = [os.path.join(GPU_DIR, f) for f in ("gl.h", "gpu.h")]
+GPU_SOURCES = [os.path.join(GPU_DIR, f) for f in ("gl.c", "gpu.c", "texcache.c")]
+GPU_HEADERS = [os.path.join(GPU_DIR, f) for f in ("gl.h", "gpu.h", "texcache.h")]
 DRIVER = os.path.join(REPO, "tests", "harness", "gpu_driver.c")
 CACHE = os.path.join(tempfile.gettempdir(), "carnevil-gpu-driver")
 FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accurate picture$")
@@ -147,6 +149,65 @@ class GpuReadbackTest(unittest.TestCase):
         out = run_driver(self, "cpuswitch", 2)
         self.assertNotIn("GPU renderer unavailable", out["stderr"])
         self.assertEqual(out["requested"], "2")
+
+
+def census_formats():
+    """The texture formats (textureMode bits 8 to 11) of the attract-mode triangles, from the
+    feature census's textureMode lines (`mode triangle 0xC0 VALUE N`, tmu_census's modes)."""
+    formats = set()
+    with open(work_path("mame", "m3-facts", "feature-census.txt"), encoding="ascii") as f:
+        for line in f:
+            w = line.split()
+            if w[:3] == ["mode", "triangle", "0xC0"]:
+                formats.add(int(w[3], 16) >> 8 & 0xF)
+    return sorted(formats)
+
+
+class GpuTextureTest(unittest.TestCase):
+    """The texture cache (runtime/ui/gpu/texcache.c) through gpu_driver's tex* scenarios: the
+    textures it builds from the backend's own copy of texture memory (VD_RESEED, VD_TEX_WRITE),
+    read back level by level with glGetTexImage, against the card's own point samples."""
+
+    @requires_file("mame", "m3-facts", "feature-census.txt")
+    def test_texture_decode_matches_tmu(self):
+        """For each texture format of the attract census: a 256 x 256 texture with all nine mip
+        levels, written half before the reseed (seeded from its copy) and half after (as
+        VD_TEX_WRITE events), cached as one GL texture; every texel of every level equals
+        tmu_texel's point sample at that texel's centre with the LOD held at the level."""
+        formats = census_formats()
+        self.assertTrue(formats)
+        for fmt in formats:
+            with self.subTest(format=fmt):
+                out = run_driver(self, f"texdecode{fmt}", 1)
+                for lod in range(9):
+                    size = 256 >> lod
+                    self.assertEqual(out[f"level{lod}"], f"{size} {size} 0 0",
+                                     f"format {fmt} level {lod}: W H mismatch unknown")
+                self.assertEqual(out["builds"], "1")
+
+    def test_texture_rewrite_invalidates(self):
+        """A texture cached for a draw, then new texels written into its range (VD_TEX_WRITE
+        events in the next frame's batch), then the same draw's state again: the cache rebuilds
+        it, and its texels are the card's point samples after the rewrite, not before. A write
+        outside the texture's range rebuilds nothing."""
+        out = run_driver(self, "texrewrite", 1)
+        # phase: builds, mismatches against the samples after this phase's writes, and
+        # against the samples of the phase before
+        n = 256 * 256
+        self.assertEqual(out["phase1"].split()[:2], ["1", "0"])
+        b2, new2, old2 = out["phase2"].split()
+        self.assertEqual((b2, new2), ("2", "0"))
+        self.assertGreater(int(old2), n // 2)  # the stale texture would differ almost everywhere
+        self.assertEqual(out["phase3"].split()[:2], ["2", "0"])
+
+    def test_texture_cache_bounded_lru(self):
+        """600 distinct textures: the cache holds at most 512, the least recently used one goes
+        first (asking for the first texture again builds it again), and the most recent one is
+        still held (asking for it again builds nothing)."""
+        out = run_driver(self, "texlru", 1)
+        self.assertEqual(out["filled"], "600 512")
+        self.assertEqual(out["first"], "601 512")
+        self.assertEqual(out["last"], "601 512")
 
 
 class GpuLiveTraceTest(unittest.TestCase):

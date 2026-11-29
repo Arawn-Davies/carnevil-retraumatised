@@ -413,11 +413,16 @@ void tmu_iter_start_hd(struct tmu_iter *it, const struct tmu_snapshot *s, double
 int tmu_texel_hd(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
                  const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y);
 /* tmu_decode_level: mip level `lod` (0 to 8) of the texture snapshot s describes, from the
- * live texture memory (machine thread), as [r, g, b, a] bytes row by row into rgba (room for
- * 256 x 256 texels), with its size in *w and *h; the texture combine is not applied (it is per
- * pixel). Returns the number of texels holding a byte never written since reset (decoded as
- * 0), or -1 for a lod past 8 or a TMU sending its configuration word instead of texels. */
-int tmu_decode_level(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int *w, int *h);
+ * texture memory tex and its written-since-reset bitmap known (a consumer's copy, ruling R11;
+ * no live state is read, so any thread may call it on its own copy), as [r, g, b, a] bytes row
+ * by row into rgba (room for 256 x 256 texels), with its size in *w and *h, and (range not
+ * NULL) the bytes its texels are read from: range[0] the first (an offset into the 4 MB) and
+ * range[1] their count, the range wrapping past the end of the memory. The texture combine is
+ * not applied (it is per pixel). Returns the number of texels holding a byte never written since
+ * reset (decoded from whatever the memory holds), or -1 for a lod past 8 or a TMU sending its
+ * configuration word instead of texels. */
+int tmu_decode_level(const struct tmu_snapshot *s, const uint8_t *tex, const uint8_t *known,
+                     int lod, uint8_t *rgba, int *w, int *h, uint32_t range[2]);
 /* The sub-pixel adjustment (fbzColorPath bit 26) applied to the TMU's S, T and W starts, for
  * vfb_triangle; dxs and dys are 8 - (Ax & 15) and 8 - (Ay & 15). */
 void tmu_subpixel(int32_t dxs, int32_t dys);

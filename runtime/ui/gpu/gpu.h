@@ -3,7 +3,8 @@
  * (runtime/hw/vdraw.h) at a whole-number scale, and read back for the window.
  *
  * No GL or SDL header is included here: the rest of the program (carnevil.c's render thread,
- * the test driver) reaches the backend through these four calls only.
+ * the test driver) reaches the backend through these four calls only (and the test driver
+ * through gpu_texture_probe, below).
  *
  * Threads (ruling R2): gpu_open runs on the main thread, where SDL wants its windows made; it
  * creates a hidden window and a GL context and releases the context there. gpu_replay and
@@ -18,11 +19,12 @@
  *     with the reason in err. CARNEVIL_GPU_FORCE_FAIL=1 makes it fail (a test's stand-in for a
  *     host without GL).
  *   gpu_replay: a batch's events in order. A VD_RESEED for the GPU (gpu 1, scale > 0) turns the
- *     backend on at that scale and seeds its targets from the reseed's copy of the card's memory;
- *     any other VD_RESEED turns it off. While on: VD_FASTFILL is a scissored clear, VD_CLUT and
- *     VD_FRAME are kept, and at each VD_FRAME the displayed buffer is read into a pixel buffer
- *     object; the event kinds not yet drawn (triangles, LFB writes, texture writes; Tasks 4 to 6)
- *     are consumed and ignored.
+ *     backend on at that scale and seeds its targets from the reseed's copy of the card's memory
+ *     and the texture cache (texcache.h) from its copy of the texture memory; any other
+ *     VD_RESEED turns it off. While on: VD_FASTFILL is a scissored clear, VD_CLUT and VD_FRAME
+ *     are kept, at each VD_FRAME the displayed buffer is read into a pixel buffer object, and
+ *     VD_TEX_WRITE goes into the texture cache's copy; the event kinds not yet drawn
+ *     (triangles, LFB writes; Tasks 5 and 6) are consumed and ignored.
  *   gpu_frame: the frame read at the VD_FRAME before the last one (one frame behind, so the
  *     read-back never waits on the GPU), through that frame's clut as 8-bit pens (the rule of
  *     voodoo_screen_hd), as 0x00RRGGBB, w by h (scale times the visible size each way). Returns
@@ -38,9 +40,19 @@
 
 struct vdraw_batch;
 
+struct tmu_snapshot;
+
 int gpu_open(int scale, char *err, size_t errlen);
 void gpu_replay(const struct vdraw_batch *b);
 int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h);
 void gpu_close(void);
+
+/* A test hook (tests/harness/gpu_driver.c; render thread, after gpu_replay): the texture cache's
+ * (texcache.h) texture for snapshot s, as a draw seeing s would get it, with its mip level lod
+ * read back as [r, g, b, a] bytes into rgba (none read for NULL) and its size in *w and *h;
+ * stats gets the textures the cache has built so far and the entries it holds. 0, or -1 when
+ * the backend is off or failed, or the cache has no texture for s or no such level. */
+int gpu_texture_probe(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int *w, int *h,
+                      unsigned long stats[2]);
 
 #endif

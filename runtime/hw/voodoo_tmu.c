@@ -758,11 +758,13 @@ int tmu_texel_hd(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t
 }
 
 /* A whole mip level of the texture a snapshot describes, point-fetched texel by texel by the
- * card's own addressing (lookup_texel), for a consumer that uploads textures whole (the GPU
- * renderer's cache). */
-int tmu_decode_level(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int *w, int *h)
+ * card's own addressing (lookup_texel) from the texture memory given (a consumer's copy: it
+ * touches no live state), for a consumer that uploads textures whole (the GPU renderer's
+ * cache). */
+int tmu_decode_level(const struct tmu_snapshot *s, const uint8_t *tex, const uint8_t *known,
+                     int lod, uint8_t *rgba, int *w, int *h, uint32_t range[2])
 {
-    struct src src = {s, t.mem, t.known};
+    struct src src = {s, tex, known};
     struct layout l;
     int32_t smax, tmax, unknown = 0;
     if (lod < 0 || lod > 8 || (s->trexinit1 & TREXINIT1_SEND_CONFIG))
@@ -772,6 +774,10 @@ int tmu_decode_level(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int *
     tmax = (int32_t)(l.hmask >> lod);
     *w = smax + 1;
     *h = tmax + 1;
+    if (range) { /* the bytes the level's texels are read from (from the start, mod 4 MB) */
+        range[0] = l.lodoffset[lod];
+        range[1] = (uint32_t)(*w * *h) * (field(s->texmode, 8, 4) < 8 ? 1u : 2u);
+    }
     for (int32_t tc = 0; tc <= tmax; tc++)
         for (int32_t sc = 0; sc <= smax; sc++) {
             int known = 1;

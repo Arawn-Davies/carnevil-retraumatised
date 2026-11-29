@@ -15,11 +15,13 @@
  *
  * The events (this task's part of them): a VD_RESEED for the GPU sets the scale, builds the
  * targets for its layout and seeds them from its copy of the card's memory (colour expanded
- * from 565 as voodoo_hd.c's reseed does, the aux buffer's values as they are); a VD_FASTFILL
- * is a scissored clear of its rectangle, rows flipped about the y origin under fbzMode bit 17,
- * of the colour target under bit 9 and the aux target under bit 10; VD_CLUT is kept; VD_FRAME
- * starts the read-back. Triangles, LFB writes and texture writes are consumed and ignored until
- * Tasks 4 to 6 draw them; VD_SWAP too (the frame names the displayed buffer).
+ * from 565 as voodoo_hd.c's reseed does, the aux buffer's values as they are), and seeds the
+ * texture cache's copy of the texture memory (texcache.h, ruling R11); a VD_FASTFILL is a
+ * scissored clear of its rectangle, rows flipped about the y origin under fbzMode bit 17, of
+ * the colour target under bit 9 and the aux target under bit 10; VD_CLUT is kept; VD_FRAME
+ * starts the read-back; VD_TEX_WRITE goes into the texture cache's copy. Triangles and LFB
+ * writes are consumed and ignored until Tasks 5 and 6 draw them; VD_SWAP too (the frame names
+ * the displayed buffer).
  *
  * The read-back (design decision 4): at a VD_FRAME the displayed buffer's visible rectangle is
  * read with glReadPixels into one of two pixel buffer objects, and gpu_frame maps the other,
@@ -39,6 +41,7 @@
 #include "../../hw/hw.h"
 #include "../../hw/vdraw.h"
 #include "gl.h"
+#include "texcache.h"
 
 #define MAX_SCALE 8
 #define TRIAL_ROWPIXELS 512u /* the targets gpu_open tries: CarnEvil's own layout */
@@ -279,6 +282,11 @@ static void reseed(const struct vdraw_reseed *rs)
             return;
         }
     }
+    /* the texture cache's own copy of the texture memory (ruling R11), every texture dropped */
+    if (texcache_reseed(rs->tex, rs->tex_known, rs->tex_gen) != 0) {
+        fail("no memory for the texture cache's copy of the texture memory");
+        return;
+    }
     memcpy(g.clut, rs->clut, sizeof g.clut);
     g.on = 1;
 }
@@ -457,7 +465,11 @@ void gpu_replay(const struct vdraw_batch *b)
                 memcpy(g.clut, e.u.clut.clut, sizeof g.clut);
             break;
         case VD_FRAME: frame(&e.u.frame); break;
-        default: break; /* triangles, LFB and texture writes: Tasks 4 to 6; VD_SWAP: unused */
+        case VD_TEX_WRITE:
+            if (g.on) /* off: the next GPU reseed brings the whole memory */
+                texcache_write(&e.u.tex);
+            break;
+        default: break; /* triangles and LFB writes: Tasks 5 and 6; VD_SWAP: unused */
         }
     }
 }
@@ -512,12 +524,40 @@ int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h)
     return (int)s->number;
 }
 
+int gpu_texture_probe(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int *w, int *h,
+                      unsigned long stats[2])
+{
+    char err[256];
+    GLuint tex;
+    GLint tw = 0, th = 0;
+    stats[0] = stats[1] = 0;
+    if (!g.opened || g.failed || !g.bound || !g.on)
+        return -1;
+    tex = texcache_get(s, s->tex_gen);
+    texcache_stats(&stats[0], &stats[1]);
+    if (!tex)
+        return -1;
+    gl.BindTexture(GL_TEXTURE_2D, tex);
+    gl.GetTexLevelParameteriv(GL_TEXTURE_2D, lod, GL_TEXTURE_WIDTH, &tw);
+    gl.GetTexLevelParameteriv(GL_TEXTURE_2D, lod, GL_TEXTURE_HEIGHT, &th);
+    if (rgba && tw > 0 && th > 0) {
+        gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
+        gl.GetTexImage(GL_TEXTURE_2D, lod, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    }
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    *w = tw, *h = th;
+    if (gl_ok("reading a cached texture back", err, sizeof err) != 0 || tw <= 0 || th <= 0)
+        return -1;
+    return 0;
+}
+
 void gpu_close(void)
 {
     char err[256];
     if (!g.opened)
         return;
     if (gl_bind(&g.ctx, err, sizeof err) == 0) {
+        texcache_close(); /* its textures, with the context current */
         drop_targets();
         for (int i = 0; i < 2; i++)
             if (g.slot[i].pbo)
