@@ -16,4 +16,11 @@ void harness_register_named(const char *name, recomp_fn fn);
  * called from a constructor in the linked file. Registering a pc again replaces its kind. */
 void harness_register_switch(uint32_t pc, int kind);
 
+/* Registers the basic block at addr with cost cycles, for rt_block_cost (the interpreter's
+ * block charging; Task 4). A linked file registers every block of the functions it runs in the
+ * interpreter, so the interpreter charges them exactly as the generated code's RT_COST does.
+ * An address not registered costs 0 (the interpreter then charges one instruction at a time, as
+ * for code outside any recompiled function). Registering an address again replaces its cost. */
+void harness_register_block(uint32_t addr, uint32_t cost);
+
 #endif

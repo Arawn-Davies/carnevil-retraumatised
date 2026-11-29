@@ -141,14 +141,17 @@ unread: all 64 SOUNDSTAT reads have bit 0x40 set. So nothing the game reads show
 board answered any of them. Bit 0x80 is clear at the read right after each word and set at
 the next (the board taking the word), and bit 0x8000 is clear in 11 of the reads (0x02F0 and
 0x0270, around the words at 234.060, 251.409 and 361.601 s) and set in the others, which the
-responder, setting it throughout the program state, counts as early reads. The responder takes the four
-commands with exactly these arguments only while a word already waits, changes nothing the
-game can read, and from then on treats the depth of its reply queue as unknown: an
-acknowledgement, which would show it, stops, as does any of the four sent with no word
-waiting or with other arguments (`dcs_stub.c`, `A_UNSEEN`; `tests/test_dcs.py`,
-`test_commands_whose_reply_cannot_be_seen`, `test_replays_mame_exchange_600`). That is the
-responder's modelled horizon: the game's attract-mode exchange as far as it reads it, with
-the reply values to 0x00B9, 0x00BB, 0x00B7 and 0x0059 unknown.
+responder, setting it throughout the program state, counts as early reads. The responder
+takes the four commands with exactly these arguments only while a word already waits, and
+changes nothing the game can read; any of the four sent with no word waiting or with other
+arguments stops. Once it has taken one, it treats the depth of its reply queue as unknown:
+an acknowledgement, which would show it, stops, and so does a SOUNDIN read, whose word would
+otherwise rest on the replies being read in order (measured: the replay of MAME's 600 s
+reaches none) (`dcs.c`, the stub's `A_UNSEEN`; `tests/test_dcs.py`,
+`test_commands_whose_reply_cannot_be_seen`, `test_soundin_read_while_unseen_stops`,
+`test_replays_mame_exchange_600`). That is the responder's modelled horizon: the game's
+attract-mode exchange as far as it reads it, with the reply values to 0x00B9, 0x00BB, 0x00B7
+and 0x0059 unknown.
 
 The replies the game reads are therefore, per occasion:
 
@@ -268,11 +271,32 @@ without sound. Answering by the rules and recorded values above (0x000A after a 
 after each boot block, the block sums, 0x000C after 0x002A, 0x0223 after 0x55D4, SOUNDSTAT
 0x8080 with 0x40 while a reply waits) reproduces the exchange of run A.
 
-## Known gaps in the responder
+## The responder, replaced (M5 Task 7)
 
-The runtime's responder, `runtime/hw/dcs_stub.c`, answers by the rules and recorded values
-above with a state machine over the words the game sends; `tests/test_dcs.py` replays this
-page's trace through it. Every SOUNDIN, SOUNDCTL, INTSTAT and INTCTL result of the trace comes
+The synthesised responder described below (the `COMMANDS` state machine, the measured reply
+delays, the non-draining FIFO) has been **replaced** by a real DSP+SDRC-driven responder
+(`dcs_host_*` in `runtime/hw/dcs.c`), adapted from MAME's `dcs.cpp` "DCS COMMUNICATIONS" and
+"DATA TRANSFER HLE" sections. SOUNDOUT goes into the DSP input latch (raising its IRQ2); the HLE
+download protocol computes the `0x001A`/`0x55D0`/`0x55D1` block checksums host-side exactly as
+MAME; and the booted EPROM posts `0x000A` (reset), `0x000C` (0x002A) and `0x0223` (0x55D4)
+through the output latch (wired into the SDRC data map at DM `0x0400-0x0402`). SOUNDSTAT,
+INTSTAT and the sound FIFO status DERIVE from the real latch + FIFO, and the FIFO DRAINS as the
+board consumes it. This page's measured exchange remains the **oracle**:
+`tests/test_dcs_board.py`'s `test_board_handshake_matches_measured` drives the booted board
+through it (it needs the real `sound102.u95` and skips without it), and
+`test_soundstat_derivation` / `test_fifo_drains` / `test_unknown_host_command_stops` prove the
+latch/FIFO mechanics without a booted EPROM.
+
+Per the binding Task-7 ruling the **live** `carnevil --disk` path (`dev_ioasic.c` → `dcs_ioctl`)
+still runs the synthesised stub below, so the 150 s trace is unchanged until Task 9 switches the
+live path onto the real board, removes the stub and re-baselines the trace. The gaps listed next
+are the stub's; the real board removes them.
+
+## Known gaps in the responder (the synthesised stub, still live until Task 9)
+
+The runtime's synthesised stub, `runtime/hw/dcs.c` (`dcs_ioctl` and the `COMMANDS` table),
+answers by the rules and recorded values above with a state machine over the words the game
+sends; `tests/test_dcs.py` replays this page's trace through it. Every SOUNDIN, SOUNDCTL, INTSTAT and INTCTL result of the trace comes
 out as recorded, and so do SOUNDSTAT's FIFO bits, with the IP3 handler's 512 FIFO writes fed
 after its first INTSTAT read (measured, the replay). What it does not reproduce:
 

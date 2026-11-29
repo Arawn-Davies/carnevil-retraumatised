@@ -2,6 +2,9 @@
 /data/
 /work/
 /generated/
+# Vendored SDL2 source and its build (tools/fetch_sdl.py, make sdl): built project-local, never
+# committed
+/third_party/
 # recompile output under any folder name, and its build (make linkcheck builds outside the repo)
 .*.partial-*/
 .*.old-*/

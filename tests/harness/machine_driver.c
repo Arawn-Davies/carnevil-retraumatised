@@ -32,6 +32,8 @@
  *                        then stops (rt_stop) with "at_stop fail: the save failed"
  *   stophook             rt_set_stop_hook of a function that prints "stop_hook STATUS MESSAGE"
  *                        on stderr
+ *   stophookfail         the same, and the first time it is called (after reset) the hook
+ *                        then stops (rt_stop) with "stop_hook fail: the trace write failed"
  *   exit STATUS          rt_exit(STATUS) (decimal)
  *   signals              rt_catch_signals with an end function that prints "interrupted SIG"
  *                        on stderr and calls rt_exit(RT_INTERRUPT_STATUS)
@@ -42,9 +44,11 @@
  *   run PC               interp_run from PC, then "ran" and the state
  *   call PC              rt_call of PC (generated code when a linked file's extra_lookup
  *                        knows it, otherwise the interpreter), then "ran" and the state
+ *   bd V                 the in_delay_slot argument (0 or 1) of the break, raise and fptrap
+ *                        commands that follow (0 after reset)
  *   break PC CODE        rt_break, then "returned" and the state
  *   raise CODE EPC       exc_raise, then "resume PC" and the state
- *   fptrap BIT           rt_fp_trap(c, BIT), then "returned" and the state
+ *   fptrap BIT           rt_fp_trap(c, BIT, bd), then "returned" and the state
  *   badtarget ADDR       rt_bad_target
  *   checks K             K check points that do not reach 0 (slice -= K), then "now NOW"
  *   advance NS           ticks as if each slice ran out, until vclock_now reaches NS; then
@@ -78,6 +82,7 @@
 
 static uint8_t *ram;
 static cpu_t cpu;
+static int bd; /* the "bd" command's flag */
 
 static _Noreturn void die(const char *what, const char *detail)
 {
@@ -88,18 +93,20 @@ static _Noreturn void die(const char *what, const char *detail)
 
 /* --- what the core needs from a runtime that it does not provide ------------------------ */
 
+/* A recording bus (Task 4, for the time-parity tests): each access prints its address and the
+ * virtual time at it, so "run" (interpreter) and "call" (generated code) can be compared at a
+ * bus access; a read returns a fixed value. */
 uint32_t bus_read(cpu_t *c, uint32_t addr, int size)
 {
-    (void)c, (void)size;
-    fprintf(stderr, "machine_driver: bus_read %08" PRIX32 "\n", addr);
-    exit(1);
+    (void)size;
+    printf("busread %08" PRIX32 " %" PRIu64 "\n", addr, vclock_now(c));
+    return 0xDEADBEEFu;
 }
 
 void bus_write(cpu_t *c, uint32_t addr, int size, uint32_t value)
 {
-    (void)c, (void)size, (void)value;
-    fprintf(stderr, "machine_driver: bus_write %08" PRIX32 "\n", addr);
-    exit(1);
+    (void)size;
+    printf("buswrite %08" PRIX32 " %" PRIu64 " %08" PRIX32 "\n", addr, vclock_now(c), value);
 }
 
 void rt_loader(uint8_t *r, cpu_t *c, uint32_t slot)
@@ -140,6 +147,21 @@ recomp_fn extra_lookup(uint32_t addr)
 recomp_fn recomp_lookup(uint32_t addr)
 {
     return addr == PROBE ? probe : extra_lookup(addr);
+}
+
+/* The interpreter's block costs (Task 4): a linked file's generated code defines
+ * extra_block_cost for the blocks it knows; the weak default has none (so the interpreter
+ * charges one instruction at a time, as for code outside any recompiled function). */
+uint32_t extra_block_cost(uint32_t addr) __attribute__((weak));
+uint32_t extra_block_cost(uint32_t addr)
+{
+    (void)addr;
+    return 0;
+}
+
+uint32_t rt_block_cost(uint32_t addr)
+{
+    return extra_block_cost(addr);
 }
 
 /* --- events and stop functions ----------------------------------------------------------- */
@@ -184,6 +206,17 @@ static void at_stop_fail(void)
 static void stop_hook(int status, const char *message)
 {
     fprintf(stderr, "stop_hook %d %s\n", status, message);
+}
+
+static int stop_hook_failed;
+
+static void stop_hook_fail(int status, const char *message)
+{
+    stop_hook(status, message);
+    if (!stop_hook_failed) {
+        stop_hook_failed = 1;
+        rt_stop(RT_STOP_STATUS, "stop_hook fail: the trace write failed");
+    }
 }
 
 static _Noreturn void on_interrupt(int sig)
@@ -249,6 +282,8 @@ static void reset(void)
     memset(ram, 0, RAM_SIZE);
     memset(&cpu, 0, sizeof cpu);
     rt_set_fcsr(&cpu, 0);
+    bd = 0;
+    stop_hook_failed = 0;
 }
 
 static void advance(uint64_t until)
@@ -287,6 +322,8 @@ int main(void)
             if ((addr & 3u) || !mem_is_ram(addr, 4))
                 die("mem: not an aligned RAM address", NULL);
             memcpy(ram + (addr & 0x1FFFFFFFu), &word, 4);
+        } else if (strcmp(key, "bd") == 0) {
+            bd = hex() != 0;
         } else if (strcmp(key, "r") == 0) {
             uint32_t n = reg_index();
             cpu.r[n] = hex();
@@ -355,6 +392,8 @@ int main(void)
             puts("killed");
         } else if (strcmp(key, "stophook") == 0) {
             rt_set_stop_hook(stop_hook);
+        } else if (strcmp(key, "stophookfail") == 0) {
+            rt_set_stop_hook(stop_hook_fail);
         } else if (strcmp(key, "exit") == 0) {
             int status = (int)dec();
             fflush(stdout);
@@ -376,15 +415,15 @@ int main(void)
             print_state();
         } else if (strcmp(key, "break") == 0) {
             uint32_t pc = hex();
-            rt_break(ram, &cpu, pc, hex());
+            rt_break(ram, &cpu, pc, hex(), bd);
             puts("returned");
             print_state();
         } else if (strcmp(key, "raise") == 0) {
-            uint32_t code = hex(), resume = exc_raise(ram, &cpu, (int)code, hex());
+            uint32_t code = hex(), resume = exc_raise(ram, &cpu, (int)code, hex(), bd);
             printf("resume %08" PRIX32 "\n", resume);
             print_state();
         } else if (strcmp(key, "fptrap") == 0) {
-            rt_fp_trap(&cpu, hex());
+            rt_fp_trap(&cpu, hex(), bd);
             puts("returned");
             print_state();
         } else if (strcmp(key, "badtarget") == 0) {

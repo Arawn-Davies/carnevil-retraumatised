@@ -1,4 +1,4 @@
-"""The bus (runtime/core/bus.c), the devices GAME.EXE touches directly (runtime/hw/hw.h) and
+"""The bus (runtime/hw/bus.c), the devices GAME.EXE touches directly (runtime/hw/hw.h) and
 the loader stand-ins that reach hardware (the PCI configuration slots, the disk slots and
 `pci:`'s GT64010 DMA channel 0: runtime/loader), against docs/analysis/hardware-usage.md
 ("GAME.EXE", the two "Dynamic check" sections, "Measured values the runtime answers with")
@@ -64,6 +64,41 @@ def gt(offset, value, at=BUF):
 
 def start_chain(head):
     return (gt(0x840, 0x0DC0) + gt(0x830, head) + gt(0x840, 0x2DC0) + gt(0x840, 0x1DC0))
+
+
+# --- the output stage: the DAC colour table and the pens (voodoo_screen.c) -----------------
+CLUTDATA = VOODOO + 0x228
+FBIINIT1 = VOODOO + 0x214
+
+
+def _pal5(v):
+    v &= 0x1F
+    return (v << 3) | (v >> 2)
+
+
+def _pal6(v):
+    v &= 0x3F
+    return (v << 2) | (v >> 4)
+
+
+def clut_pen(clut, px):
+    """MAME's screen_update CLUT-to-pen rule, restated here so the test computes its own
+    expected pen (it must not call the C code to get it). `clut` is 33 rgb_t words."""
+    c = list(clut)
+    if (c[32] & 0xFFFFFF) == 0 and (c[31] & 0xFFFFFF) != 0:
+        c[32] = 0x20FFFFFF
+    chan = {"r": 16, "g": 8, "b": 0}
+
+    def interp(which, color):
+        lo, f = color >> 3, color & 7
+        a = (c[lo] >> chan[which]) & 0xFF
+        b = (c[lo + 1] >> chan[which]) & 0xFF
+        return (a * (8 - f) + b * f) >> 3
+
+    r = interp("r", _pal5((px >> 11) & 0x1F))
+    g = interp("g", _pal6((px >> 5) & 0x3F))
+    b = interp("b", _pal5(px & 0x1F))
+    return (r << 16) | (g << 8) | b
 
 
 def cfg_write(reg, value, dev=8):
@@ -314,11 +349,16 @@ class HoldTest(HwTestCase):
         """Behind a swapbufferCMD that waits for the retrace, the hold lasts until the
         retrace start swaps; the VBLANK interrupt raised then is delivered after the store,
         at the next check point, not inside it."""
-        first, _, _ = vt.retrace_after(1000 * 1000 + vt.ENTRY_PS)
+        first, _, frame = vt.retrace_after(1000 * 1000 + vt.ENTRY_PS)
         on = vt.to_ns(first)
+        # advance past the next retrace a frame later: before the clock, "advance on + 1000" ran
+        # whole slices and overshot to it on its own; now each VBLANK charges its measured dispatch
+        # cost (Task 4), which carries vclock_now past on + 1000 at the first retrace and ends the
+        # advance there, so the target is set explicitly a frame on.
         out, _ = self.drive(["at 1000"] + vt.timing_writes(wr) + [call(0x200, 0, PROBE)]
                             + FIFO_SETUP + [wr(4, VOODOO + 0x128, 1), "at 2000", "checks 0"]
-                            + tex_writes(TEX_WORDS) + ["checks 0", f"advance {on + 1000}"])
+                            + tex_writes(TEX_WORDS)
+                            + ["checks 0", f"advance {on + frame // 1000 + 1000}"])
         keys = [line.split()[0] for line in out.text.splitlines()]
         nows = [int(n[0]) for n in out.all("now")]
         self.assertEqual(nows[0], 2000)
@@ -327,7 +367,9 @@ class HoldTest(HwTestCase):
         # (advance runs whole slices, so it also reaches the next retrace, a frame later)
         probes = out.all("probe")
         self.assertGreater(keys.index("probe"), keys.index("now") + 1, out.text)
-        self.assertTrue(nows[1] <= int(probes[0][3]) < on + 1000, (nows, probes))
+        # the probe runs just after the retrace swaps, past the VBLANK dispatch's measured entry
+        # cost (301 cycles, ~2,006 ns; Task 4), still well inside the ~18 ms to the next retrace
+        self.assertTrue(nows[1] <= int(probes[0][3]) < on + 3000, (nows, probes))
         self.assertGreater(int(probes[1][3]), on + 18_000_000)
 
     def test_dma_chain_held_in_pieces(self):
@@ -342,23 +384,31 @@ class HoldTest(HwTestCase):
         for i in range(3):
             nxt = (CHAIN + 0x10 * (i + 1)) & 0x1FFFFFFF if i < 2 else 0
             recs += mem(CHAIN + 0x10 * i, 0x4000, 0x00300000, 0x08800000 + 0x4000 * i, nxt)
+        # "at 2000" is the 2,000 ns baseline the chain runs from. It comes before the swap write,
+        # not after it: the setup slots (open, the dma-channel ioctl) charge their measured cost
+        # (Task 4) and a device store folds that into the clock, so a swap written first would
+        # stamp the card tens of microseconds in and "at 2000" would be a backwards time under it.
+        # Written at the baseline, the clock then advances by the chain-start ioctl's own cost.
         out, _ = self.drive(["at 1000"] + vt.timing_writes(wr) + FIFO_SETUP + recs
-                            + open_("pci:", 2) + [call(0x1E0, 4, PROBE),
-                                                  wr(4, VOODOO + 0x128, 1), "at 2000",
-                                                  "dmahook"]
+                            + open_("pci:", 2) + [call(0x1E0, 4, PROBE), "at 2000",
+                                                  wr(4, VOODOO + 0x128, 1), "dmahook"]
                             + start_chain(CHAIN & 0x1FFFFFFF)
                             + ["checks 0", "counts 0", f"advance {on + 1000}", "counts 0"])
         nows = [int(n[0]) for n in out.all("now")]
-        self.assertEqual(nows[0], 2000)
+        self.assertTrue(2000 <= nows[0] < 5000, nows)  # the 2,000 baseline plus the start cost
         tex = [int(c[2]) for c in out.all("counts")]
         self.assertTrue(8192 <= tex[0] < 3 * 4096, tex)
         self.assertEqual(tex[1], 3 * 4096)
         probes = out.all("probe")
         self.assertEqual(len(probes), 1, out.text)
-        self.assertTrue(on <= int(probes[0][3]) < on + 1000, (on, probes))
+        # cause bit 4 is raised just after the retrace swaps and the card drains, past the GT64010
+        # dispatch's measured entry cost (400 cycles, ~2,666 ns; Task 4)
+        self.assertTrue(on <= int(probes[0][3]) < on + 3000, (on, probes))
         [dma] = out.all("dma")
         self.assertEqual(dma[:3], ["3", "3", "0"])
-        self.assertEqual(int(dma[3]), on - 2000)  # the last word at the retrace, past the fit
+        # the last word lands at the retrace: the fitted delay is the retrace less the baseline
+        # (the chain-start cost included, so a little above 2,000 ns before it)
+        self.assertTrue(on - 5000 < int(dma[3]) <= on - 2000, (int(dma[3]), on))
 
 
 class DacTest(HwTestCase):
@@ -395,7 +445,11 @@ class DmaTest(HwTestCase):
         handler runs once after dma0_delay_ns of the chain, with a0 = 1."""
         recs = mem(CHAIN, 4, 0x002375D0, 0x0800010C, 0x002375E0, 0x12345678) + \
             mem(CHAIN + 0x20, 4, 0x002375F0, 0x001B31B8, 0, 0xCAFEF00D)
-        out, _ = self.drive(recs + open_("pci:", 2) + ["dmahook", call(0x1E0, 4, PROBE)]
+        # "at 0" puts the clock back at the start before the chain: the setup slots (open, the
+        # dma-channel ioctl) charge their measured cost (Task 4), which would otherwise place the
+        # enable tens of microseconds in, and this test measures the chain's delay from a clean
+        # baseline as it did before the clock. The device holds no earlier time, so no backwards.
+        out, _ = self.drive(recs + open_("pci:", 2) + ["dmahook", call(0x1E0, 4, PROBE), "at 0"]
                             + start_chain(0x002375C0)
                             + [rd(4, VOODOO + 0x10C), "dump 801B31B8 1", "state",
                                "delay 2 0", "advance 1000000", "advance 3000000", "state"])
@@ -409,27 +463,31 @@ class DmaTest(HwTestCase):
         self.assertEqual(len(probes), 1, out.text)
         a0, _, _, now = probes[0]
         self.assertEqual(int(a0, 16), 1)
-        self.assertTrue(delay <= int(now) < delay + 300, (delay, now))
+        # the bit-4 handler runs at the chain's delay, past the GT64010 dispatch's measured entry
+        # cost (400 cycles, ~2,666 ns) and the handler's own first instructions (Task 4)
+        self.assertTrue(delay <= int(now) < delay + 4000, (delay, now))
         before, after = out.all("m")
         self.assertEqual(int(before[2], 16) & 0x10, 0)
         self.assertEqual(int(after[2], 16) & 0x10, 0)  # cleared by the dispatcher
         self.assertEqual(out.v0s()[-4:], [0, 0, 0, 0])
 
     def test_dma0_stops(self):
-        """A record outside RAM, a chain that loops, one longer than 4,096 records, a start
-        while a chain is pending, an unmeasured control value or offset, and ioctl 0x7300
-        stop, naming the record or the request."""
+        """A record outside RAM, a chain that loops, one longer than CHAIN_MAX (262,144)
+        records, a start while a chain is pending, an unmeasured control value or offset, and
+        ioctl 0x7300 stop, naming the record or the request."""
         pci = open_("pci:", 2)
         a1 = "a1 0x00007301"
         self.stops(pci + start_chain(0x00900000), a1, "record 0x00900000", "outside RAM")
         loop = mem(CHAIN, 4, 0x002375D0, 0x0800010C, 0x002375C0)
         self.stops(loop + pci + start_chain(0x002375C0), "record 0x002375C0", "loops")
+        # 262,145 records of 16 bytes from 0x00300000 end at 0x00700010: inside RAM, clear of
+        # NAME, BUF and CHAIN.
         long_chain = []
-        for i in range(4097):
-            addr = 0x00400000 + 16 * i
+        for i in range(262145):
+            addr = 0x00300000 + 16 * i
             long_chain += mem(0x80000000 + addr, 4, 0x00500000, 0x001B31B8, addr + 16)
-        self.stops(long_chain + pci + start_chain(0x00400000), "4096 records",
-                   "record 0x00410000")
+        self.stops(long_chain + pci + start_chain(0x00300000), "262144 records",
+                   "record 0x00700000")
         ok = mem(CHAIN, 4, 0x002375D0, 0x001B31B8, 0)
         self.stops(ok + pci + start_chain(0x002375C0) + gt(0x830, 0x002375C0)
                    + gt(0x840, 0x1DC0), a1, "pending")
@@ -543,7 +601,10 @@ class DiskTest(HwTestCase):
         self.assertEqual(seq, [("ret", None), ("ret", None), ("probe", HOOK + 12),
                                ("probe", HOOK + len(self.hook_code(0)) * 4 - 12),
                                ("ret", None), ("probe", vbl + 12)])
-        self.assertGreaterEqual(int(out.all("probe")[-1][3]), 300000)  # after the hook's loop
+        # the VBLANK, due at 100,000 ns, is held through the rest of the hook (its 3,000-iteration
+        # loop of 3 cycles each plus the FP sets and slot 0x158's own cost outlast it; Task 4) and
+        # delivered strictly after it, once slot 0x158 returns (the order above), never inside it
+        self.assertGreater(int(out.all("probe")[-1][3]), 100000)
 
     def test_disk_hooks_store(self):
         """Slots 0x1D8 and 0x220 store their arguments, never wait, and leave v0 as it was."""
@@ -712,8 +773,12 @@ class VoodooFactsTest(HwTestCase):
         for reg in sorted(values):
             for v in sorted(set(values[reg])):
                 cmds += [wr(4, VOODOO + reg, v), rd(4, VOODOO + reg)]
+        # sample the status 60 times over ~1.2 frames: the per-sample step is the frame period
+        # (ps -> ns) spread over 50, as CPU cycles (Task 4: the clock counts cycles, one is 20/3
+        # ns, so ns to cycles is n * 3 // 20; this was n // 100 while a check point was 100 ns).
         frame = vt.timing_writes(wr) + [rd(4, VOODOO)] + [
-            f"checks {vt.retrace_after(vt.ENTRY_PS)[2] // 1000 // 100 // 50:X}", rd(4, VOODOO)] * 60
+            f"checks {vt.retrace_after(vt.ENTRY_PS)[2] // 1000 * 3 // 20 // 50:X}",
+            rd(4, VOODOO)] * 60
         out, _ = self.drive(cmds + frame)
         got = self.rds(out)
         want = [v for reg in sorted(values) for v in sorted(set(values[reg]))]
@@ -854,6 +919,36 @@ class GameDiskHwTest(HwTestCase):
         self.assertEqual(out.dumps(), [[start]])
         self.assertEqual([int(p[0], 16) for p in out.all("probe")], [0])
         self.assertEqual(out.peeks(), [want])
+
+
+class ScreenTest(HwTestCase):
+    """The card's output stage (voodoo_screen.c): the pen table built from clutData, and the
+    frame read before the video timing is programmed."""
+
+    def open_clut(self):
+        """Enable fbiInit writes (initEnable bit 0) and clear fbiInit1's video-timing-reset
+        bit, so clutData writes take effect (MAME's reg_clut_w ignores them otherwise)."""
+        return ["cfg 10 1", wr(4, FBIINIT1, 0)]
+
+    def test_screen_before_timing(self):
+        """voodoo_screen is -1 until the video timing is programmed."""
+        out, _ = self.drive(["screen"])
+        self.assertEqual(out.all("screen"), [["-1"]])
+
+    def test_clut_pens(self):
+        """After the DAC writes of a linear colour table, each pixel reads as the pen MAME's
+        interpolation gives (pixel 0x8410 among them); after an all-zero table every pixel is
+        black."""
+        pixels = [0x8410, 0x0000, 0xFFFF, 0x1234, 0xF800, 0x07E0, 0x001F, 0x8000]
+        linear = [(i << 24) | ((i * 255 // 32) * 0x010101) for i in range(33)]
+        zeros = [(i << 24) for i in range(33)]
+        out, _ = self.drive(self.open_clut() + [wr(4, CLUTDATA, v) for v in linear]
+                            + [f"pen {p:X}" for p in pixels])
+        self.assertEqual([int(v[0], 16) for v in out.all("pen")],
+                         [clut_pen(linear, p) for p in pixels])
+        out, _ = self.drive(self.open_clut() + [wr(4, CLUTDATA, v) for v in zeros]
+                            + [f"pen {p:X}" for p in pixels])
+        self.assertEqual([int(v[0], 16) for v in out.all("pen")], [0] * len(pixels))
 
 
 if __name__ == "__main__":

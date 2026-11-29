@@ -4,11 +4,13 @@ Start here.
 
 ## For people
 
-- [How it works](how-it-works.md): what static recompilation is and how this port is put together.
-- [Getting started](getting-started.md): going from your own CHD to a working folder, the game translated to C, built and run headless, and running the tools and tests.
+- [How it works](how-it-works.md): what static recompilation is, how it differs from emulation (MAME), and how this port is put together.
+- [The source tree](source-tree.md): what each folder holds and how the parts connect, with diagrams of the build, the running program and one sound command end to end.
+- [Getting started](getting-started.md): going from your own CHD to a working folder, the game translated to C and built, playing it in a window (controls, options menu), and running the tools and tests.
 - [Tools reference](tools.md): every command in `carnevil_tools`, what it reads and what it writes.
 - [The arcade hardware](hardware.md): what is on the Seattle board and how the port deals with each part.
 - [Roadmap and status](roadmap.md): the milestones, what is done, and what has been learned so far.
+- [Third-party code](third-party.md): the code adapted from MAME, its licence, and the attribution each adapted file keeps.
 
 ## Analysis notes
 
@@ -25,6 +27,8 @@ Findings about the game's files and binary, written as the work goes. They hold 
 - [Function discovery](analysis/functions.md): the functions, jump tables and the code/data boundary.
 - [Boot hand-off](analysis/boot-handoff.md): what runs before `GAME.EXE`, the state it starts in, and the boot ROM loader services it calls.
 - [Hardware usage](analysis/hardware-usage.md): which hardware the game and the loader touch, measured statically and in MAME.
+- [DCS sound board](analysis/dcs-board.md): the Midway DCS board (ADSP-2115) and its emulation adapted from MAME, each finding marked read, measured, adapted or inferred.
+- [DCS handshake](analysis/dcs-handshake.md): what the game says to the sound board and what it expects back, measured in MAME.
 
 ## Working documents
 
@@ -33,3 +37,6 @@ These were written to drive the implementation with AI coding agents. They are p
 - [Design](superpowers/specs/2026-11-19-carnevil-recomp-design.md): goals, constraints, the approaches considered and the chosen design.
 - [Plan](superpowers/plans/2026-11-19-carnevil-recomp.md): the task-by-task plan for milestone M0 and outlines for M1 to M7.
 - [M1 plan](superpowers/plans/2026-11-19-carnevil-recomp-m1.md): the task-by-task plan for milestone M1, the recompiler.
+- [M2 plan](superpowers/plans/2026-11-19-carnevil-recomp-m2.md): milestone M2, the runtime.
+- [M3 plan](superpowers/plans/2026-11-20-carnevil-recomp-m3.md): milestone M3, the picture.
+- [M5 plan](superpowers/plans/2026-11-28-carnevil-dcs-audio.md): milestone M5, the DCS sound board.

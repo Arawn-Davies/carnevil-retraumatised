@@ -1,3 +1,5 @@
+#include <stdio.h>
+#include <stdlib.h>
 /* diskslots.c: the disk slots that are not about files: 0x118 select partition, 0x128 the
  * partition table, 0x158 raw sector read, 0x1D8 the completion callback and 0x220 the
  * process hooks.
@@ -12,8 +14,11 @@
  * callback and wake call), and with the registers the dispatcher saves (every GPR but k0, HI,
  * LO, Status, the FPRs, FCSR) put back afterwards by the dispatcher's own restore
  * (exc_hook_call, machine.h; final review M9). Open question 5 measured that completing early
- * is harmless provided the slot never calls wait(), which it never does; 0x1D8 and 0x220
- * then never wait either. The selected partition (0x118) is kept but changes nothing yet: the file
+ * is harmless provided the slot never calls wait(), which 0x158 never does; 0x1D8 and 0x220
+ * never wait either. A FILE read's cache fills are the exception: with the process hook
+ * installed the reading task sleeps in the game's scheduler for the IDE time (wait(), then
+ * wake(cookie) from the IP4 completion service), as on the board, so the game's other tasks --
+ * the movie player above all -- keep running through a load (ld_disk_wait_transfer below). The selected partition (0x118) is kept but changes nothing yet: the file
  * system reads partition 1, the only one the game selects.
  *
  * The partition table copy lives at LD_PART_TABLE, 0x800B7160: the address the board's
@@ -24,8 +29,10 @@
  * keeps the pointer the game stores equal to MAME's.
  */
 #include "../disk/disk.h"
+#include "le.h"
 #include "loader.h"
 #include "machine.h"
+#include "recomp.h"
 
 /* the loader's partition numbering (section 1, slot 0x118): 1 is selected at the hand-off */
 #define PARTITION_AT_HANDOFF 1u
@@ -36,15 +43,20 @@ static struct {
     uint32_t proc, wait, wake;   /* 0x220's arguments */
 } dk;
 
+/* Transfers in flight on the IDE for a waiting process (loader-services.md section 4): each
+ * completes at `due` (virtual time) and the IP4 service then calls wake(cookie). */
+#define IDE_PENDING 16
+static struct { uint64_t due; uint32_t cookie; } ide[IDE_PENDING];
+static int ide_n;
+
+static void ide_service(uint8_t *ram, cpu_t *c);
+
 void ld_disk_reset(void)
 {
     dk.partition = PARTITION_AT_HANDOFF;
     dk.callback = dk.proc = dk.wait = dk.wake = 0;
-}
-
-static uint32_t get32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+    ide_n = 0;
+    irq_set_ide_service(ide_service);
 }
 
 /* The header as slot 0x128 hands it out, and its partition count; no image stops. */
@@ -53,7 +65,7 @@ static const uint8_t *header(uint32_t *count)
     const uint8_t *h = img_header();
     if (!h)
         ld_stop("no disk image is open");
-    *count = get32(h + 4);
+    *count = le32(h + 4);
     return h;
 }
 
@@ -160,4 +172,79 @@ void ld_slot_disk_info(cpu_t *c)
     dk.proc = c->r[4];
     dk.wait = c->r[5];
     dk.wake = c->r[6];
+}
+
+/* --- a process sleeping on a file read's IDE transfers ----------------------------------- */
+
+/* The IDE completes: raise IP4; the dispatcher's default IP4 work runs ide_service. */
+static void ide_complete(void *arg)
+{
+    (void)arg;
+    irq_raise(4);
+}
+
+/* The loader's completion service 0x80012158, from the default IP4 work at the exception
+ * level: every transfer now due completes with wake(cookie) (section 8: the wake hook, as the
+ * process hook takes the completion instead of the slot-0x1D8 callback); the line drops once
+ * none is due, and rises again from the next one's event. */
+static void ide_service(uint8_t *ram, cpu_t *c)
+{
+    uint64_t now = vclock_now(c);
+    int i = 0;
+    while (i < ide_n) {
+        if (ide[i].due <= now) {
+            uint32_t cookie = ide[i].cookie;
+            ide[i] = ide[--ide_n];
+            if (getenv("CARNEVIL_SOUND_LOG"))
+                fprintf(stderr, "SNDLOG t=%.3f diskwake cookie=0x%08X pending=%d\n",
+                        (double)now / 1e9, (unsigned)cookie, ide_n);
+            /* already at the exception level, inside the dispatcher's default work, which
+             * puts the registers back afterwards: called as the dispatcher calls a handler */
+            c->r[4] = cookie;
+            exc_call(ram, c, dk.wake);
+        } else {
+            i++;
+        }
+    }
+    irq_clear(4);
+}
+
+/* ld_disk_wait_transfer (loader.h): a file read whose cache fills take ns of IDE time. With
+ * the process hook installed and a non-zero cookie, and not inside an exception, the loader
+ * queues the transfer, sets IM4 and IE (the transfer start, 0x80012518), and calls the game's
+ * wait(): the reading process sleeps in the game's scheduler while the other tasks run, until
+ * the IDE interrupt's wake(cookie) (section 4, "Transfer mechanism"; read, 0x80011DE4). The
+ * data is already in the caller's buffer, which the game cannot see before the call returns.
+ * Returns 1 when it waited (the time passed in the scheduler), 0 when the caller spins
+ * instead (the caller charges the time). */
+int ld_disk_wait_transfer(cpu_t *c, uint64_t ns)
+{
+    uint32_t cookie, saved[32], hi, lo;
+    if (!ns || !dk.proc || !dk.wait || !dk.wake || (machine.status & ST_EXL) ||
+        ide_n == IDE_PENDING)
+        return 0;
+    cookie = mem_r32(ld.ram, c, dk.proc);
+    if (!cookie)
+        return 0;
+    ide[ide_n].due = vclock_now(c) + ns;
+    ide[ide_n].cookie = cookie;
+    vclock_at(ide[ide_n].due, ide_complete, NULL);
+    ide_n++;
+    if (getenv("CARNEVIL_SOUND_LOG"))
+        fprintf(stderr, "SNDLOG t=%.3f disksleep cookie=0x%08X ide_ms=%.1f pending=%d\n",
+                (double)vclock_now(c) / 1e9, (unsigned)cookie, (double)ns / 1e6, ide_n);
+    machine.status |= 0x1000u | ST_IE; /* IM4 and IE, as the transfer start sets them */
+    /* wait() is a call from the loader: the slot's own registers (v0 the read's result, the
+     * game's callee-saved set) are put back after it, as the loader's frame keeps them */
+    for (int r = 0; r < 32; r++)
+        saved[r] = c->r[r];
+    hi = c->hi;
+    lo = c->lo;
+    c->r[31] = LD_DISK_WAIT_RA;
+    rt_call(ld.ram, c, dk.wait);
+    for (int r = 0; r < 32; r++)
+        c->r[r] = saved[r];
+    c->hi = hi;
+    c->lo = lo;
+    return 1;
 }

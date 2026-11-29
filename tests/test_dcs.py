@@ -1,5 +1,12 @@
-"""The DCS sound board's responder (runtime/hw/dcs_stub.c) against
+"""The DCS sound board's SYNTHESISED responder (the stub in runtime/hw/dcs.c) against
 docs/analysis/dcs-handshake.md and the measured exchange, `mame/m2-facts/dcs-trace.txt`.
+
+M5 Task 7 built the REAL DSP+SDRC-driven responder (dcs_host_* in runtime/hw/dcs.c), proven in
+tests/test_dcs_board.py through tests/harness/dcs_driver.c. Per the binding Task-7 ruling the
+live `carnevil --disk` path still runs this synthesised stub (dcs_ioctl / the COMMANDS table /
+the non-draining FIFO) so the 150 s trace is unchanged; Task 9 switches the live path onto the
+real board, deletes the stub and re-points DcsReplayTest. These tests therefore still pin the
+still-live stub, and stay green, until that switch.
 
 The C runs in tests/harness/hw_driver.c (its top comment lists the commands; `dcsreplay`
 replays the trace through the `ioasic:` ioctls at its recorded times). The replay test skips
@@ -197,15 +204,34 @@ class DcsTest(test_hw.HwTestCase):
                 self.stops(self.program() + b9 + out_words(word, 0xFF7F, 0x8000)
                            + write(SOUNDIN_W, 0), "acknowledged", f"0x{word:04X}",
                            f"ra 0x{CALLER_RA:08X}")
-                # a reset empties the queue: acknowledgements are known again
-                self.drive(self.program() + b9 + out_words(word, 0xFF7F, 0x8000)
-                           + board_reset(20000000))
+                # a reset empties the queue: acknowledgements are known again. After it the
+                # read shows the reset's own reply (0x000A), not the word that waited, and
+                # once it is acknowledged nothing is queued and bit 0x40 is clear
+                out, _ = self.drive(self.program() + b9 + out_words(word, 0xFF7F, 0x8000)
+                                    + board_reset(20000000) + ["dcs"] + read(SOUNDSTAT))
+                reset_reply, status = self.words(out)[-2:]
+                self.assertEqual(reset_reply, 0x000A)
+                self.assertEqual(out.all("dcs")[-1][0], "0")
+                self.assertEqual(status & 0x40, 0)
                 self.stops(self.program() + b9 + out_words(word, 0xFF7F, 0x7FFF), f"0x{word:04X}",
                            "0x7FFF", "program")
         for word in (0x00BB, 0x00B7, 0x0059):
             with self.subTest(word=hex(word), waiting=False):
                 self.stops(self.program() + out_words(word, 0xFF7F, 0x8000), f"0x{word:04X}",
                            "no word waiting")
+
+    def test_soundin_read_while_unseen_stops(self):
+        """A SOUNDIN read after one of the commands whose reply cannot be seen (0x00B9 sent
+        again, 0x00BB, 0x00B7, 0x0059) stops, naming it, even when the word that waits is a
+        measured one: which word the board then shows would rest on the replies being read
+        in order. Without such a command the waiting word is read (the version, 0x0223)."""
+        version = self.program() + out_words(0x55D4) + ["at 20000000"]
+        out, _ = self.drive(version + read(SOUNDIN))
+        self.assertEqual(self.words(out)[-1], 0x0223)
+        for word in (0x00B9, 0x00BB, 0x00B7, 0x0059):
+            with self.subTest(word=hex(word)):
+                self.stops(version + out_words(word, 0xFF7F, 0x8000) + read(SOUNDIN)[:1],
+                           "SOUNDIN", "read", f"0x{word:04X}", f"ra 0x{CALLER_RA:08X}")
 
     def test_soundctl_measured_values(self):
         """SOUNDCTL takes the values the game wrote in the trace (0x0000, 0x0001, 0x000F);

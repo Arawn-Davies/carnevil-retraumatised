@@ -6,19 +6,32 @@ stands in for the arcade board. Builds come in this order: macOS, then Linux (in
 then PlayStation 4 Linux, the machine the project exists for, where emulation is too slow for
 full speed.
 
-Status: early, but the game boots. Milestones M0 (extraction and analysis), M1 (the
-recompiler: all of `GAME.EXE` translated to C, checked against MAME) and M2 (the runtime:
-the game runs headless into its attract mode) are done; see the
+Status: **playable on macOS, with sound.** Milestones M0 (extraction and analysis), M1 (the
+recompiler: all of `GAME.EXE` translated to C, checked against MAME) and M2 (the runtime: the
+game runs headless into its attract mode) are done; see the
 [M0 report](docs/analysis/M0-report.md), the [M1 report](docs/analysis/M1-report.md) and the
-[M2 report](docs/analysis/M2-report.md). Nothing is playable yet: there is no picture, sound
-or input, and pictures are next. See `docs/superpowers/specs/` for the design and
-`docs/superpowers/plans/` for the plans.
+[M2 report](docs/analysis/M2-report.md). Since then:
+
+- **The picture (M3):** the Voodoo 1 is modelled (rasteriser, texture unit, frame buffer) and
+  shown in an SDL2 window paced at the arcade board's speed. Attract mode and gameplay render;
+  fed the Voodoo writes MAME recorded from attract mode, the port's Voodoo draws MAME's frames
+  byte for byte, all but six frames of the closing fade out of about 8,000.
+- **Input (M4):** coin and Start, the light gun on the mouse, or a DualShock 4 / other game
+  controller, with auto-fire, free play and an options menu.
+- **Sound (M5):** the DCS2 sound board itself (its ADSP-2115 DSP and SDRC, adapted from MAME)
+  runs the cabinet's own sound EPROM and the game's sound program: the game's sound self-test
+  passes (`DCS2: 0223`), and music, speech and effects play.
+- **Timing faithful where the game depends on it:** disk reads cost what the board's IDE drive
+  and the loader's cache cost, and a loading task sleeps while the rest of the game runs, as on
+  the board, so loading screens and their speech run their full length.
+
+The first level (Rickety Town) plays through. Known open problems: the audio is quieter than
+MAME's; the music can stop before Evil Marie, and the second level may not load. See
+`docs/superpowers/specs/` for the design and `docs/superpowers/plans/` for the plans.
 
 M2 put a runtime under the translated code: native stand-ins for the boot ROM's loader
-services, the hardware the game drives itself (including enough of the Voodoo to pass Glide's
-start-up checks), interrupts, and the game's own cooperative tasks. The program `carnevil`
-runs your `GAME.EXE` from your disk image, which it only reads, for 150 seconds of game time
-into attract mode, and its console output, file activity and task activity match MAME's.
+services, the hardware the game drives itself, interrupts, and the game's own cooperative
+tasks. The program `carnevil` runs your `GAME.EXE` from your disk image, which it only reads.
 
 ## BYOCHD: bring your own CHD
 
@@ -65,8 +78,38 @@ mkdir -p work/run
 make run DISK=work/carnevil.raw SECONDS=20 OVERLAY=work/run/carnevil.overlay NVRAM=work/run/carnevil.nvram
 ```
 
-It prints the game's console output and stops after 20 seconds of game time. No window, no
-sound, no input yet. See [getting started](docs/getting-started.md#7-build-and-run-the-game-headless).
+It prints the game's console output and stops after 20 seconds of game time. Add
+`--sound-rom sound102.u95` (the DCS boot EPROM from your MAME `carnevil` set) to run the real
+sound board, and `--wav out.wav` to record what it plays. See
+[getting started](docs/getting-started.md#7-build-and-run-the-game-headless).
+
+## Playing it in a window
+
+```
+make sdl               # build SDL2 as a static library, project-local (nothing is installed)
+make carnevil WINDOW=1 # the game and the runtime, linked against it
+$CARNEVIL_WORK/build/$(uname -s)-$(uname -m)/carnevil --disk work/carnevil.raw \
+    --sound-rom work/sound102.u95 \
+    --overlay work/run/carnevil.overlay --nvram work/run/carnevil.nvram --window --scale 3
+```
+
+The game runs in a window at the arcade board's speed, with sound. The picture is scaled by
+whole factors into a 4:3 rectangle, nearest-neighbour, centred on black.
+
+| | Mouse / keyboard | DualShock 4 / game controller |
+|---|---|---|
+| Aim | mouse | either stick |
+| Fire (hold for auto-fire) | left button | R2 or Cross |
+| Reload (shoot off-screen) | right button | L2 or Circle |
+| Insert coin (2 per credit) | 5 | Share |
+| Start | Enter or 1 | Options |
+| Options menu / pause | Esc | PS |
+
+The options menu (free play, auto-fire and its rate, crosshair, pad aim speed, full screen,
+quit) pauses the game. `--scale N`, `--fullscreen` and `--unpaced` adjust the window. `make sdl`
+downloads one pinned SDL2 release from libsdl.org and checks its SHA-256; without `WINDOW=1` the
+program has no SDL dependency and `--window` is one clean error. See
+[getting started](docs/getting-started.md#playing-it-in-a-window).
 
 ## Running the tests
 
@@ -83,16 +126,20 @@ The tests that compare with MAME also skip until you make their captures with th
 
 ## Documentation
 
-Start at [`docs/README.md`](docs/README.md): how it works, getting started, the tools, the arcade hardware, and the roadmap.
+Start at [`docs/README.md`](docs/README.md): how it works (and how static recompilation differs from emulating the board as MAME does), the source tree, getting started, the tools, the arcade hardware, and the roadmap.
 
 ## Layout
 
+The [source tree guide](docs/source-tree.md) has the detail and diagrams.
+
+
 - `carnevil_tools/`: disk image, EXE, MIPS IV decoding and analysis tools, and the recompiler
 - `runtime/`: the contract header the generated C uses, the reference interpreter, the stub
-  runtimes, and the runtime and program `carnevil`
+  runtimes, and the runtime and program `carnevil`: the loader's services, the Voodoo, the DCS
+  sound board, the disk, and the SDL window, input and audio
   ([analysis/runtime.md](docs/analysis/runtime.md))
 - `config/`: the function list and boot state the recompiler and the runtime read
-- `tools/mame/`: the MAME scripts behind the checks
+- `tools/mame/`: the MAME scripts behind the checks; `tools/fetch_sdl.py` for `make sdl`
 - `tests/`: unit tests on synthetic fixtures, plus checks against your own game files
 - `docs/analysis/`: what has been learned about the formats and the binary (addresses, counts,
   layouts; no code listings)
@@ -105,6 +152,9 @@ Start at [`docs/README.md`](docs/README.md): how it works, getting started, the 
 - MAME's `seattle` driver is the hardware reference. The runtime's Voodoo model follows the
   rules of MAME's BSD-licensed Voodoo and GT64010 sources, with the code written fresh (see
   `docs/analysis/hardware-usage.md`, "The Voodoo model").
+- The DCS sound board's ADSP-2115 core, SDRC and host interface are adapted from MAME's
+  BSD-3-licensed `adsp2100` and `dcs` sources (copyright Aaron Giles), and the sound FIFO
+  follows its `midwayic` I/O ASIC; the adapted files keep MAME's licence and attribution.
 - The shape of the recompiler's output follows [N64Recomp](https://github.com/N64Recomp/N64Recomp).
 
 ## Licence

@@ -9,6 +9,7 @@ with every emitted function registered by address (the entry also by name), one 
 registered. The image is loaded into RAM in both modes.
 """
 import dataclasses
+import hashlib
 import io
 import os
 import random
@@ -109,6 +110,15 @@ def _switch_registration(host_switches):
             f"{lines}}}\n\n")
 
 
+def _block_registration(image, analysis):
+    """C registering every basic block's cost with the harness's rt_block_cost (Task 4), so the
+    interpreter charges each block the same cost the generated code's RT_COST does."""
+    lines = "".join(f"    harness_register_block(0x{a:08X}u, {n}u);\n"
+                    for a, n in recomp.all_blocks(image, analysis))
+    return ("static void __attribute__((constructor)) register_blocks(void)\n{\n"
+            f"{lines}}}\n\n")
+
+
 class Program:
     """An analysed, emitted and built image."""
 
@@ -123,6 +133,7 @@ class Program:
         self.c = {f.addr: recomp.function_c(self.image, self.analysis, f) for f in self.fns}
         source = "".join(self.c[f.addr] + "\n" for f in self.fns)
         source += _switch_registration(self.analysis.host_switches)
+        source += _block_registration(self.image, self.analysis)
         entry = recomp.c_name(CODE)
         in_interp = [f for f in self.fns if f.sources == {"stub"} or f.addr in native]
         self.recomp_exe = charness.build(
@@ -135,8 +146,11 @@ class Program:
 
     def cases(self, name, setup, n=RANDOM_STATES, slice=None):
         """n seeded random before-states, each changed by setup(state, rng, i). slice: the
-        cpu_t.slice a case starts with and the harness's rt_tick reloads (1: every check
-        point ticks); by default large enough that no case reaches 0."""
+        cycles the harness's rt_tick reloads the slice with; the slice starts at 0 so the first
+        check point ticks, and with reload 1 every check point ticks (each block's RT_COST
+        charges at least one cycle, so the slice is 0 or below by the next check). By default
+        the slice is large enough that no case reaches a tick (Task 4: RT_CHECK no longer counts
+        time, RT_COST does)."""
         rng = random.Random(f"recomp.{name}")
         out = []
         for i in range(n):
@@ -144,7 +158,7 @@ class Program:
             setup(s, rng, i)
             case = vectors.Case(f"{name}.{i}", self.words, s)
             if slice is not None:
-                case.slice = (slice, slice)
+                case.slice = (0, slice)
             out.append(case)
         return out
 
@@ -213,6 +227,31 @@ class StaticTest(unittest.TestCase):
                           for f in sorted(analysis.functions, key=lambda f: f.addr)])
         self.assertEqual(texts[0], texts[1])
         self.assertEqual(len(texts[0]), 2)
+
+    def test_block_cost_emitted(self):
+        """RT_COST(c, n) is the first statement of every basic block, n its instruction count
+        with its delay slot counted once (Task 4). A function of two blocks, 3 and 5
+        instructions, emits RT_COST(c, 3) and RT_COST(c, 5): the bne's block is 3 (addiu, bne,
+        its slot once) and the jr ra's block 5 (three addiu, jr ra, its slot once)."""
+        p = Asm()
+        p(A("addiu", rt=T0, rs=T0, imm=1))
+        p.b("bne", "mid", rs=A0, rt=A1)  # target is also the fall-through: one successor block
+        p(0)                             # the bne's delay slot, counted in the first block
+        p.label("mid")
+        p(A("addiu", rt=T1, rs=T1, imm=1))
+        p(A("addiu", rt=T2, rs=T2, imm=1))
+        p(A("addiu", rt=T3, rs=T3, imm=1))
+        p(JR_RA, 0)                      # jr ra and its slot, counted in the second block
+        image = image_of(p.words())
+        analysis = functions.analyse(image, CODE)
+        fn = analysis.functions[0]
+        self.assertEqual(functions.basic_blocks(image, analysis, fn),
+                         [(CODE, 3), (p.labels["mid"], 5)])
+        text = recomp.function_c(image, analysis, fn)
+        self.assertEqual(re.findall(r"RT_COST\(c, (\d+)\)", text), ["3", "5"])
+        # each is the first statement of its block: after the entry's RT_CHECK, after the label
+        self.assertRegex(text, r"RT_CHECK\(ram, c, 0x80100000u\);\n\s*RT_COST\(c, 3\);")
+        self.assertRegex(text, re.escape(recomp._label(p.labels["mid"])) + r":;\n\s*RT_COST\(c, 5\);")
 
     def test_trace_pc_stores_the_guest_pc(self):
         """With trace_pc, c->pc is set to the instruction's address before each load, store
@@ -627,11 +666,35 @@ class FunctionTest(RecompTestCase):
         p.label("end")
         p(JR_RA, 0)
         prog = Program(p)
-        self.assertIn("rt_break(ram, c, 0x80100004u, 0x00001C00u);", prog.c[CODE])
+        self.assertIn("rt_break(ram, c, 0x80100004u, 0x00001C00u, 0);", prog.c[CODE])
+        # in the bne's slot: the bne's address, with the delay-slot flag set
+        self.assertIn("rt_break(ram, c, 0x8010000Cu, 0x00000005u, 1);", prog.c[CODE])
         got = self.assertSameAsInterpreter(prog, prog.cases("break", lambda s, rng, i: None))
         for state in got:
-            self.assertEqual(state.calls, [("break", CODE + 4, 0x1C00), ("break", CODE + 16, 5)])
+            self.assertEqual(state.calls, [("break", CODE + 4, 0x1C00, 0),
+                                           ("break", CODE + 12, 5, 1)])
             self.assertEqual((state.r[T0], state.r[T1]), (1, 1))
+
+    def test_divide_in_a_delay_slot_stores_the_branch(self):
+        """An FP divide in a delay slot stores the branch's address in c->pc and passes the
+        delay-slot flag to the divide seam; the copy of the slot emitted under its own label
+        (a branch target, reached not as a slot) stores the divide's own address, flag
+        clear."""
+        p = Asm()
+        p.b("beq", "slot", rs=A0, rt=0)
+        p(0)
+        p.b("bne", "end", rs=A1, rt=0)
+        p.label("slot")
+        p(A("div.s", fd=0, fs=2, ft=4))  # the bne's slot, and the beq's target
+        p.label("end")
+        p(JR_RA, A("div.d", fd=0, fs=2, ft=4))
+        image = image_of(p.words())
+        analysis = functions.analyse(image, CODE)
+        text = recomp.function_c(image, analysis, analysis.functions[0])
+        self.assertEqual(re.findall(r"c->pc = 0x([0-9A-F]{8})u;", text),
+                         ["%08X" % a for a in (CODE + 8, CODE + 12, CODE + 16)])
+        self.assertEqual(re.findall(r"rc_div_[sd]\(c, rc_f[sd]\(c, 2\), rc_f[sd]\(c, 4\), "
+                                    r"([01])\)", text), ["1", "0", "1"])
 
     def test_rt_check_at_entry_and_back_edge(self):
         p = Asm()
@@ -798,8 +861,10 @@ class FunctionTest(RecompTestCase):
         # the resume's addr + 8 is reached code of `s`
         self.assertIn(L["resume"] + 8, functions.reached_words(prog.analysis)[L["s"]])
         sp_slot = f"c->r[{SP}] = c->r[{SP}] + 0x{-16 & _M32:08X}u;"
+        # the resume continues at addr + 8, a new basic block, so its RT_COST follows (Task 4)
         self.assertRegex(prog.c[L["s"]], re.escape(sp_slot) + r"\n\s*rt_host_switch\(ram, c, "
-                         r"RT_SWITCH_RESUME\);\n\s*c->r\[9\] = 0u \| 0x00000006u;")
+                         r"RT_SWITCH_RESUME\);\n\s*RT_COST\(c, \d+\);\n\s*c->r\[9\] = 0u \| "
+                         r"0x00000006u;")
         for label, kind, imm in (("y", "YIELD", -32), ("x", "EXIT", -48)):
             slot = f"c->r[{SP}] = c->r[{SP}] + 0x{imm & _M32:08X}u;"
             self.assertRegex(prog.c[L[label]], re.escape(slot) + r"\n\s*rt_host_switch\(ram, c, "
@@ -998,9 +1063,11 @@ class RecompileTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.tmp), ["gen"])  # the working folder is gone
         with open(os.path.join(out, "manifest.toml"), "rb") as f:
             data = tomllib.load(f)
-        self.assertEqual(data, {"format": 1, "exe_sha256": "", "functions": 3, "files": 1,
+        self.assertEqual(data, {"format": recomp.MANIFEST_FORMAT, "exe_sha256": "",
+                                "functions_sha256": "", "functions": 3, "files": 1,
                                 "stubs": 0, "interpreted": 2, "jump_tables": 1,
                                 "unresolved_jr": 0})
+        self.assertEqual(recomp.MANIFEST_FORMAT, 3)
         self.assertEqual(dataclasses.asdict(manifest), data)
         # a complete output is replaced; anything else is refused and left alone
         with open(os.path.join(out, "stale.c"), "w") as f:
@@ -1315,6 +1382,70 @@ class LinkTest(unittest.TestCase):
         self.make = _make()
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_stale_generated_detected(self):
+        """`make carnevil` refuses a generated folder whose manifest names another recompiler
+        format or another functions file (its SHA-256) than FUNCTIONS, saying to run `make
+        recomp`, before compiling anything (M2 review M8); the folder `recompile` writes
+        with the functions file's hash passes the check."""
+        p = Asm()
+        p(JR_RA, 0)
+        image = image_of(p.words())
+        analysis = functions.analyse(image, CODE)
+        toml = os.path.join(self.tmp, "f.functions.toml")
+        functions.write_toml(analysis, toml)
+        with open(toml, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        gen, build = os.path.join(self.tmp, "gen"), os.path.join(self.tmp, "build")
+        recomp.recompile(image, analysis, gen, functions_sha256=digest)
+        manifest = os.path.join(gen, "manifest.toml")
+        with open(manifest, encoding="utf-8") as f:
+            good = f.read()
+        self.assertIn(f'functions_sha256 = "{digest}"', good)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(["checkgenerated", gen, "--functions", toml]), 0)
+        self.assertEqual(err.getvalue(), "")
+        other = "0" * 64
+        stale = [(good.replace(f"format = {recomp.MANIFEST_FORMAT}\n", "format = 1\n"),
+                  ["format 1", f"format {recomp.MANIFEST_FORMAT}"]),
+                 (good.replace(digest, other), [other, digest, toml]),
+                 (good.replace(f'functions_sha256 = "{digest}"\n', ""), [toml])]
+        for text, needles in stale:
+            with self.subTest(needles=needles):
+                self.assertNotEqual(text, good)
+                with open(manifest, "w", encoding="utf-8") as f:
+                    f.write(text)
+                res = subprocess.run([self.make, "-C", charness.REPO, "carnevil",
+                                      f"GENERATED={gen}", f"BUILD={build}",
+                                      f"FUNCTIONS={toml}"], capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("run make recomp", res.stderr)
+                for needle in needles:
+                    self.assertIn(needle, res.stderr)
+                self.assertFalse(os.path.exists(build))
+
+    def test_check_generated_file_errors(self):
+        """`checkgenerated` says to run `make recomp` for a manifest that cannot be read,
+        which a recompile writes again, and not for a functions file that cannot be read,
+        which it cannot fix: that error is reported as it is, naming the file."""
+        image = image_of([JR_RA, 0])
+        analysis = functions.analyse(image, CODE)
+        toml = os.path.join(self.tmp, "f.functions.toml")
+        functions.write_toml(analysis, toml)
+        empty, gen = os.path.join(self.tmp, "empty"), os.path.join(self.tmp, "gen")
+        os.mkdir(empty)
+        recomp.recompile(image, analysis, gen, functions_sha256="0" * 64)
+        missing = os.path.join(self.tmp, "missing.functions.toml")
+        cases = [(empty, toml, True, os.path.join(empty, "manifest.toml")),
+                 (gen, missing, False, missing)]
+        for out, functions_path, says_recomp, names in cases:
+            with self.subTest(out=out, functions=functions_path):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(cli.main(["checkgenerated", out, "--functions",
+                                               functions_path]), 1)
+                self.assertIn(names, err.getvalue())
+                self.assertEqual("run make recomp" in err.getvalue(), says_recomp,
+                                 err.getvalue())
 
     def test_synthetic_image_links_and_runs(self):
         block = CODE + 0x400

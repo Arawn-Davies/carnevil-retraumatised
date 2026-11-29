@@ -613,6 +613,29 @@ class TasksTest(unittest.TestCase):
         self.check_record_reuse(exe)
         self.check_guest_scheduler(TSAN)
 
+    def test_window_under_thread_sanitizer(self):
+        """The --window thread model (Task 9), under -fsanitize=thread: the machine runs on its
+        own thread and hands each frame to the main thread's ui_loop across a lock, while the
+        main thread's quit reaches the machine through an atomic flag. carnevil built WINDOW=1
+        with the thread sanitizer runs a short windowed run (frames flowing) under the dummy
+        video driver with no ThreadSanitizer report and exit 0. Skipped without the sanitizer,
+        the game data or SDL2 (tests/test_window.py builds the program and skips as needed)."""
+        why = tsan_available()
+        if why:
+            self.skipTest(why)
+        from tests import test_window
+        from tests.gamedata import work_path
+        exe = test_window.window_program_sanitized("-fsanitize=thread")
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        env = dict(os.environ, SDL_VIDEODRIVER="dummy")
+        res = subprocess.run([exe, "--disk", raw, "--overlay", os.path.join(d, "ov"), "--nvram",
+                              os.path.join(d, "nv"), "--window", "--unpaced", "--seconds", "3",
+                              "--quiet"], capture_output=True, text=True, timeout=1200, env=env)
+        self.assertNotIn("ThreadSanitizer", res.stderr, res.stderr[-4000:])
+        self.assertEqual(res.returncode, 0, res.stderr[-4000:])
+
 
 if __name__ == "__main__":
     unittest.main()

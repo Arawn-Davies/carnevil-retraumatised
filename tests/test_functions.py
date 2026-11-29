@@ -5,6 +5,7 @@ import struct
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from carnevil_tools import cli, exe, functions, mips
 from tests.gamedata import requires_file, work_path
@@ -741,6 +742,23 @@ class Cli(unittest.TestCase):
             open(manual, "w").close()
             self.assertEqual(cli.default_manual(out), manual)
             self.assertIsNone(cli.default_manual(os.path.join(tmp, "other.toml")))
+
+    def test_cli_reports_output_path(self):
+        # The functions command's last line names the file it wrote (M2 re-check: it
+        # printed the list of jumps out in its place). A one-function EXE of another
+        # revision, so the hash check is lifted for it.
+        words = [enc_r(0, RA, 0, 0, 0, 8), 0]  # jr ra; nop
+        body = struct.pack("<I", BASE) + struct.pack("<2I", *words)
+        load = exe.load_exe
+        with tempfile.TemporaryDirectory() as tmp:
+            path, out = os.path.join(tmp, "GAME.EXE"), os.path.join(tmp, "f.toml")
+            with open(path, "wb") as f:
+                f.write(struct.pack("<I", exe.posix_cksum(body)) + body)
+            with mock.patch.object(exe, "load_exe", lambda p: load(p, expect_sha256=None)), \
+                    redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(cli.main(["functions", path, "-o", out]), 0)
+            self.assertTrue(os.path.isfile(out))
+        self.assertEqual(printed.getvalue().splitlines()[-1], f"wrote {out}")
 
     def test_missing_manual_is_an_error(self):
         err = io.StringIO()

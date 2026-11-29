@@ -80,6 +80,9 @@ struct fs_stat {
 int fs_find(const char *name, struct fs_stat *st);       /* 0, or -1 when absent */
 int fs_open(const char *name, int mode);                 /* handle, or -1 */
 int fs_read(int h, void *buf, uint32_t n);
+/* fs_take_cache_misses: the loader sector-cache line misses (128 KB IDE reads) since the last
+ * call, for the read slot's timing (fs.c, slots.c). */
+uint32_t fs_take_cache_misses(void);
 int fs_write(int h, const void *buf, uint32_t n);
 long fs_seek_words(int h, long off_bytes, int whence);
 int fs_close(int h);

@@ -1,0 +1,283 @@
+"""The window and real-time pacing (Task 9): runtime/ui/ (ui.h, window.c, window_none.c),
+runtime/main/pace.c, tools/fetch_sdl.py and `make carnevil WINDOW=1`.
+
+Three groups, by what each needs:
+
+- SdlIsolationTest: a source scan, no build. No file outside runtime/ui/ includes an SDL header
+  (test_no_sdl_outside_ui): the rest of the program knows the window only through ui.h.
+- WindowMissingTest: a synthetic GAME.EXE built WITHOUT WINDOW=1 (needs `cc` and `make`, no game
+  data). Given --window it refuses in one line naming the build that gives a window, exit 2,
+  before any run file.
+- WindowSdlTest: carnevil built WITH WINDOW=1 (needs the game data, `cc`, `make`, and SDL2 built
+  by `make sdl`), driven under SDL_VIDEODRIVER=dummy so no real window opens. It checks a window
+  run's trace against a headless one, the quit path, and the refusal when SDL cannot start.
+
+The SDL2 build and the GAME.EXE recompile are slow, so each is done once into a cache
+(CARNEVIL_WINDOW_BUILD, else a temp dir) and the WINDOW=1 program is built there. `make sdl`
+needs to fetch SDL2 (tools/fetch_sdl.py); where it cannot, the SDL tests skip.
+"""
+import dataclasses
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+from tests import charness
+from tests import test_boot
+from tests.gamedata import requires_file, work_path
+
+REPO = charness.REPO
+FUNCTIONS = os.path.join(REPO, "config", "game.functions.toml")
+# a persistent cache for the (slow) SDL2 build, the recompile and the WINDOW=1 program
+WIN_CACHE = os.environ.get("CARNEVIL_WINDOW_BUILD") or \
+    os.path.join(tempfile.gettempdir(), "carnevil-window")
+DUMMY = dict(os.environ, SDL_VIDEODRIVER="dummy")  # no real window opens
+BOGUS_DRIVER = "carnevil_no_such_driver"           # an SDL driver that cannot start
+
+
+def _make():
+    make = shutil.which("make") or shutil.which("gmake")
+    if make is None:
+        raise unittest.SkipTest("no make on PATH")
+    return make
+
+
+def ensure_sdl():
+    """Build SDL2 into WIN_CACHE/sdl once (make sdl); the sdl2-config path, or skip when SDL2
+    cannot be fetched or built (no network, no compiler)."""
+    cfg = os.path.join(WIN_CACHE, "sdl", "bin", "sdl2-config")
+    if os.path.exists(cfg):
+        return cfg
+    if os.environ.get("CARNEVIL_WINDOW_NO_SDL"):
+        raise unittest.SkipTest("SDL2 not built (CARNEVIL_WINDOW_NO_SDL set): the window tests "
+                                "that need SDL2 skip")
+    charness._cc()
+    res = subprocess.run([_make(), "-C", REPO, "sdl", f"BUILD={WIN_CACHE}"],
+                         capture_output=True, text=True, timeout=1800)
+    if res.returncode != 0:
+        raise unittest.SkipTest("make sdl could not build SDL2 (no network for fetch_sdl, or a "
+                                "build failure):\n" + res.stderr[-2000:])
+    return cfg
+
+
+_GEN = {}
+
+
+def generated():
+    """Recompile GAME.EXE once into WIN_CACHE/generated; skips without the game data or `cc`."""
+    if "dir" in _GEN:
+        return _GEN["dir"]
+    from carnevil_tools import exe, functions, recomp
+    for rel in (("part0_files", "GAME.EXE"), ("carnevil.raw",)):
+        if work_path(*rel) is None:
+            raise unittest.SkipTest("game data not found: " + "/".join(rel))
+    charness._cc()
+    # a dir of its own (not WIN_CACHE/generated, where the build writes the generated objects)
+    gen = os.path.join(WIN_CACHE, "gen")
+    if not os.path.exists(os.path.join(gen, "manifest.toml")):
+        recomp.recompile(exe.load_exe(work_path("part0_files", "GAME.EXE")),
+                         functions.read_toml(FUNCTIONS), gen,
+                         functions_sha256=recomp.file_sha256(FUNCTIONS))
+    _GEN["dir"] = gen
+    return gen
+
+
+_WIN = {}
+
+
+def window_program():
+    """carnevil built WITH WINDOW=1 into WIN_CACHE (SDL2 linked); skips without SDL/game data."""
+    if "exe" in _WIN:
+        return _WIN["exe"]
+    ensure_sdl()
+    gen = generated()
+    res = subprocess.run([_make(), "-C", REPO, "carnevil", "WINDOW=1", f"GENERATED={gen}",
+                          f"BUILD={WIN_CACHE}", f"FUNCTIONS={FUNCTIONS}"],
+                         capture_output=True, text=True, timeout=1800)
+    if res.returncode != 0:
+        raise AssertionError("make carnevil WINDOW=1 failed:\n"
+                             + res.stdout[-3000:] + res.stderr[-3000:])
+    _WIN["exe"] = os.path.join(WIN_CACHE, "carnevil")
+    return _WIN["exe"]
+
+
+def window_program_sanitized(sanitize):
+    """carnevil built WITH WINDOW=1 and an extra compiler flag (e.g. "-fsanitize=thread"), into a
+    build dir of its own that reuses (symlinks) the SDL2 ensure_sdl built. Returns the binary
+    path; skips without SDL/game data. For the thread-sanitizer windowed case (test_tasks)."""
+    if sanitize in _WIN:
+        return _WIN[sanitize]
+    ensure_sdl()
+    gen = generated()
+    tag = re.sub(r"[^a-z0-9]+", "", sanitize.lower())
+    build = WIN_CACHE + "-san-" + tag
+    os.makedirs(build, exist_ok=True)
+    link = os.path.join(build, "sdl")
+    if not os.path.lexists(link):
+        os.symlink(os.path.join(WIN_CACHE, "sdl"), link)  # the sdl2-config holds absolute paths
+    res = subprocess.run([_make(), "-C", REPO, "carnevil", "WINDOW=1", f"GENERATED={gen}",
+                          f"BUILD={build}", f"FUNCTIONS={FUNCTIONS}", f"CC=cc {sanitize}"],
+                         capture_output=True, text=True, timeout=3600)
+    if res.returncode != 0:
+        raise AssertionError("make carnevil WINDOW=1 (%s) failed:\n" % sanitize
+                             + res.stdout[-3000:] + res.stderr[-3000:])
+    _WIN[sanitize] = os.path.join(build, "carnevil")
+    return _WIN[sanitize]
+
+
+_SYN = {}
+
+
+def synthetic_nowindow():
+    """A carnevil built WITHOUT WINDOW=1 on a synthetic GAME.EXE and disk (no game data), as
+    test_boot's MainTest; (program, raw image). Skips without `cc`/`make`."""
+    if "exe" in _SYN:
+        return _SYN["exe"], _SYN["raw"]
+    from carnevil_tools import functions, recomp
+    charness._cc()
+    d = tempfile.mkdtemp()
+    _SYN["dir"] = d
+    folder = os.path.join(d, "main")
+    os.makedirs(os.path.join(folder, "disk"))
+    image = test_boot.synthetic_exe(os.path.join(folder, "GAME.EXE"))
+    analysis = functions.analyse(image, test_boot.ENTRY, (),
+                                 [(test_boot.STUB, test_boot.STUB_END)])
+    analysis = dataclasses.replace(analysis, exe_sha256=image.sha256)
+    toml = os.path.join(folder, "f.functions.toml")
+    gen = os.path.join(folder, "generated")
+    functions.write_toml(analysis, toml)
+    recomp.recompile(image, analysis, gen, functions_sha256=recomp.file_sha256(toml))
+    prog = test_boot.build(gen, os.path.join(folder, "build"), functions_path=toml)
+    raw = test_boot.synthetic_disk(os.path.join(folder, "disk", "carnevil.raw"),
+                                   os.path.join(folder, "GAME.EXE"))
+    _SYN["exe"], _SYN["raw"] = prog, raw
+    return prog, raw
+
+
+def tearDownModule():
+    if "dir" in _SYN:
+        shutil.rmtree(_SYN["dir"], ignore_errors=True)
+        _SYN.clear()
+
+
+class SdlIsolationTest(unittest.TestCase):
+    def test_no_sdl_outside_ui(self):
+        """No source file outside runtime/ui/ includes an SDL header: the window is reached only
+        through ui.h, so a build without WINDOW=1 has no SDL dependency at all."""
+        ui_dir = os.path.abspath(os.path.join(REPO, "runtime", "ui"))
+        offenders = []
+        for base in ("runtime", "tests", "tools", "carnevil_tools"):
+            for dirpath, dirnames, filenames in os.walk(os.path.join(REPO, base)):
+                dirnames.sort()
+                if os.path.abspath(dirpath).startswith(ui_dir):
+                    continue
+                for name in sorted(filenames):
+                    if not name.endswith((".c", ".h")):
+                        continue
+                    path = os.path.join(dirpath, name)
+                    with open(path, encoding="latin-1") as f:
+                        text = f.read()
+                    for m in re.finditer(r'#\s*include\s*[<"]([^>"]+)[>"]', text):
+                        if re.search(r'(^|/)SDL', m.group(1)):
+                            offenders.append((os.path.relpath(path, REPO), m.group(1)))
+        self.assertEqual(offenders, [], f"SDL headers included outside runtime/ui/: {offenders}")
+
+
+class WindowMissingTest(unittest.TestCase):
+    """A program built without WINDOW=1 (Review Focus 2); no game data, needs cc and make."""
+
+    def test_window_missing(self):
+        prog, raw = synthetic_nowindow()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        res = subprocess.run([prog, "--disk", raw, "--overlay", os.path.join(tmp, "ov"),
+                              "--nvram", os.path.join(tmp, "nv"), "--window", "--seconds", "1",
+                              "--quiet"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertEqual(len(res.stderr.splitlines()), 1, res.stderr)
+        self.assertIn("make carnevil WINDOW=1", res.stderr)
+        # no run file was created (the refusal is before any file, at ui_open)
+        self.assertEqual(os.listdir(tmp), [])
+
+
+@requires_file("part0_files", "GAME.EXE")
+@requires_file("carnevil.raw")
+class WindowSdlTest(unittest.TestCase):
+    """carnevil built WITH WINDOW=1, driven under the dummy video driver (no real window)."""
+
+    def test_window_same_trace(self):
+        """A 20 s --window --unpaced run writes the same trace bytes as a 20 s headless run: the
+        window's frame read-out and its thread change nothing the guest does or the trace holds
+        (the trace times count the CPU's work, not host time)."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        a, b = os.path.join(d, "a"), os.path.join(d, "b")
+        os.makedirs(a)
+        os.makedirs(b)
+        base = ["--disk", raw, "--seconds", "20", "--quiet"]
+        r1 = subprocess.run([exe, *base, "--overlay", a + "/ov", "--nvram", a + "/nv",
+                             "--trace", a + "/t"], capture_output=True, text=True, timeout=1200)
+        self.assertEqual(r1.returncode, 0, r1.stderr[-2000:])
+        r2 = subprocess.run([exe, *base, "--window", "--unpaced", "--overlay", b + "/ov",
+                             "--nvram", b + "/nv", "--trace", b + "/t"], capture_output=True,
+                            text=True, timeout=1200, env=DUMMY)
+        self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
+        with open(a + "/t", "rb") as f:
+            trace_headless = f.read()
+        with open(b + "/t", "rb") as f:
+            trace_window = f.read()
+        self.assertEqual(trace_headless, trace_window)
+
+    def test_window_quit(self):
+        """A quit (here SIGINT, which a windowed run takes as a quit) injected while the run is
+        pacing ends it within 1 s with exit 0, the NVRAM saved and the trace closed (Review
+        Focus 1)."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        proc = subprocess.Popen([exe, "--disk", raw, "--overlay", d + "/ov", "--nvram",
+                                 d + "/nv", "--trace", d + "/t", "--window", "--quiet"],
+                                env=DUMMY, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            time.sleep(3)  # the run reaches attract and is pacing (sleeping between frames)
+            self.assertIsNone(proc.poll(), "the run ended before the quit")
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+            _out, err = proc.communicate(timeout=30)
+            dt = time.monotonic() - t0
+        except BaseException:
+            proc.kill()
+            proc.communicate()
+            raise
+        self.assertEqual(proc.returncode, 0, err[-2000:])
+        self.assertLess(dt, 1.0, f"ended {dt:.3f} s after the quit, not within 1 s")
+        self.assertEqual(os.path.getsize(d + "/nv"), 0x8000)  # the CMOS was saved
+        trace = test_boot.Trace(d + "/t")
+        self.assertEqual(trace.end, "window closed")          # the trace was closed cleanly
+        self.assertIn("vblank", trace.counts)                 # with its end-of-run totals
+
+    def test_window_no_display(self):
+        """A --window run whose SDL video driver cannot start refuses in one line and exits 2,
+        before any run file is created."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        env = dict(os.environ, SDL_VIDEODRIVER=BOGUS_DRIVER)
+        res = subprocess.run([exe, "--disk", raw, "--overlay", d + "/ov", "--nvram", d + "/nv",
+                              "--trace", d + "/t", "--window", "--seconds", "1", "--quiet"],
+                             capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertEqual(len(res.stderr.splitlines()), 1, res.stderr)
+        self.assertEqual(os.listdir(d), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

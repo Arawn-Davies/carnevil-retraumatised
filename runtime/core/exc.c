@@ -4,7 +4,10 @@
  * docs/analysis/loader-services.md section 6 ("Exceptions other than interrupts", "`break`
  * codes") is the reference. Generated code can only go on after the instruction that raised
  * an exception, so a handler must leave the resume pc (frame + 0x110) at that instruction's
- * pc + 4; any other resume pc stops, naming it, rather than being guessed at.
+ * pc + 4; any other resume pc stops, naming it, rather than being guessed at. An exception in
+ * a branch's delay slot is raised with EPC = the branch and Cause bit 31 (BD), as on the
+ * R5000; generated code cannot follow any return from one, so every return stops, naming the
+ * branch, the slot and the resume pc (docs/analysis/runtime.md, "The resume pc").
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -31,6 +34,9 @@ static _Noreturn void finish(int status)
     if (!machine.stopping) { /* a stop after the at-stop functions does not run them again */
         machine.stopping = 1;
         for (volatile int i = 0; i < machine.n_at_stop; i++) {
+            /* a stop inside the stop hook left it for good (back here, or into finish from
+             * the hook itself): the hook is not running, so the next stop calls it again */
+            in_stop_hook = 0;
             in_at_stop = 1;
             if (setjmp(at_stop_return) == 0)
                 machine.at_stop[i]();
@@ -62,6 +68,26 @@ _Noreturn void rt_stop(int status, const char *fmt, ...)
     if (in_at_stop)
         longjmp(at_stop_return, 1);
     finish(status);
+}
+
+_Noreturn void rt_stopv(const char *before, const char *after, const char *fmt, va_list ap)
+{
+    char message[RT_STOP_MESSAGE_MAX];
+    size_t n = (size_t)snprintf(message, sizeof message, "%s", before ? before : "");
+    if (n < sizeof message) {
+        int k = vsnprintf(message + n, sizeof message - n, fmt, ap);
+        n += k > 0 ? (size_t)k : 0;
+    }
+    if (n < sizeof message)
+        snprintf(message + n, sizeof message - n, "%s", after ? after : "");
+    rt_stop(RT_STOP_STATUS, "%s", message);
+}
+
+_Noreturn void rt_stopf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    rt_stopv(NULL, NULL, fmt, ap);
 }
 
 _Noreturn void rt_exit(int status)
@@ -119,12 +145,43 @@ void rt_at_stop(void (*fn)(void))
 
 /* --- exceptions other than interrupts --------------------------------------------------- */
 
-/* What an FP trap's stop messages say about the pc they name (see rt_fp_trap). */
-#define FP_PC_NOTE " (the dividing instruction)"
-
-/* After exc_raise for what (a description) at epc: returns when the resume pc is epc + 4. */
-static void resume_next(const char *what, uint32_t epc, const char *pc_note, uint32_t resume)
+/* What a trap's stop messages say about the pc they name, epc: for a trap in a delay slot
+ * (slot set) that it is the branch's and where the slot is; otherwise, for an FP trap (fp
+ * set), that it is the dividing instruction's. Written to buf (PC_NOTE_MAX bytes). */
+#define PC_NOTE_MAX 96
+static const char *pc_note(char *buf, int fp, uint32_t epc, int slot)
 {
+    const char *insn = fp ? "dividing instruction" : "break";
+    if (slot)
+        snprintf(buf, PC_NOTE_MAX, " (the branch; the %s is in its delay slot at 0x%08X)",
+                 insn, (unsigned)(epc + 4));
+    else if (fp)
+        snprintf(buf, PC_NOTE_MAX, " (the %s)", insn);
+    else
+        buf[0] = '\0';
+    return buf;
+}
+
+/* After exc_raise for what (a description) at epc: returns when the resume pc is epc + 4 and
+ * the exception was not in a delay slot (slot clear). In a delay slot epc is the branch's
+ * address, and generated code, which decided the branch before the slot ran, can follow no
+ * resume pc: the branch (both would run again), the slot (the board would run it, then the
+ * instruction after it, as if the branch were not taken), the instruction after the slot or
+ * the branch's target (the handler emulated the branch, or skipped it; the runtime is not
+ * told which the branch decided). Each stops, naming the pcs. */
+static void resume_next(const char *what, uint32_t epc, const char *pc_note, uint32_t resume,
+                        int slot)
+{
+    if (slot) {
+        if (resume == epc)
+            rt_stop(RT_STOP_STATUS, "%s at pc 0x%08X%s: the handler left the resume pc at the "
+                    "branch, so the branch and its delay slot would run again", what,
+                    (unsigned)epc, pc_note);
+        rt_stop(RT_STOP_STATUS, "%s at pc 0x%08X%s: the handler moved the resume pc to 0x%08X; "
+                "after an exception in a delay slot the runtime cannot resume, since the "
+                "branch was decided before its slot ran", what, (unsigned)epc, pc_note,
+                (unsigned)resume);
+    }
     if (resume == epc + 4)
         return;
     if (resume == epc)
@@ -158,12 +215,14 @@ void exc_other(uint8_t *ram, cpu_t *c, int code, uint32_t cause, uint32_t epc)
          * to its FPU handler with a0 = frame (return ignored), then cleared in the saved
          * FCSR. Without a handler the board prints FPCSR and goes to its debug entry. */
         uint32_t pending = frame_r32(ram, 0x31C);
+        char note[PC_NOTE_MAX];
         for (int b = 12; b <= 17; b++) {
             if (!(pending & 1u << b))
                 continue;
             if (!machine.fpe_fn[b - 12])
                 rt_stop(RT_STOP_STATUS, "floating-point exception: FCSR cause bit 0x%X at pc "
-                        "0x%08X" FP_PC_NOTE " has no FPU handler", 1u << b, (unsigned)epc);
+                        "0x%08X%s has no FPU handler", 1u << b, (unsigned)epc,
+                        pc_note(note, 1, epc, (cause & CAUSE_BD) != 0));
             c->r[4] = EXC_FRAME;
             exc_call(ram, c, machine.fpe_fn[b - 12]);
             frame_w32(ram, 0x31C, frame_r32(ram, 0x31C) & ~(1u << b));
@@ -176,14 +235,17 @@ void exc_other(uint8_t *ram, cpu_t *c, int code, uint32_t cause, uint32_t epc)
 }
 
 /* rt_break (recomp.h): the codes of the loader's break table 0x80004684 that the game uses.
- * A break is an exception, so one inside a handler stops as any other does. */
-void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code)
+ * A break is an exception, so one inside a handler stops as any other does. pc is the EPC:
+ * the branch's address for a break in a delay slot (in_delay_slot set). */
+void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code, int in_delay_slot)
 {
+    char note[PC_NOTE_MAX];
+    pc_note(note, 0, pc, in_delay_slot);
     machine.ram = ram;
     if (machine.status & ST_EXL)
-        rt_stop(RT_STOP_STATUS, "exception inside a handler: code 9 (break 0x%X) at pc 0x%08X "
+        rt_stop(RT_STOP_STATUS, "exception inside a handler: code 9 (break 0x%X) at pc 0x%08X%s "
                 "(the board prints \"Exception while in exeption handler\" and reboots)",
-                (unsigned)code, (unsigned)pc);
+                (unsigned)code, (unsigned)pc, note);
     switch (code) {
     case 0x409:
         /* install a0's handler a1 for codes 0 to 15; registers are left as they were */
@@ -195,45 +257,45 @@ void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code)
         char what[32];
         uint32_t resume;
         if (!(code == 0x1C00u ? machine.break7_hook : machine.break6_hook))
-            rt_stop(RT_STOP_STATUS, "break 0x%X at pc 0x%08X with no break hook: the board "
-                    "enters its debug monitor", (unsigned)code, (unsigned)pc);
+            rt_stop(RT_STOP_STATUS, "break 0x%X at pc 0x%08X%s with no break hook: the board "
+                    "enters its debug monitor", (unsigned)code, (unsigned)pc, note);
         machine.break_code = code;
-        resume = exc_raise(ram, c, 9, pc);
+        resume = exc_raise(ram, c, 9, pc, in_delay_slot);
         machine.break_code = 0;
         snprintf(what, sizeof what, "break 0x%X", (unsigned)code);
-        resume_next(what, pc, "", resume);
+        resume_next(what, pc, note, resume, in_delay_slot);
         return;
     }
     case 0x407:
-        rt_stop(RT_STOP_STATUS, "break 0x407 (assert) at pc 0x%08X: the board enters its debug "
-                "monitor and does not come back", (unsigned)pc);
+        rt_stop(RT_STOP_STATUS, "break 0x407 (assert) at pc 0x%08X%s: the board enters its "
+                "debug monitor and does not come back", (unsigned)pc, note);
     case 0x402:
-        rt_stop(RT_STOP_STATUS, "break 0x402 (exit) at pc 0x%08X: the board enters its debug "
-                "monitor", (unsigned)pc);
+        rt_stop(RT_STOP_STATUS, "break 0x402 (exit) at pc 0x%08X%s: the board enters its debug "
+                "monitor", (unsigned)pc, note);
     default:
-        rt_stop(RT_STOP_STATUS, "break 0x%X at pc 0x%08X: not a break code the runtime models",
-                (unsigned)code, (unsigned)pc);
+        rt_stop(RT_STOP_STATUS, "break 0x%X at pc 0x%08X%s: not a break code the runtime "
+                "models", (unsigned)code, (unsigned)pc, note);
     }
 }
 
 /* rt_fp_trap (recomp.h): FP exception, code 15, at c->pc, which is the dividing instruction's
- * address in both modes: the interpreter stores every instruction's pc, and the generated
- * code stores it before each FP divide (carnevil_tools/recomp.py). A handler that skips the
- * instruction lets the division go on with its IEEE result, where the board would leave the
- * destination unwritten; the game's catch-all never returns, so that difference is not
- * reached. */
-void rt_fp_trap(cpu_t *c, uint32_t cause_bit)
+ * address in both modes, or for a divide in a delay slot (in_delay_slot set) the branch's:
+ * the interpreter stores every instruction's pc, and the generated code stores it before
+ * each FP divide (carnevil_tools/recomp.py). A handler that skips the instruction lets the
+ * division go on with its IEEE result, where the board would leave the destination
+ * unwritten; the game's catch-all never returns, so that difference is not reached. */
+void rt_fp_trap(cpu_t *c, uint32_t cause_bit, int in_delay_slot)
 {
-    char what[64];
+    char what[64], note[PC_NOTE_MAX];
     uint32_t epc = c->pc, resume;
+    pc_note(note, 1, epc, in_delay_slot);
     if (!machine.ram)
-        rt_stop(RT_STOP_STATUS, "floating-point exception (FCSR cause 0x%X) at pc 0x%08X"
-                FP_PC_NOTE " before the runtime was given RAM", (unsigned)cause_bit,
-                (unsigned)epc);
+        rt_stop(RT_STOP_STATUS, "floating-point exception (FCSR cause 0x%X) at pc 0x%08X%s "
+                "before the runtime was given RAM", (unsigned)cause_bit, (unsigned)epc, note);
     c->fcsr |= cause_bit;
-    resume = exc_raise(machine.ram, c, 15, epc);
+    resume = exc_raise(machine.ram, c, 15, epc, in_delay_slot);
     snprintf(what, sizeof what, "floating-point exception (FCSR cause 0x%X)", (unsigned)cause_bit);
-    resume_next(what, epc, FP_PC_NOTE, resume);
+    resume_next(what, epc, note, resume, in_delay_slot);
 }
 
 /* rt_bad_target (recomp.h): the game's crash handler ends at the reset vector, which on the

@@ -11,8 +11,7 @@
 #include "machine.h"
 
 #define FL_MODE 0x03u
-#define FL_NONBLOCK 0x04u /* ioctl 0x6601 */
-#define FL_POLLED 0x08u   /* set by the console's open */
+#define FL_NONBLOCK 0x04u /* ioctl 0x6601; FL_POLLED (0x08) is loader.h's */
 #define FL_6603 0x20u     /* ioctls 0x6603 and 0x6604 */
 
 static struct ldesc table[LD_FDS];

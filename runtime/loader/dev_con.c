@@ -12,8 +12,6 @@
 
 #include "loader.h"
 
-#define FL_POLLED 0x08u
-
 static void (*hook)(int fd, const uint8_t *bytes, uint32_t n);
 static int echo = 1;
 

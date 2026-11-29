@@ -5,6 +5,7 @@ One harness binary holds every function this class runs: each distinct straight-
 (the words of a case before its final `jr ra; nop`) becomes `void fn_<hash>(ram, c)` made of
 the statements `emit.statement` returns, and cases select their function by name.
 """
+import copy
 import hashlib
 import itertools
 import os
@@ -25,6 +26,44 @@ T0, T1, T2, T3, T4 = 8, 9, 10, 11, 12
 RANDOM_STATES = 200
 SPECIAL_BITS = (0, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000, 0x7FA00000, 0xFFC12345,
                 0x00000001, 0x007FFFFF, 0x80000001, 0x3F800000, 0xBF800000, 0xFFFFFFFF)
+
+# FP arithmetic with two or more inputs. When two NaNs meet in one of these (two NaN
+# operands, or a NaN operand and a NaN the operation generates), the host returns the NaN of
+# the instruction's first source operand, and C fixes no operand order: a compiler may commute
+# a + b or a * b, and GCC does so differently in the interpreter and in the inlined generated
+# code. Which NaN comes out is therefore unspecified (docs/analysis/recompiler.md, the
+# divergence note); that a NaN comes out is not, and that is what is compared for these.
+NAN_PAYLOAD_FREE = {"add.s", "sub.s", "mul.s", "div.s", "add.d", "sub.d", "mul.d", "div.d",
+                    "madd.s", "msub.s", "nmadd.s", "nmsub.s", "madd.d"}
+
+
+def _nan_s(w):
+    return (w & 0x7F800000) == 0x7F800000 and (w & 0x007FFFFF) != 0
+
+
+def _nan_d(lo, hi):
+    return (hi & 0x7FF00000) == 0x7FF00000 and ((hi & 0x000FFFFF) | lo) != 0
+
+
+def nan_payloads_as_want(mnemonic, want, got):
+    """`got` with each FP register (a pair for .d) that is a NaN in both states given want's
+    bits, for the mnemonics of NAN_PAYLOAD_FREE; `got` itself otherwise."""
+    if mnemonic not in NAN_PAYLOAD_FREE:
+        return got
+    fpr = list(got.fpr)
+    if mnemonic.endswith(".d"):
+        for i in range(0, len(fpr) - 1, 2):
+            if _nan_d(want.fpr[i], want.fpr[i + 1]) and _nan_d(fpr[i], fpr[i + 1]):
+                fpr[i], fpr[i + 1] = want.fpr[i], want.fpr[i + 1]
+    else:
+        for i, w in enumerate(fpr):
+            if _nan_s(want.fpr[i]) and _nan_s(w):
+                fpr[i] = want.fpr[i]
+    if fpr == got.fpr:
+        return got
+    out = copy.copy(got)
+    out.fpr = fpr
+    return out
 
 
 def straight_body(words):
@@ -246,17 +285,21 @@ class EmitStaticTest(unittest.TestCase):
     def test_fp_divide_goes_through_the_shared_helpers(self):
         # rc_div_s / rc_div_d in recomp.h hold the divide-by-zero trap: emitted code and the
         # interpreter both divide through them (recip.s as 1 / x), never with a plain `/`
+        # (the last argument: in a delay slot, so a trap records the branch and BD)
         div_s = emit.statement(mips.decode(A("div.s", fd=0, fs=1, ft=2), 0), 0)
-        self.assertEqual(div_s, ["rc_set_fs(c, 0, rc_div_s(c, rc_fs(c, 1), rc_fs(c, 2)));"])
-        div_d = emit.statement(mips.decode(A("div.d", fd=4, fs=6, ft=8), 0), 0)
-        self.assertEqual(div_d, ["rc_set_fd(c, 4, rc_div_d(c, rc_fd(c, 6), rc_fd(c, 8)));"])
+        self.assertEqual(div_s, ["rc_set_fs(c, 0, rc_div_s(c, rc_fs(c, 1), rc_fs(c, 2), 0));"])
+        div_d = emit.statement(mips.decode(A("div.d", fd=4, fs=6, ft=8), 0), 0,
+                               in_delay_slot=True)
+        self.assertEqual(div_d, ["rc_set_fd(c, 4, rc_div_d(c, rc_fd(c, 6), rc_fd(c, 8), 1));"])
         recip = emit.statement(mips.decode(A("recip.s", fd=0, fs=1), 0), 0)
-        self.assertEqual(recip, ["rc_set_fs(c, 0, rc_div_s(c, 1.0f, rc_fs(c, 1)));"])
+        self.assertEqual(recip, ["rc_set_fs(c, 0, rc_div_s(c, 1.0f, rc_fs(c, 1), 0));"])
+        recip = emit.statement(mips.decode(A("recip.s", fd=0, fs=1), 0), 0, in_delay_slot=True)
+        self.assertEqual(recip, ["rc_set_fs(c, 0, rc_div_s(c, 1.0f, rc_fs(c, 1), 1));"])
         with open(os.path.join(REPO, "runtime", "interp", "interp.c")) as f:
             interp = f.read()
-        self.assertIn("rc_div_s(c, a, b)", interp)
-        self.assertIn("rc_div_d(c, a, b)", interp)
-        self.assertIn("rc_div_s(c, 1.0f, a)", interp)
+        self.assertIn("rc_div_s(c, a, b, slot)", interp)
+        self.assertIn("rc_div_d(c, a, b, slot)", interp)
+        self.assertIn("rc_div_s(c, 1.0f, a, slot)", interp)
         self.assertNotIn("a / b", interp)
         self.assertNotIn("1.0f / a", interp)
 
@@ -331,11 +374,16 @@ class EmitTest(unittest.TestCase):
         self.assertEqual(len(self.recorded), 1112)
         self.compare([c for c, _ in self.recorded], [after for _, after in self.recorded])
 
-    def assertSameAsInterpreter(self, cases):
+    def assertSameAsInterpreter(self, cases, nan_payload_free=False):
+        """Each case's state after the recompiled C is the interpreter's. With
+        nan_payload_free, a NaN result of the NAN_PAYLOAD_FREE mnemonics matches any NaN."""
         cases = list(cases)
         want, got = self.run_interp(cases), self.run_recomp(cases)
         failures = []
         for case, u, v in zip(cases, want, got):
+            if nan_payload_free:
+                v = nan_payloads_as_want(
+                    mips.decode(case.words[0], vectors.CODE_BASE).mnemonic, u, v)
             diff = charness.first_difference(u, v)
             if diff is None and (u.calls != v.calls or v.unrecompiled):
                 diff = f"runtime calls: want {u.calls} got {v.calls}"
@@ -353,7 +401,27 @@ class EmitTest(unittest.TestCase):
         covered = {mips.decode(c.words[0], vectors.CODE_BASE).mnemonic
                    for c in self.alias_cases}
         self.assertEqual(covered, set(emit.STRAIGHT))
-        self.assertSameAsInterpreter(self.alias_cases)
+        self.assertSameAsInterpreter(self.alias_cases, nan_payload_free=True)
+
+    def test_nan_payload_free_is_narrow(self):
+        """Only two NaNs of a payload-free mnemonic match; any other difference still shows."""
+        S = vectors.State
+        want = S(r=[0] * 32, hi=0, lo=0, fpr=[0x7FE00000, 0x3F800000] + [0] * 30, fcsr=0)
+        nan_vs_nan = S(r=[0] * 32, hi=0, lo=0, fpr=[0xFFC12345, 0x3F800000] + [0] * 30, fcsr=0)
+        nan_vs_num = S(r=[0] * 32, hi=0, lo=0, fpr=[0x3F800000, 0x3F800000] + [0] * 30, fcsr=0)
+        self.assertIsNone(charness.first_difference(
+            want, nan_payloads_as_want("add.s", want, nan_vs_nan)))
+        self.assertIsNotNone(charness.first_difference(
+            want, nan_payloads_as_want("add.s", want, nan_vs_num)))
+        self.assertIsNotNone(charness.first_difference(
+            want, nan_payloads_as_want("neg.s", want, nan_vs_nan)))
+        # .d compares register pairs as one double: low word 0, high word a NaN's
+        dwant = S(r=[0] * 32, hi=0, lo=0, fpr=[0, 0x7FF80000] + [0] * 30, fcsr=0)
+        dgot = S(r=[0] * 32, hi=0, lo=0, fpr=[1, 0xFFF80000] + [0] * 30, fcsr=0)
+        self.assertIsNone(charness.first_difference(
+            dwant, nan_payloads_as_want("add.d", dwant, dgot)))
+        self.assertIsNotNone(charness.first_difference(
+            dwant, nan_payloads_as_want("add.s", dwant, dgot)))
 
     def test_recompiled_matches_interpreter_on_every_straight_line_vector(self):
         names = {c.name for c in self.vector_cases}

@@ -130,10 +130,10 @@ def _functions(path, out, manual_path=None):
     print(f"rejected pointers into unreached code {len(notes.rejected_pointers)}: "
           f"{_hex_list(notes.rejected_pointers)}")
     # the host-switch points (listed above) are such jumps by design, not something to look at
-    out = [(a, t) for a, t in notes.jumps_out if a not in res.host_switches]
-    jumps = " ".join(f"0x{a:08X}->0x{t:08X}" for a, t in out) or "-"
+    jumps_out = [(a, t) for a, t in notes.jumps_out if a not in res.host_switches]
+    jumps = " ".join(f"0x{a:08X}->0x{t:08X}" for a, t in jumps_out) or "-"
     print(f"j out of its function, not taken as a tail call (host-switch points left out) "
-          f"{len(out)}: {jumps}")
+          f"{len(jumps_out)}: {jumps}")
     print(f"prologue starts withdrawn {len(notes.withdrawn)}: {_hex_list(sorted(notes.withdrawn))}")
     print(f"control transfers out of the image {len(notes.bad_targets)}, calls out of the image "
           f"{len(notes.external_calls)}, control transfers in delay slots {len(notes.cti_in_delay_slot)}")
@@ -286,13 +286,28 @@ def _recompile(path, out, functions_path, trace_pc=False):
               file=sys.stderr)
         return 1
     try:
-        m = recomp.recompile(image, analysis, out, trace_pc)
+        m = recomp.recompile(image, analysis, out, trace_pc,
+                             functions_sha256=recomp.file_sha256(functions_path))
     except (recomp.RecompileError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"wrote {m.functions} functions in {m.files} files to {out}: {m.stubs} loader stubs, "
           f"{m.interpreted} interpreted, {m.jump_tables} jump tables, "
           f"{m.unresolved_jr} jr left to rt_jump")
+    return 0
+
+
+def _check_generated(out, functions_path):
+    """Exit 0 when the recompile output `out` is current (recomp.check_generated), 1 with the
+    reason on stderr when it is not; a functions file that cannot be read is reported as it
+    is, since make recomp cannot fix it."""
+    try:
+        problem = recomp.check_generated(out, functions_path)
+    except OSError as exc:
+        problem = str(exc)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -531,6 +546,14 @@ def main(argv=None):
     rec.add_argument("--trace-pc", action="store_true",
                      help="store the guest pc in c->pc before each load, store and call, so "
                           "the runtime can name the instruction (off by default)")
+    chk = sub.add_parser("checkgenerated",
+                         help="exit 1, saying to run make recomp, when a recompile output was "
+                              "written by another recompiler format or from another "
+                              "functions file")
+    chk.add_argument("generated", metavar="DIR")
+    chk.add_argument("--functions", default=GAME_FUNCTIONS, metavar="TOML",
+                     help="the functions file it must be made from (default: "
+                          "config/game.functions.toml)")
     pure = sub.add_parser("pure-functions",
                           help="functions statically pure by the census: their call closure "
                                "touches no loader stub, attributable hardware, break, indirect "
@@ -584,6 +607,8 @@ def main(argv=None):
         return _disasm(args.file, args.base, args.start, args.count)
     if args.command == "recompile":
         return _recompile(args.exe, args.out, args.functions, args.trace_pc)
+    if args.command == "checkgenerated":
+        return _check_generated(args.generated, args.functions)
     if args.command == "pure-functions":
         return _pure_functions(args.exe, args.functions)
     if args.command == "verify":

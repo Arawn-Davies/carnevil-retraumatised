@@ -15,14 +15,17 @@
  *   then a resume continues at the instruction after the slot, a yield or an exit ends the
  *   run (as the generated code does at the same addresses);
  * - a branch decides before its slot runs; a branch-likely not taken skips its slot;
- * - break: rt_break(ram, c, pc, code), then the next instruction.
+ * - break: rt_break(ram, c, pc, code, 0), then the next instruction; in a delay slot
+ *   rt_break(ram, c, branch, code, 1), with the branch's address (the EPC the R5000 records,
+ *   with Cause bit 31, BD), as the generated code does.
  * A control transfer in a delay slot is an error. Interrupt check points (RT_CHECK, see
  * recomp.h): at entry, and after the delay slot of a taken branch or jump that continues in
  * this run at an address at or below its own; a jump that leaves through rt_call or
  * rt_host_switch does not check (the callee's entry does). A check that ticks stores the
  * address execution goes on at in c->pc first (the entry's address, the target), as the
  * generated code does; elsewhere c->pc is the instruction being run (a delay slot's own
- * address while the slot runs).
+ * address while the slot runs, except before an FP divide there: the branch's address, which
+ * rt_fp_trap raises with, with the delay-slot flag set, as the generated code stores).
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -92,6 +95,28 @@ static uint32_t fetch(uint8_t *ram, cpu_t *c, uint32_t pc)
     return w;
 }
 
+/* Charge the cost of the instruction about to run at pc (Task 4; recomp.h, RT_COST). A basic
+ * block is charged in full the moment it is entered, so a bus access, loader call or host
+ * switch inside it reads the same virtual time the generated code does, which charges the
+ * whole block with RT_COST at its leader. *left is how many more instructions of the current
+ * block are already paid for; when it runs out, pc is either the next block's leader
+ * (rt_block_cost gives its cost) or, outside any recompiled function, one instruction to charge
+ * on its own. */
+static void charge(cpu_t *c, uint32_t pc, uint32_t *left)
+{
+    if (*left) {
+        (*left)--;
+        return;
+    }
+    uint32_t n = rt_block_cost(pc);
+    if (n) {
+        c->slice -= (int32_t)n;
+        *left = n - 1;
+    } else {
+        c->slice -= 1;
+    }
+}
+
 /* --- straight-line instructions ----------------------------------------------------------- */
 
 /* The bits a SPECIAL instruction of the census requires to be zero (as mips.py decodes),
@@ -110,7 +135,14 @@ static uint32_t special_zero(uint32_t funct)
     }
 }
 
-static void exec_special(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t w)
+/* An FP divide in a delay slot (slot set) raises with the branch's address: c->pc = it. */
+static void divide_pc(cpu_t *c, uint32_t pc, int slot)
+{
+    if (slot)
+        c->pc = pc - 4;
+}
+
+static void exec_special(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t w, int slot)
 {
     uint32_t *r = c->r;
     uint32_t rs = r[RS(w)], rt = r[RT(w)];
@@ -128,7 +160,7 @@ static void exec_special(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t w)
     case 0x04: *rd = rt << (rs & 31u); return;                               /* sllv */
     case 0x0A: *rd = rt == 0 ? rs : *rd; return;                             /* movz */
     case 0x0B: *rd = rt != 0 ? rs : *rd; return;                             /* movn */
-    case 0x0D: rt_break(ram, c, pc, w >> 6 & 0xFFFFFu); return;              /* break */
+    case 0x0D: rt_break(ram, c, slot ? pc - 4 : pc, w >> 6 & 0xFFFFFu, slot); return; /* break */
     case 0x10: *rd = c->hi; return;                                          /* mfhi */
     case 0x12: *rd = c->lo; return;                                          /* mflo */
     case 0x18: rc_mult(c, rs, rt); return;                                   /* mult */
@@ -147,7 +179,7 @@ static void exec_special(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t w)
     }
 }
 
-static void exec_fp_s(cpu_t *c, uint32_t pc, uint32_t w)
+static void exec_fp_s(cpu_t *c, uint32_t pc, uint32_t w, int slot)
 {
     unsigned ft = RT(w), fs = RD(w), fd = SA(w);
     float a = rc_fs(c, fs), b = rc_fs(c, ft);
@@ -155,7 +187,10 @@ static void exec_fp_s(cpu_t *c, uint32_t pc, uint32_t w)
     case 0x00: rc_set_fs(c, fd, a + b); return;                        /* add.s */
     case 0x01: rc_set_fs(c, fd, a - b); return;                        /* sub.s */
     case 0x02: rc_set_fs(c, fd, a * b); return;                        /* mul.s */
-    case 0x03: rc_set_fs(c, fd, rc_div_s(c, a, b)); return;            /* div.s */
+    case 0x03:                                                         /* div.s */
+        divide_pc(c, pc, slot);
+        rc_set_fs(c, fd, rc_div_s(c, a, b, slot));
+        return;
     default: break;
     }
     if (FUNCT(w) >= 0x30) {
@@ -175,13 +210,16 @@ static void exec_fp_s(cpu_t *c, uint32_t pc, uint32_t w)
     case 0x06: c->fpr[fd] = c->fpr[fs]; return;                        /* mov.s */
     case 0x07: rc_set_fs(c, fd, -a); return;                           /* neg.s */
     case 0x0D: c->fpr[fd] = rc_trunc_w_s(a); return;                   /* trunc.w.s */
-    case 0x15: rc_set_fs(c, fd, rc_div_s(c, 1.0f, a)); return;         /* recip.s */
+    case 0x15:                                                         /* recip.s */
+        divide_pc(c, pc, slot);
+        rc_set_fs(c, fd, rc_div_s(c, 1.0f, a, slot));
+        return;
     case 0x21: rc_set_fd(c, fd, (double)a); return;                    /* cvt.d.s */
     default: unsupported(pc, w);
     }
 }
 
-static void exec_fp_d(cpu_t *c, uint32_t pc, uint32_t w)
+static void exec_fp_d(cpu_t *c, uint32_t pc, uint32_t w, int slot)
 {
     unsigned ft = RT(w), fs = RD(w), fd = SA(w);
     double a = rc_fd(c, fs), b = rc_fd(c, ft);
@@ -189,7 +227,10 @@ static void exec_fp_d(cpu_t *c, uint32_t pc, uint32_t w)
     case 0x00: rc_set_fd(c, fd, a + b); return;                        /* add.d */
     case 0x01: rc_set_fd(c, fd, a - b); return;                        /* sub.d */
     case 0x02: rc_set_fd(c, fd, a * b); return;                        /* mul.d */
-    case 0x03: rc_set_fd(c, fd, rc_div_d(c, a, b)); return;            /* div.d */
+    case 0x03:                                                         /* div.d */
+        divide_pc(c, pc, slot);
+        rc_set_fd(c, fd, rc_div_d(c, a, b, slot));
+        return;
     default: break;
     }
     if (FUNCT(w) >= 0x30) {
@@ -216,7 +257,7 @@ static void exec_fp_d(cpu_t *c, uint32_t pc, uint32_t w)
     }
 }
 
-static void exec_cop1(cpu_t *c, uint32_t pc, uint32_t w)
+static void exec_cop1(cpu_t *c, uint32_t pc, uint32_t w, int slot)
 {
     unsigned fs = RD(w);
     switch (RS(w)) {
@@ -230,8 +271,8 @@ static void exec_cop1(cpu_t *c, uint32_t pc, uint32_t w)
         case 0x04: c->fpr[fs] = c->r[RT(w)]; return;                   /* mtc1 */
         default: rt_set_fcsr(c, c->r[RT(w)]); return;                  /* ctc1 */
         }
-    case 0x10: exec_fp_s(c, pc, w); return;
-    case 0x11: exec_fp_d(c, pc, w); return;
+    case 0x10: exec_fp_s(c, pc, w, slot); return;
+    case 0x11: exec_fp_d(c, pc, w, slot); return;
     case 0x14:
         if (w & M_RT)
             break;
@@ -260,8 +301,8 @@ static void exec_cop1x(cpu_t *c, uint32_t pc, uint32_t w)
 }
 
 /* Runs a straight-line instruction and returns 1, or returns 0 for a control transfer
- * (left to the caller). Stops on anything else. */
-static int exec(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t w)
+ * (left to the caller). Stops on anything else. slot: pc is run as a branch's delay slot. */
+static int exec(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t w, int slot)
 {
     uint32_t *r = c->r;
     uint32_t rs = r[RS(w)];
@@ -272,7 +313,7 @@ static int exec(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t w)
     case 0x00:
         if (FUNCT(w) == 0x08 || FUNCT(w) == 0x09)
             return 0;
-        exec_special(ram, c, pc, w);
+        exec_special(ram, c, pc, w, slot);
         break;
     case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
     case 0x14: case 0x15: case 0x16: case 0x17:
@@ -288,7 +329,7 @@ static int exec(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t w)
     case 0x11:
         if (RS(w) == 8)
             return 0;                                                   /* bc1* */
-        exec_cop1(c, pc, w);
+        exec_cop1(c, pc, w, slot);
         break;
     case 0x13: exec_cop1x(c, pc, w); break;
     case 0x20: *rt = (uint32_t)(int32_t)(int8_t)mem_r8(ram, c, ea); break;    /* lb */
@@ -378,32 +419,36 @@ static enum xfer control(cpu_t *c, uint32_t pc, uint32_t w, uint32_t *target, in
     unsupported(pc, w);
 }
 
-static void delay_slot(uint8_t *ram, cpu_t *c, uint32_t pc)
+static void delay_slot(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t *left)
 {
     uint32_t w = fetch(ram, c, pc);
     c->pc = pc;
-    if (!exec(ram, c, pc, w))
+    charge(c, pc, left); /* the slot is part of the branch's block */
+    if (!exec(ram, c, pc, w, 1))
         stop("control transfer %08X in the delay slot at %08X", w, pc);
 }
 
 void interp_run(uint8_t *ram, cpu_t *c, uint32_t pc)
 {
+    uint32_t left = 0; /* instructions of the current block already charged */
     note_entry(pc);
     RT_CHECK(ram, c, pc);
     for (;;) {
         uint32_t w = fetch(ram, c, pc), target;
         int taken, likely;
         c->pc = pc;
-        if (exec(ram, c, pc, w)) {
+        charge(c, pc, &left);
+        if (exec(ram, c, pc, w, 0)) {
             pc += 4;
             continue;
         }
         enum xfer x = control(c, pc, w, &target, &taken, &likely);
         if (x == X_BRANCH && likely && !taken) {
+            left = 0; /* the skipped slot was charged with the block; the block ends here */
             pc += 8;
             continue;
         }
-        delay_slot(ram, c, pc + 4);
+        delay_slot(ram, c, pc + 4, &left);
         if (x == X_RETURN || x == X_JUMP) {
             int kind = rt_switch_kind(pc);
             if (kind >= 0) {

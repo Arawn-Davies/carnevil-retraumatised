@@ -1,9 +1,11 @@
 """Emit C for one MIPS instruction that is not a control transfer.
 
-`statement(insn, addr)` returns the C statements, over the names `ram` (uint8_t *) and `c`
-(cpu_t *) of runtime/include/recomp.h, that do what the instruction does. Everything that is
-not a plain C operator on uint32_t goes through a helper of recomp.h (`rc_*`, `mem_*`,
-`rt_set_fcsr`), the helpers the reference interpreter uses, so the two share one definition.
+`statement(insn, addr, in_delay_slot=False)` returns the C statements, over the names `ram`
+(uint8_t *) and `c` (cpu_t *) of runtime/include/recomp.h, that do what the instruction does
+(in_delay_slot: the instruction is in a branch's delay slot, which only the FP divides pass
+on, to the trap they may raise). Everything that is not a plain C operator on uint32_t goes
+through a helper of recomp.h (`rc_*`, `mem_*`, `rt_set_fcsr`), the helpers the reference
+interpreter uses, so the two share one definition.
 
 Rules: a write to register 0 is dropped, but a load into register 0 is still performed (the
 bus may have a side effect); `addi` is emitted as `addiu` (MAME takes no overflow trap);
@@ -211,10 +213,13 @@ def _fp_binary(op, fmt):
     return lambda i: [f"{put}(c, {i.sa}, {get(i.rd)} {op} {get(i.rt)});"]
 
 
-def _fp_divide(fmt):
-    """fd = fs / ft through recomp.h's rc_div_s / rc_div_d, the divide-by-zero trap's seam."""
+def _fp_divide(i, slot):
+    """fd = fs / ft (div.s, div.d) or fd = 1 / fs (recip.s) through recomp.h's rc_div_s /
+    rc_div_d, the divide-by-zero trap's seam; slot is its delay-slot flag, 0 or 1."""
+    fmt = i.mnemonic[-1]
     get, put = (_fs, "rc_set_fs") if fmt == "s" else (_fd, "rc_set_fd")
-    return lambda i: [f"{put}(c, {i.sa}, rc_div_{fmt}(c, {get(i.rd)}, {get(i.rt)}));"]
+    a, b = ("1.0f", get(i.rd)) if i.mnemonic == "recip.s" else (get(i.rd), get(i.rt))
+    return [f"{put}(c, {i.sa}, rc_div_{fmt}(c, {a}, {b}, {slot}));"]
 
 
 def _fp_unary(fmt, expr):
@@ -263,13 +268,13 @@ def _mtc1(i):
 
 _FLOAT = {
     "add.s": _fp_binary("+", "s"), "sub.s": _fp_binary("-", "s"),
-    "mul.s": _fp_binary("*", "s"), "div.s": _fp_divide("s"),
+    "mul.s": _fp_binary("*", "s"), "div.s": _fp_divide,
     "add.d": _fp_binary("+", "d"), "sub.d": _fp_binary("-", "d"),
-    "mul.d": _fp_binary("*", "d"), "div.d": _fp_divide("d"),
+    "mul.d": _fp_binary("*", "d"), "div.d": _fp_divide,
     "sqrt.s": _fp_unary("s", lambda a: f"rc_sqrt_s({a})"),
     "neg.s": _fp_unary("s", lambda a: f"-{a}"),
     "neg.d": _fp_unary("d", lambda a: f"-{a}"),
-    "recip.s": _fp_unary("s", lambda a: f"rc_div_s(c, 1.0f, {a})"),  # 1 / x, the same seam
+    "recip.s": _fp_divide,  # 1 / x, the same seam
     "mov.s": _mov_s,
     "mov.d": _mov_d,
     "trunc.w.s": _trunc("s"),
@@ -297,12 +302,15 @@ def _ctc1(i):
 _STRAIGHT = {**_INTEGER, **_MEMORY, **_FLOAT, "ctc1": _ctc1}
 
 
-def statement(insn, addr):
-    """The C statements for `insn` (a mips.Insn) at `addr`; raises UnsupportedInstruction for
-    a control transfer, an instruction outside the census, or a `ctc1` of anything but FCSR."""
+def statement(insn, addr, in_delay_slot=False):
+    """The C statements for `insn` (a mips.Insn) at `addr`, in a branch's delay slot or not;
+    raises UnsupportedInstruction for a control transfer, an instruction outside the census,
+    or a `ctc1` of anything but FCSR."""
     emit = _STRAIGHT.get(insn.mnemonic)
     if emit is None or (insn.mnemonic == "ctc1" and insn.rd != 31):
         raise UnsupportedInstruction(addr, insn.mnemonic)
+    if emit is _fp_divide:
+        return emit(insn, 1 if in_delay_slot else 0)
     return emit(insn)
 
 

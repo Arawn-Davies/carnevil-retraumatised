@@ -635,6 +635,68 @@ def _check_manual(analysis, d, jump_tables):
                                  "%s-%s" % (_hex(target), _hex(f.addr), _hex(f.addr + f.size)))
 
 
+_BLOCK_TRANSFERS = frozenset(("branch", "branch_likely", "jump", "jump_reg", "call",
+                              "call_reg"))
+
+
+def basic_blocks(image, analysis, fn):
+    """The basic blocks of one function, as a list of (leader, count) sorted by leader, where
+    count is the number of guest instructions the block executes once (its delay slot included
+    once). Task 4's clock: the emitter charges `RT_COST(c, count)` at each leader, and the
+    generated block table (`rt_blocks[]`) holds every leader's count so the interpreter charges
+    the same block at the same address (`recompiler.md`, "The clock follows the work").
+
+    A leader (a basic block's first word) is the function's entry, any branch, jump or
+    jump-table target that is a reached word of the function, the word after a control transfer
+    that can fall through to it (a conditional branch not always taken, a `jal`/`jalr`, a resume
+    host switch), and, as the entry's own, the delay-slot copy a branch-into-its-own-slot emits
+    under its own label (covered because that slot is a branch target). A block runs from its
+    leader to its terminating control transfer (through that transfer's delay slot) or, with no
+    transfer, up to the next leader; so a transfer always keeps its delay slot, even when the
+    slot is itself a leader reached independently."""
+    import dataclasses
+    alone = dataclasses.replace(analysis, functions=[fn])  # reached_words of fn only
+    wordset = reached_words(alone)[fn.addr]
+    words = sorted(wordset)
+    if not words:
+        return []
+    insn = mips.Decoder(image).insn
+    tables = {t.jr_addr: t for t in analysis.jump_tables}
+    resumes = {a for a, kind in analysis.host_switches.items() if kind == "resume"}
+    leaders = {fn.addr}
+    for a in words:
+        i = insn(a)
+        if i.kind not in _BLOCK_TRANSFERS:
+            continue
+        if i.kind in ("branch", "branch_likely", "jump") and i.target in wordset:
+            leaders.add(i.target)
+        elif i.kind == "jump_reg":
+            t = tables.get(a)
+            if t is not None:
+                leaders.update(x for x in t.targets if x in wordset)
+        nxt = a + 8
+        falls = i.kind in ("call", "call_reg") or a in resumes or (
+            i.kind in ("branch", "branch_likely") and not mips.always_taken(i))
+        if falls and nxt in wordset:
+            leaders.add(nxt)
+    blocks = []
+    for lead in sorted(leaders):
+        a = lead
+        while True:
+            i = insn(a)
+            if i.kind in _BLOCK_TRANSFERS:
+                slot = 1 if (a + 4 in wordset and i.mnemonic != "eret") else 0
+                count = (a - lead) // 4 + 1 + slot
+                break
+            nxt = a + 4
+            if nxt in leaders or nxt not in wordset:
+                count = (nxt - lead) // 4
+                break
+            a = nxt
+        blocks.append((lead, count))
+    return blocks
+
+
 def reached_words(analysis):
     """Function start -> the set of its reached words: the words of [addr, addr + size)
     outside every unreached range (a function's size spans interior unreached ranges) and

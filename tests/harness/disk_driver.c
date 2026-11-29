@@ -1,7 +1,8 @@
 /* disk_driver.c: runs runtime/disk from commands on standard input, for tests/test_disk_c.py.
  *
- * Usage: disk_driver RAW OVERLAY, OVERLAY "-" for none. It prints "open 0", or "open -1"
- * and the message on the next line and exits with status 1. Then one command per line, each
+ * Usage: disk_driver RAW OVERLAY, OVERLAY "-" for none. It prints "open 0" (flushed, so a
+ * test can wait for it while the driver holds the overlay), or "open -1" and the message on
+ * the next line and exits with status 1. Then one command per line, each
  * answered by one line (hashes are SHA-256 in hex; names have no spaces):
  *   sectors                  sectors N
  *   header                   header SHA (of the 512 bytes), then: word WORD_AT_0xC
@@ -116,6 +117,7 @@ int main(int argc, char **argv)
     int rc = img_open(argv[1], strcmp(argv[2], "-") ? argv[2] : NULL, err, sizeof err);
     img_set_write_hook(on_write);
     printf("open %d\n", rc);
+    fflush(stdout);
     if (rc != 0) {
         printf("%s\n", err);
         return 1;

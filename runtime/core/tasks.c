@@ -283,14 +283,13 @@ static _Noreturn void refuse(const cpu_t *c, int kind, uint32_t record, const ch
 
 static _Noreturn void refuse(const cpu_t *c, int kind, uint32_t record, const char *fmt, ...)
 {
-    char why[160];
+    char before[32], after[96];
     va_list ap;
+    snprintf(before, sizeof before, "rt_host_switch: %s ", kind_names[kind]);
+    snprintf(after, sizeof after, " (record 0x%08X, pc as last stored 0x%08X, exact only in a "
+             "--trace-pc build)", (unsigned)record, (unsigned)c->pc);
     va_start(ap, fmt);
-    vsnprintf(why, sizeof why, fmt, ap);
-    va_end(ap);
-    rt_stop(RT_STOP_STATUS, "rt_host_switch: %s %s (record 0x%08X, pc as last stored 0x%08X, "
-            "exact only in a --trace-pc build)", kind_names[kind], why, (unsigned)record,
-            (unsigned)c->pc);
+    rt_stopv(before, after, fmt, ap);
 }
 
 static int map_find(uint32_t record, const task_ctx *t)

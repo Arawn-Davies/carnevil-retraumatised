@@ -31,17 +31,18 @@ HW_DIR = os.path.join(REPO, "runtime", "hw")
 LOADER_SOURCES = [os.path.join(LOADER_DIR, f) for f in (
     "slots.c", "fd.c", "dev_file.c", "dev_con.c", "dev_cmos.c", "dev_pic.c", "dev_timer.c",
     "dev_ioasic.c", "dev_sysctrl.c", "diskslots.c")]
-HW_SOURCES = [os.path.join(CORE, "bus.c")] + \
-             [os.path.join(HW_DIR, f) for f in ("voodoo_null.c", "voodoo_fb.c", "voodoo_tmu.c",
-                                                 "gun.c", "misc.c", "dcs_stub.c")]
+HW_SOURCES = [os.path.join(HW_DIR, f) for f in (
+    "bus.c", "voodoo.c", "voodoo_video.c", "voodoo_pci.c", "voodoo_fb.c", "voodoo_pix.c",
+    "voodoo_tmu.c", "voodoo_screen.c", "gun.c", "misc.c", "dcs.c", "adsp2115.c")]
 SOURCES = [os.path.join(CORE, f) for f in ("call.c", "fpu.c", "clock.c", "irq.c", "exc.c")] + \
           [os.path.join(REPO, "runtime", "interp", "interp.c")] + \
           [os.path.join(DISK_DIR, f) for f in ("image.c", "fs.c", "sha256.c")] + \
           LOADER_SOURCES + HW_SOURCES
 DRIVER = os.path.join(REPO, "tests", "harness", "loader_driver.c")
-HEADERS = [os.path.join(charness.INCLUDE, h) for h in ("recomp.h", "machine.h")] + \
+HEADERS = [os.path.join(charness.INCLUDE, h) for h in ("recomp.h", "machine.h", "le.h")] + \
           [os.path.join(DISK_DIR, "disk.h"), os.path.join(LOADER_DIR, "loader.h"),
-           os.path.join(HW_DIR, "hw.h")]
+           os.path.join(HW_DIR, "hw.h"), os.path.join(HW_DIR, "adsp2115.h"),
+           os.path.join(HW_DIR, "adsp2115_ops.h")]
 CACHE = os.path.join(tempfile.gettempdir(), "carnevil-loader-driver")
 TIMEOUT = 120
 
@@ -51,7 +52,9 @@ V0, A0, A1, A2, T0, SP, RA = 2, 4, 5, 6, 8, 29, 31
 
 STATUS = 0x30010401
 IM3, IM6 = 0x800, 0x4000
-NS_PER_CHECK = 100
+# Task 4: the clock counts cycles; the imported LOOP's taken iteration (addiu, bne, its slot) is
+# 3 cycles = 20 ns, so this is the ns the guest loop advances per iteration.
+NS_PER_ITER = 20
 EOF = 0xFFFFDBAE
 ENOENT = 0xFFFFDBB7
 M1 = 0xFFFFFFFF
@@ -390,8 +393,13 @@ class LoaderTest(LoaderTestCase):
 
     def test_timer_oneshot(self):
         """timer: one-shot (section 3): after 0x7403 with arg 0, 0x7407 gives the elapsed
-        checks x 100 ns rounded down to 20 ns (v1 too); after 335.6 ms exactly 0x13FFFFEC,
-        still after 10 s more; after 0x740B and a restart it starts from 0 again."""
+        nanoseconds rounded down to 20 ns (v1 too); after 335.6 ms exactly 0x13FFFFEC, still
+        after 10 s more; after 0x740B and a restart it starts from 0 again. Task 4: the elapsed
+        value now includes the measured cost of the ioctls between the start and the read (the
+        start ioctl 0x7403 is 85 cycles, a read 0x7407 62, a stop 0x740B 69, each charged by the
+        loader), charged to the same virtual clock the timer reads: so read 1 is the 85 + 7
+        cycles of 0x7403 and `checks 7` (613 ns, 600 rounded), and the two restarted reads the
+        85 and 85 + 62 + 3 cycles since the restart (566 and 1,000 ns, 560 and 1,000 rounded)."""
         out, _ = self.drive([ioctl(5, 0x7403, 0), "checks 7", ioctl(5, 0x7407, BUF),
                              f"dump {BUF:08X} 1", "advance 335600000", ioctl(5, 0x7407, BUF),
                              f"dump {BUF:08X} 1", "advance 10335600000", ioctl(5, 0x7407, BUF),
@@ -400,8 +408,8 @@ class LoaderTest(LoaderTestCase):
                              ioctl(5, 0x7407, BUF), f"dump {BUF:08X} 1"])
         self.assertEqual(out.v0s(), [0] * 8)
         # v1 is the elapsed value for the reads (section 1, leftovers)
-        self.assertEqual([out.rets()[i][1] for i in (1, 2, 3, 6, 7)], [700, SAT, SAT, 0, 300])
-        self.assertEqual([d[0] for d in out.dumps()], [700, SAT, SAT, 0, 300])
+        self.assertEqual([out.rets()[i][1] for i in (1, 2, 3, 6, 7)], [600, SAT, SAT, 560, 1000])
+        self.assertEqual([d[0] for d in out.dumps()], [600, SAT, SAT, 560, 1000])
 
     def test_timer_periodic(self):
         """timer: timer mode (arg n): elapsed wraps with the period of n counts; timers 1
@@ -411,10 +419,13 @@ class LoaderTest(LoaderTestCase):
                              ioctl(5, 0x7406, BUF2), f"dump {BUF2:08X} 1",
                              ioctl(5, 0x7405, BUF), f"dump {BUF:08X} 1",
                              ioctl(5, 0x7409), ioctl(5, 0x740A)])
-        # 250 checks = 25,000 ns = 1,250 counts: 250 counts into the second period
-        self.assertEqual([d[0] for d in out.dumps()], [5000, 300, 5300])
+        # the elapsed is the cycles since the start (the ioctls' measured costs included, Task 4)
+        # modulo the period's 20,000 ns: 0x7401 (80) + 250 checks + 0x7405 (74) read 1 is 2,200
+        # ns into the first period, timer 2's 0x7402 (80) + 3 + 0x7406 (74) is 540, and timer 1's
+        # next read is 3,740
+        self.assertEqual([d[0] for d in out.dumps()], [2200, 540, 3740])
         self.assertEqual(out.v0s(), [0] * 7)
-        self.assertEqual([out.rets()[i][1] for i in (1, 3, 4)], [5000, 300, 5300])
+        self.assertEqual([out.rets()[i][1] for i in (1, 3, 4)], [2200, 540, 3740])
 
     def test_timer_stops(self):
         """Requests whose result is not documented stop: a read of a timer never started
@@ -506,7 +517,7 @@ class LoaderTest(LoaderTestCase):
                       A("lw", rt=RA, base=SP, imm=0), A("addiu", rt=SP, rs=SP, imm=8),
                       ret(1))
         first = vt.to_ns(vt.retrace_after(vt.ENTRY_PS)[0])
-        loops = first // NS_PER_CHECK + 20000
+        loops = first // NS_PER_ITER + 20000
         out, _ = self.drive(vt.timing_writes(lambda size, a, v: f"wr {a:X} {v:X}")
                             + place(MAIN, LOOP) + place(H, handler)
                             + [f"r {SP:X} 80700000", call(0x200, 0, H), f"r {T0:X} {loops:X}",
@@ -515,7 +526,9 @@ class LoaderTest(LoaderTestCase):
         self.assertEqual(len(out.probes()), 1)
         [p] = out.probes()
         self.assertTrue(p["status"] & 2)  # EXL
-        self.assertTrue(first <= p["now"] < first + 1000)
+        # at this retrace, past the VBLANK dispatch and the handler's own three ioctls before the
+        # probe (Task 4), and well inside the ~18 ms until the next retrace
+        self.assertTrue(first <= p["now"] < first + 20000, (first, p["now"]))
         intctl, elapsed = out.dumps()[0]
         self.assertEqual(intctl, 0)
         self.assertLess(elapsed, 1000)
@@ -615,7 +628,9 @@ class LoaderTest(LoaderTestCase):
         for k, p in enumerate(probes):
             self.assertEqual(p["a0"], IM6)
             due = vt.to_ns(first + k * frame)
-            self.assertTrue(due <= p["now"] < due + 1000, (k, due, p["now"]))
+            # the probe runs just after the retrace, past the VBLANK dispatch's measured entry
+            # cost (301 cycles, ~2,006 ns; Task 4)
+            self.assertTrue(due <= p["now"] < due + 3000, (k, due, p["now"]))
         self.assertLessEqual(probes[-1]["now"], nows[2])  # none once line 0 is cleared
         for line in (5, 8):
             with self.subTest(line=line):
@@ -656,8 +671,9 @@ class LoaderTest(LoaderTestCase):
                              ioctl(5, 0x7402, 0), "advance 400000000", ioctl(5, 0x740A),
                              "checks 3E8", ioctl(5, 0x7406, BUF + 0x10),
                              f"dump {BUF:08X} 5"])
-        self.assertEqual(out.dumps(), [[700, 700, 0, 5000, SAT]])
-        self.assertEqual(out.rets()[3][1], 700)  # v1 too
+        # the held values include the ioctls' measured costs up to the stop (Task 4)
+        self.assertEqual(out.dumps(), [[600, 600, 560, 2200, SAT]])
+        self.assertEqual(out.rets()[3][1], 600)  # v1 too
 
     def test_timer_read_write(self):
         """timer: read and write are the shared return-0 routine (section 2: only ioctl)."""

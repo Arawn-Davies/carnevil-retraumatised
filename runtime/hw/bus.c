@@ -1,5 +1,5 @@
 /* bus.c: bus_read and bus_write (recomp.h): the address folded to a physical one, then the
- * device behind it (runtime/hw/hw.h) or the CMOS (runtime/loader/loader.h, cmos_byte).
+ * device behind it (hw.h) or the CMOS (hw.h's cmos_byte, which the loader provides).
  *
  * docs/analysis/hardware-usage.md, "Decisions for the runtime" item 2, lists what GAME.EXE's
  * own code touches: the Voodoo at physical 0x08000000 to 0x08FFFFFF, the sound FIFO at
@@ -16,8 +16,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 
-#include "../hw/hw.h"
-#include "../loader/loader.h"
+#include "hw.h"
 #include "machine.h"
 
 #define CMOS_PHYS 0x16100000u /* byte n at CMOS_PHYS + 4n (hardware-usage.md, "CMOS") */
@@ -25,16 +24,16 @@
 _Noreturn void hw_stop(cpu_t *c, uint32_t phys, int size, int write, uint32_t value,
                        const char *fmt, ...)
 {
-    char why[256], val[32] = "";
+    char before[96], after[96], val[32] = "";
     va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(why, sizeof why, fmt, ap);
-    va_end(ap);
     if (write)
         snprintf(val, sizeof val, " of 0x%X", (unsigned)value);
-    rt_stop(RT_STOP_STATUS, "bus %s of %d byte%s%s at physical 0x%08X: %s (pc as last stored "
-            "0x%08X, exact only in a --trace-pc build)", write ? "write" : "read", size,
-            size == 1 ? "" : "s", val, (unsigned)phys, why, (unsigned)c->pc);
+    snprintf(before, sizeof before, "bus %s of %d byte%s%s at physical 0x%08X: ",
+             write ? "write" : "read", size, size == 1 ? "" : "s", val, (unsigned)phys);
+    snprintf(after, sizeof after, " (pc as last stored 0x%08X, exact only in a --trace-pc "
+             "build)", (unsigned)c->pc);
+    va_start(ap, fmt);
+    rt_stopv(before, after, fmt, ap);
 }
 
 /* The physical address of a kseg0 or kseg1 address; kuseg and kseg2/3 stop. */

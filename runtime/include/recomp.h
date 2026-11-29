@@ -16,6 +16,7 @@
 #define RECOMP_H
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -30,8 +31,9 @@ typedef struct cpu {
     uint32_t fcsr;  /* FCSR without its condition bits (FCSR bits 23 and 25..31 are 0 here) */
     uint8_t fcc;    /* bit n is FP condition code n */
     uint32_t pc;    /* the guest pc as last stored: exact at an interrupt check point that ticks
-                     * and at an FP divide in both modes, everywhere in the interpreter, and at
-                     * loads, stores and calls only in generated code built with --trace-pc */
+                     * and at an FP divide in both modes (for a divide in a delay slot, the
+                     * branch's address), everywhere else in the interpreter, and at loads,
+                     * stores and calls only in generated code built with --trace-pc */
     int32_t slice;  /* check points left until RT_CHECK calls rt_tick (below) */
     void *rt;       /* the runtime's own data */
 } cpu_t;
@@ -68,14 +70,16 @@ void bus_write(cpu_t *c, uint32_t addr, int size, uint32_t value);
 void rt_loader(uint8_t *ram, cpu_t *c, uint32_t slot);
 
 /* rt_break: a break instruction at pc; code is the 20-bit field of the break word, bits 6 to
- * 25. Returning resumes at the next instruction (pc + 4), so a runtime must not return from
- * a break the game treats as fatal (0x407, an assert). */
-void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code);
+ * 25. With in_delay_slot set the break is in a branch's delay slot and pc is the branch's
+ * address (the EPC the R5000 records, with Cause bit 31, BD); otherwise pc is the break's own.
+ * Returning resumes at the next instruction (the break's address + 4), so a runtime must not
+ * return from a break the game treats as fatal (0x407, an assert). */
+void rt_break(uint8_t *ram, cpu_t *c, uint32_t pc, uint32_t code, int in_delay_slot);
 
-/* rt_tick: called by RT_CHECK (below) when slice reaches 0, with the guest state in *c. Time
- * is counted in check points: the runtime accounts the checks used since it last set slice,
- * advances its virtual clock by them, runs the events that are due and delivers the
- * interrupts that are pending, then reloads slice (at least 1). It must leave all guest state
+/* rt_tick: called by RT_CHECK (below) when the slice has run out, with the guest state in *c.
+ * Time is counted in CPU cycles: the runtime accounts the cycles charged since it last set
+ * slice, advances its virtual clock by them, runs the events that are due and delivers the
+ * interrupts that are pending, then reloads slice (with the cycles until the next event). It must leave all guest state
  * (r, hi, lo, fpr, fcsr and fcc, and RAM apart from what the handlers write) and the host FP
  * environment as an exception return would, apart from what the handlers' ABI changes. It
  * may call rt_call: the game's handlers are recompiled functions with RT_CHECK at their
@@ -99,10 +103,12 @@ void rt_host_switch(uint8_t *ram, cpu_t *c, int kind);
 /* rt_fp_trap: the FP exception the board raises, with cause_bit its FCSR cause bit (1 << 15,
  * divide by zero, is the only one raised: by rc_div_s and rc_div_d below), and c->pc the
  * dividing instruction's address (the interpreter stores every instruction's pc, the
- * generated code stores it before each div.s, div.d and recip.s). The runtime does
- * not return from it: on the board the game's catch-all handler runs and ends at the reset
- * vector. A test or stub runtime that does return gets the IEEE result of the operation. */
-void rt_fp_trap(cpu_t *c, uint32_t cause_bit);
+ * generated code stores it before each div.s, div.d and recip.s). With in_delay_slot set the
+ * divide is in a branch's delay slot and c->pc is the branch's address instead (the EPC the
+ * R5000 records, with Cause bit 31, BD); both modes store that. The runtime does not return
+ * from it: on the board the game's catch-all handler runs and ends at the reset vector. A
+ * test or stub runtime that does return gets the IEEE result of the operation. */
+void rt_fp_trap(cpu_t *c, uint32_t cause_bit, int in_delay_slot);
 
 /* rt_bad_target: the interpreter is to fetch from addr, which is not RAM: a call or jump
  * through a null or corrupt pointer, or to the boot ROM (the game's crash handler ends with
@@ -150,10 +156,43 @@ void rt_jump(uint8_t *ram, cpu_t *c, uint32_t addr);
 void rt_set_fcsr(cpu_t *c, uint32_t value);
 uint32_t rt_get_fcsr(const cpu_t *c);
 
+/* The runtime's stops (runtime/core/exc.c, with rt_stop in machine.h; not in the stub
+ * runtimes): rt_stopf is rt_stop(RT_STOP_STATUS, ...). rt_stopv is the same with the message
+ * built from three parts, before (or NULL), the message fmt formats from ap, and after (or
+ * NULL), for a stop wrapper that adds its own context around the message (ld_stop, hw_stop,
+ * the task glue's): the one place a stop message is formatted into a buffer. */
+_Noreturn void rt_stopf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+_Noreturn void rt_stopv(const char *before, const char *after, const char *fmt, va_list ap)
+    __attribute__((format(printf, 3, 0)));
+
 /* rt_log_unrecompiled: when not NULL, called once per distinct address the interpreter is
  * entered at (a RAM address is reported once until interp_forget_entries; any other address
  * each time, and its fetch then stops the process). */
 extern void (*rt_log_unrecompiled)(uint32_t addr);
+
+/* Virtual time counts the work done (Task 4; recompiler.md and runtime.md, "The clock"):
+ * c->slice holds CPU cycles, and the clock converts them to nanoseconds at the measured rate.
+ * RT_COST(c, n) charges a basic block its cost the moment the block is entered, n being the
+ * block's instruction count with its delay slot counted once (one measured MAME cycle is an
+ * instruction to within 0.1%, so the block's cycle cost is its instruction count; see
+ * recompiler.md). It is the first statement of every basic block, after that block's RT_CHECK
+ * where one is present, in generated code; the interpreter charges the same block's cost from
+ * the generated block table at the same address (rt_block_cost below). Because the whole block
+ * is charged on entry, a bus access, loader call or host switch inside the block reads the
+ * same virtual time in both modes. The loader stand-ins and the interrupt dispatch charge
+ * their own measured costs with vclock_charge (machine.h). */
+#define RT_COST(c, n) ((c)->slice -= (int32_t)(n))
+
+/* rt_block_cost: the cycle cost (instruction count) of the basic block that starts at addr, or
+ * 0 when addr starts no block of a recompiled function. The generated func_table.c provides it
+ * (a binary search over rt_blocks[], below); a test harness may provide its own. The
+ * interpreter charges a block this cost on entering it, and charges one instruction at a time
+ * for code outside any recompiled function (where this returns 0). */
+typedef struct rt_block {
+    uint32_t addr; /* the block's leader (first word) */
+    uint32_t cost; /* its instruction count, the delay slot counted once */
+} rt_block_t;
+uint32_t rt_block_cost(uint32_t addr);
 
 /* Interrupt check points, the same in recompiled code and the interpreter: at the entry of
  * every function (and of interp_run) except the stub thunks (whose body is the rt_loader
@@ -163,18 +202,18 @@ extern void (*rt_log_unrecompiled)(uint32_t addr);
  * rt_loader, rt_host_switch) does not check; the callee's entry does. Where the interpreter
  * runs on inline into another function's start that generated C calls (a branch to it, a
  * fall-through off the end, a jump to an unregistered start), the counts differ by that entry
- * check. Each check counts one unit of the runtime's clock; an interrupt is delivered at the
- * check where slice reaches 0.
+ * check. RT_CHECK no longer counts time itself (RT_COST does): it only tests whether the slice
+ * has run out, so an interrupt is delivered at the first check point once the cost charged
+ * since the last reload has driven the slice to 0 or below.
  *
  * at is the guest address execution goes on at after the check, which is the resume pc an
  * interrupt delivered there records (frame + 0x110 and EPC): the function's own address at
  * an entry check, the transfer's target at a backward-transfer check. It is stored in c->pc
- * only on the slow path, just before rt_tick, so the fast path costs one decrement and one
- * compare as before. The interpreter passes the same addresses, so rt_tick sees the same
- * c->pc in both modes. */
+ * only on the slow path, just before rt_tick, so the fast path costs one compare. The
+ * interpreter passes the same addresses, so rt_tick sees the same c->pc in both modes. */
 #define RT_CHECK(ram, c, at)                                                                \
     do {                                                                                    \
-        if (--(c)->slice <= 0) {                                                            \
+        if ((c)->slice <= 0) {                                                              \
             (c)->pc = (at);                                                                 \
             rt_tick((ram), (c));                                                            \
         }                                                                                   \
@@ -353,7 +392,8 @@ static inline void rc_set_fd(cpu_t *c, unsigned n, double d)
 /* --- FP divide -------------------------------------------------------------------------- */
 
 /* div.s, div.d and recip.s (1 / x), in generated code and in the interpreter: the one place
- * an FP division raises the divide-by-zero trap. The game enables that trap: main installs
+ * an FP division raises the divide-by-zero trap. in_delay_slot says whether the divide is in
+ * a branch's delay slot, and is passed on to rt_fp_trap. The game enables that trap: main installs
  * FPU exception handlers through the loader (slot 0x1E8, which also sets the matching FCSR
  * enable), from 0x800C46A0 for cause 5 (handler 0x80150860) and from 0x800C46C0 for cause 3,
  * divide by zero (handler 0x8014FEF0). MAME raises the exception when the enable is set. Here
@@ -366,17 +406,17 @@ static inline void rc_set_fd(cpu_t *c, unsigned n, double d)
 #define RC_FCSR_ENABLE_Z (1u << 10)
 #define RC_FCSR_CAUSE_Z (1u << 15)
 
-static inline float rc_div_s(cpu_t *c, float a, float b)
+static inline float rc_div_s(cpu_t *c, float a, float b, int in_delay_slot)
 {
     if (b == 0.0f && a != 0.0f && isfinite(a) && (c->fcsr & RC_FCSR_ENABLE_Z))
-        rt_fp_trap(c, RC_FCSR_CAUSE_Z);
+        rt_fp_trap(c, RC_FCSR_CAUSE_Z, in_delay_slot);
     return a / b;
 }
 
-static inline double rc_div_d(cpu_t *c, double a, double b)
+static inline double rc_div_d(cpu_t *c, double a, double b, int in_delay_slot)
 {
     if (b == 0.0 && a != 0.0 && isfinite(a) && (c->fcsr & RC_FCSR_ENABLE_Z))
-        rt_fp_trap(c, RC_FCSR_CAUSE_Z);
+        rt_fp_trap(c, RC_FCSR_CAUSE_Z, in_delay_slot);
     return a / b;
 }
 

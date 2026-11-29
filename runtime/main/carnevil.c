@@ -2,7 +2,16 @@
  * own disk image.
  *
  *   carnevil --disk FILE [--overlay FILE] [--nvram FILE] [--seconds N | --frames N]
- *            [--trace FILE] [--quiet]
+ *            [--trace FILE] [--dump-frames DIR [--dump-every N]] [--quiet]
+ *            [--window [--scale N] [--fullscreen] [--unpaced]]
+ *
+ * With --window the picture is shown in a host window (runtime/ui/ui.h) and the machine runs at
+ * the board's speed (runtime/main/pace.c), unless --unpaced. SDL wants its window and its event
+ * loop on the first thread, so in --window mode the machine runs on a thread of its own, which
+ * becomes the scheduler's context, and `main` runs ui_loop; --scale sets a whole-factor window
+ * size and --fullscreen a full-screen one. Closing the window or pressing Escape ends the run
+ * the way a signal does, but with exit status 0; in --window mode SIGINT, SIGTERM and SIGHUP
+ * also end it with status 0 (an interactive window's interrupt is a quit, not an error).
  *
  * --disk is the raw image of the game's hard disk (the user's carnevil.raw), opened
  * read-only; every write the game makes goes to the overlay (runtime/disk/image.c gives its
@@ -50,19 +59,27 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../core/tasks.h"
 #include "../disk/disk.h"
 #include "../hw/hw.h"
 #include "../loader/loader.h"
+#include "../ui/ui.h"
 #include "boot_state.h"
+#include "frames.h"
+#include "le.h"
 #include "machine.h"
+#include "pace.h"
 #include "recomp.h"
 #include "trace.h"
 
@@ -74,26 +91,46 @@
 #define NS_PER_SECOND 1000000000ull
 /* The largest --seconds (final review M3): every time base of the runtime must hold the end
  * of the run. The narrowest is the Voodoo's, picoseconds since power-on in 64 bits (hw.h,
- * voodoo_null.c: virtual ns x 1000 + VOODOO_ENTRY_PS), which wraps after 18,446,744 s, about
+ * voodoo.c: virtual ns x 1000 + VOODOO_ENTRY_PS), which wraps after 18,446,744 s, about
  * 213.5 days; the virtual clock's nanoseconds wrap after about 584 years. 18,000,000 s
  * (about 208 days) leaves the card more than 400,000 s for its own times past the end (a
  * retrace or a command end comes at most a frame or a few milliseconds later). */
 #define MAX_SECONDS 18000000ull
+/* The largest --frames: MAX_SECONDS of the game's frames, 291 rows at 15,750 Hz (measured:
+ * hardware-usage.md, the video timing), 974,226,804 frames, so a frame limit ends within the
+ * card's clock as the largest --seconds does. The 57 Hz frames before the game programs its
+ * timing are shorter and only bring the end earlier. Only a mode with shorter frames, which
+ * the game is not known to program, could pass the wrap, and that ends in the card's named
+ * stop. */
+#define FRAME_ROWS 291ull
+#define LINE_HZ 15750ull
+#define MAX_FRAMES (MAX_SECONDS * LINE_HZ / FRAME_ROWS)
 #define EXIT_FILES 2
+#define MAX_SCALE 64ull /* a whole-factor window size; past this the window is larger than any screen */
+/* The window's read-out buffer: the largest a visible area can be (as frames.c's MAX_PIXELS). */
+#define WIN_MAX_PIXELS (1u << 20)
 
 static const char USAGE[] = "usage: carnevil --disk FILE [--overlay FILE] [--nvram FILE] "
-                            "[--seconds N | --frames N] [--trace FILE] [--quiet]; exit status "
-                            "0 at the limit, 2 for a usage or file error, 3 for a stop, 130 "
-                            "when interrupted by a signal";
+                            "[--sound-rom FILE [--wav FILE]] [--seconds N | --frames N] [--trace FILE] "
+                            "[--dump-frames DIR [--dump-every N]] [--quiet] [--window [--scale N] "
+                            "[--fullscreen] [--unpaced]]; exit status 0 at the limit or when the "
+                            "window is closed, 2 for a usage or file error, 3 for a stop, 130 when "
+                            "interrupted by a signal in a headless run";
 
 static struct {
-    const char *disk, *overlay, *nvram, *trace;
-    uint64_t seconds, frames;
-    int quiet;
+    const char *disk, *overlay, *nvram, *trace, *dump, *soundrom, *wav;
+    uint64_t seconds, frames, dump_every, scale;
+    int quiet, window, fullscreen, unpaced;
 } opt;
 
 static uint8_t *ram;
 static cpu_t cpu;
+static uint32_t *win_xrgb;        /* the window's frame read-out (--window) */
+static int audio_on;              /* the DCS audio device opened (--window; audio is optional) */
+static FILE *wav_file;            /* the --wav capture, open for the run (machine thread only) */
+static uint64_t wav_frames;       /* stereo frames written to it so far */
+static atomic_int quit_requested; /* set by the UI thread, read by the machine thread: atomic so
+                                   * the thread sanitizer sees the hand-off as race-free */
 
 /* One line on stderr, exit 2: a usage or file error. */
 static _Noreturn void refuse(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -140,16 +177,32 @@ static void parse(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
-        const char **value = strcmp(a, "--disk") == 0      ? &opt.disk
-                             : strcmp(a, "--overlay") == 0 ? &opt.overlay
-                             : strcmp(a, "--nvram") == 0   ? &opt.nvram
-                             : strcmp(a, "--trace") == 0   ? &opt.trace
-                                                           : NULL;
+        const char **value = strcmp(a, "--disk") == 0         ? &opt.disk
+                             : strcmp(a, "--overlay") == 0     ? &opt.overlay
+                             : strcmp(a, "--nvram") == 0       ? &opt.nvram
+                             : strcmp(a, "--trace") == 0       ? &opt.trace
+                             : strcmp(a, "--sound-rom") == 0   ? &opt.soundrom
+                             : strcmp(a, "--wav") == 0         ? &opt.wav
+                             : strcmp(a, "--dump-frames") == 0 ? &opt.dump
+                                                               : NULL;
         if (strcmp(a, "--quiet") == 0) {
             opt.quiet = 1;
             continue;
         }
-        if (!value && strcmp(a, "--seconds") != 0 && strcmp(a, "--frames") != 0)
+        if (strcmp(a, "--window") == 0) {
+            opt.window = 1;
+            continue;
+        }
+        if (strcmp(a, "--fullscreen") == 0) {
+            opt.fullscreen = 1;
+            continue;
+        }
+        if (strcmp(a, "--unpaced") == 0) {
+            opt.unpaced = 1;
+            continue;
+        }
+        if (!value && strcmp(a, "--seconds") != 0 && strcmp(a, "--frames") != 0 &&
+            strcmp(a, "--dump-every") != 0 && strcmp(a, "--scale") != 0)
             refuse("%s: not an option (%s)", a, USAGE);
         if (i + 1 == argc)
             refuse("%s needs a value (%s)", a, USAGE);
@@ -157,14 +210,24 @@ static void parse(int argc, char **argv)
             *value = argv[++i];
         } else if (strcmp(a, "--seconds") == 0) {
             opt.seconds = count_arg(a, argv[++i], MAX_SECONDS);
+        } else if (strcmp(a, "--frames") == 0) {
+            opt.frames = count_arg(a, argv[++i], MAX_FRAMES);
+        } else if (strcmp(a, "--scale") == 0) {
+            opt.scale = count_arg(a, argv[++i], MAX_SCALE);
         } else {
-            opt.frames = count_arg(a, argv[++i], UINT32_MAX);
+            opt.dump_every = count_arg(a, argv[++i], MAX_FRAMES);
         }
     }
     if (!opt.disk)
         refuse("no --disk (%s)", USAGE);
     if (opt.seconds && opt.frames)
         refuse("--seconds and --frames together (%s)", USAGE);
+    if (opt.wav && !opt.soundrom)
+        refuse("--wav needs --sound-rom: there is no board to capture without it (%s)", USAGE);
+    if (opt.dump_every && !opt.dump)
+        refuse("--dump-every without --dump-frames (%s)", USAGE);
+    if ((opt.scale || opt.fullscreen || opt.unpaced) && !opt.window)
+        refuse("--scale, --fullscreen and --unpaced need --window (%s)", USAGE);
     if (!opt.overlay)
         opt.overlay = beside(opt.disk, "carnevil.overlay");
     if (!opt.nvram)
@@ -212,10 +275,58 @@ static void check_nvram(void)
     free(dir);
 }
 
-static void hex(const uint8_t d[32], char out[65])
+/* --sound-rom FILE: the DCS2 boot EPROM (sound102.u95), validated and loaded here -- before any
+ * run file is created -- when the user gives it. A bad or wrong-size path refuses in one line, as
+ * the disk and NVRAM paths do. It is optional at this milestone: the board is not clocked into the
+ * run yet (that is a later task, where the EPROM becomes mandatory and defaults beside --disk), so
+ * a plain run without --sound-rom is unaffected and stays trace-neutral. Loading the EPROM resets
+ * and boots the board's (otherwise idle) memory system, which nothing in the run observes. */
+static void check_sound_rom(void)
 {
-    for (int i = 0; i < 32; i++)
-        snprintf(out + 2 * i, 3, "%02x", d[i]);
+    struct stat st;
+    FILE *f;
+    uint8_t *buf;
+    size_t n;
+    char err[256];
+    if (!opt.soundrom)
+        return;
+    if (stat(opt.soundrom, &st) != 0)
+        refuse("%s: %s", opt.soundrom, strerror(errno));
+    if (!S_ISREG(st.st_mode))
+        refuse("%s: not a regular file, so not a sound ROM", opt.soundrom);
+    if ((uint64_t)st.st_size != DCS_BOOTROM_BYTES)
+        refuse("%s: %" PRIu64 " bytes, not the %u of the DCS sound EPROM (sound102.u95)",
+               opt.soundrom, (uint64_t)st.st_size, (unsigned)DCS_BOOTROM_BYTES);
+    buf = malloc(DCS_BOOTROM_BYTES);
+    if (!buf)
+        refuse("out of memory for the sound ROM");
+    f = fopen(opt.soundrom, "rb");
+    n = f ? fread(buf, 1, DCS_BOOTROM_BYTES, f) : 0;
+    if (f)
+        fclose(f);
+    if (n != DCS_BOOTROM_BYTES)
+        refuse("%s: cannot read the sound ROM", opt.soundrom);
+    if (dcs_load_bootrom(buf, DCS_BOOTROM_BYTES, err, sizeof err) != 0)
+        refuse("%s: %s", opt.soundrom, err);
+    free(buf);
+    /* clock the booted board into the run: the live DCS ioctls now reach the real DSP+SDRC board,
+     * which the virtual clock advances on the machine thread so SPORT1 streams into the PCM ring
+     * (the window frame tick drains it to audio). Without --sound-rom the board stays inactive and
+     * the synthesised stub serves the run, trace-neutral. */
+    dcs_activate();
+}
+
+/* The PCM the live board streamed, reported at the end of a run (an at-stop function, machine
+ * thread). Only when the board was clocked in and not --quiet: the proof a --sound-rom run played. */
+static void report_sound(void)
+{
+    uint64_t produced = 0, dropped = 0;
+    uint32_t high_water = 0;
+    if (opt.quiet || !dcs_active())
+        return;
+    dcs_pcm_stats(&produced, &dropped, &high_water);
+    fprintf(stderr, "carnevil: DCS audio: %" PRIu64 " PCM frames produced, %" PRIu64 " dropped, "
+            "ring high-water %" PRIu32 "\n", produced, dropped, high_water);
 }
 
 /* GAME.EXE from the open image's file system, checked against recomp_exe_sha256; its size in
@@ -241,7 +352,7 @@ static uint8_t *read_game_exe(uint32_t *size, const char *through)
     if (n != (int)st.size)
         refuse("%s: cannot read %s from the disk's file system%s", opt.disk, GAME_EXE, through);
     sha256(data, st.size, digest);
-    hex(digest, got);
+    hex_of(digest, 32, got);
     if (strcmp(got, recomp_exe_sha256) != 0)
         refuse("%s: %s has SHA-256 %s%s; this program was generated from the one with SHA-256 "
                "%s", opt.disk, GAME_EXE, got, through, recomp_exe_sha256);
@@ -251,16 +362,11 @@ static uint8_t *read_game_exe(uint32_t *size, const char *through)
 
 /* --- RAM and the entry state ----------------------------------------------------------- */
 
-static uint32_t word_at(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
 /* exe-format.md: header word 1 is the load address (and the entry), the image is file bytes
  * 8 on, copied to it. The only code that fills guest RAM directly. */
 static void load_image(const uint8_t *exe, uint32_t size)
 {
-    uint32_t load = word_at(exe + 4), n = size - EXE_HEADER;
+    uint32_t load = le32(exe + 4), n = size - EXE_HEADER;
     if (load != BOOT_ENTRY)
         refuse("%s: %s loads at 0x%08" PRIX32 ", not at the entry 0x%08X of "
                "config/boot_state.toml", opt.disk, GAME_EXE, load, BOOT_ENTRY);
@@ -297,22 +403,346 @@ static void time_up(void *arg)
     trace_end(how);
 }
 
-int main(int argc, char **argv)
+/* --- the WAV capture (--wav) ---------------------------------------------------------------- */
+
+static void put_le(uint8_t *p, uint32_t v, int bytes)
+{
+    for (int i = 0; i < bytes; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* The 44-byte header of a 16-bit stereo PCM WAV of `frames` frames at `rate` Hz. */
+static void wav_header(uint8_t h[44], uint32_t rate, uint64_t frames)
+{
+    uint32_t data = (uint32_t)(frames * 4 > 0xFFFFFFD0u ? 0xFFFFFFD0u : frames * 4);
+    memcpy(h, "RIFF", 4);
+    put_le(h + 4, data + 36, 4);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    put_le(h + 16, 16, 4);
+    put_le(h + 20, 1, 2); /* PCM */
+    put_le(h + 22, 2, 2); /* stereo */
+    put_le(h + 24, rate, 4);
+    put_le(h + 28, rate * 4, 4);
+    put_le(h + 32, 4, 2);  /* block align */
+    put_le(h + 34, 16, 2); /* bits */
+    memcpy(h + 36, "data", 4);
+    put_le(h + 40, data, 4);
+}
+
+/* dcs_pcm_rate follows the DSP's timer registers, which the firmware reprograms while it boots,
+ * so a single read at an arbitrary moment can be a transient value (seen: 48780, 65573 at a stop
+ * 1 s and 20 s in). The rate of the file is the one that carried the most frames. */
+#define WAV_RATES 8
+static struct { uint32_t rate; uint64_t frames; } wav_rates[WAV_RATES];
+
+static void wav_note_rate(uint64_t frames)
+{
+    uint32_t rate = dcs_pcm_rate();
+    for (int i = 0; i < WAV_RATES; i++) {
+        if (wav_rates[i].frames == 0 || wav_rates[i].rate == rate) {
+            wav_rates[i].rate = rate;
+            wav_rates[i].frames += frames;
+            return;
+        }
+    }
+}
+
+static uint32_t wav_rate(void)
+{
+    int best = 0;
+    for (int i = 1; i < WAV_RATES; i++)
+        if (wav_rates[i].frames > wav_rates[best].frames)
+            best = i;
+    return wav_rates[best].frames ? wav_rates[best].rate : dcs_pcm_rate();
+}
+
+/* Machine thread: pop everything the board has streamed and append it to the WAV. Lock-free and
+ * wall-clock-free; called from the once-per-frame hook, the same cadence that feeds audio_push. */
+static void wav_drain(void)
+{
+    int16_t out[1024 * 2];
+    uint8_t bytes[sizeof out];
+    size_t n;
+    if (!wav_file)
+        return;
+    while ((n = dcs_pcm_drain(out, 1024)) > 0) {
+        wav_note_rate(n);
+        for (size_t i = 0; i < n * 2; i++)
+            put_le(bytes + i * 2, (uint16_t)out[i], 2);
+        if (fwrite(bytes, 4, n, wav_file) != n)
+            rt_stop(RT_STOP_STATUS, "%s: cannot write the WAV capture: %s", opt.wav,
+                    strerror(errno));
+        wav_frames += n;
+        if (audio_on) /* a --window --wav run: the one drain feeds both */
+            audio_push(out, n);
+    }
+}
+
+/* At stop: the last frames, then the header's sizes fixed up, then closed. */
+static void wav_close(void)
+{
+    uint8_t h[44];
+    uint32_t rate;
+    if (!wav_file)
+        return;
+    wav_drain();
+    rate = wav_rate();
+    wav_header(h, rate, wav_frames);
+    if (fseek(wav_file, 0, SEEK_SET) != 0 || fwrite(h, 1, sizeof h, wav_file) != sizeof h)
+        fprintf(stderr, "carnevil: %s: cannot finish the WAV header\n", opt.wav);
+    if (fclose(wav_file) != 0)
+        fprintf(stderr, "carnevil: %s: cannot close the WAV: %s\n", opt.wav, strerror(errno));
+    wav_file = NULL;
+    if (!opt.quiet)
+        fprintf(stderr, "carnevil: WAV capture: %" PRIu64 " stereo frames at %" PRIu32 " Hz to %s\n",
+                wav_frames, rate, opt.wav);
+}
+
+/* --wav: create the file (placeholder header) and register its close. Before the run starts. */
+static void wav_begin(void)
+{
+    uint8_t h[44];
+    if (!opt.wav)
+        return;
+    wav_file = fopen(opt.wav, "wb");
+    wav_header(h, dcs_pcm_rate(), 0);
+    if (!wav_file || fwrite(h, 1, sizeof h, wav_file) != sizeof h)
+        refuse("%s: %s", opt.wav, strerror(errno));
+    rt_at_stop(wav_close);
+}
+
+/* The headless frame hook of a --wav run (machine thread, at the retrace): drain the ring to the
+ * file, and keep a --dump-frames dump going, as the window's tick does. */
+/* CARNEVIL_INPUT_SCRIPT (headless --wav runs, diagnostic): press PORT1 buttons at fixed VIRTUAL
+ * times so a run is reproducible and can be lined up against a MAME capture driven the same way.
+ * Format "kind@seconds[,kind@seconds...]", kind = coin | start | fire (fire = the P1 gun trigger,
+ * held 0.25 s); seconds of guest time since power-on. Each press holds 0.25 s. The PORT1 bits are
+ * active-low: COIN1 0x0001, START1 0x0004 (the same bits the window's keyboard uses). */
+#define SCRIPT_MAX 32
+static struct { int kind; uint64_t at_ns; } script[SCRIPT_MAX];
+static int script_n = -1;
+
+static void input_script_tick(void)
+{
+    static const uint16_t bit[2] = {0x0001u, 0x0004u}; /* coin, start */
+    uint64_t now = machine.now, hold = 250000000ull;
+    uint16_t clear = 0;
+    int fire = 0;
+    if (script_n < 0) {
+        const char *s = getenv("CARNEVIL_INPUT_SCRIPT");
+        script_n = 0;
+        while (s && *s && script_n < SCRIPT_MAX) {
+            int kind = !strncmp(s, "coin@", 5) ? 0 : !strncmp(s, "start@", 6) ? 1
+                     : !strncmp(s, "fire@", 5) ? 2 : -1;
+            const char *at = strchr(s, '@');
+            if (kind < 0 || !at)
+                break;
+            script[script_n].kind = kind;
+            script[script_n].at_ns = (uint64_t)(atof(at + 1) * 1e9);
+            script_n++;
+            s = strchr(s, ',');
+            s = s ? s + 1 : NULL;
+        }
+    }
+    for (int i = 0; i < script_n; i++) {
+        if (now < script[i].at_ns || now >= script[i].at_ns + hold)
+            continue;
+        if (script[i].kind == 2)
+            fire = 1;
+        else
+            clear |= bit[script[i].kind];
+    }
+    if (script_n > 0) {
+        ioasic_live_clear_port1(clear);
+        gun_set_aim(200, 128, 1, fire);
+    }
+}
+
+static void wav_frame_tick(void *arg)
+{
+    (void)arg;
+    input_script_tick();
+    wav_drain();
+    if (opt.dump)
+        frames_dump_frame();
+}
+
+/* --- the window (--window) ----------------------------------------------------------------- */
+
+/* The end of a --window run the user asked to quit (the window's close, Escape, or a signal in
+ * window mode): the clean shutdown, like a signal's, but exit 0 -- the NVRAM is saved, the
+ * overlay flushed and the trace closed by the at-stop functions. Runs on the machine thread
+ * (the one holding the task baton: trace_end reads the guest state), from the frame hook or from
+ * rt_poll_signal. */
+static _Noreturn void end_window(void)
+{
+    trace_end("window closed");
+}
+
+/* rt_catch_signals' end in --window mode: a signal is a quit, not an interruption (exit 0). */
+static _Noreturn void window_signal_end(int sig)
+{
+    (void)sig;
+    end_window();
+}
+
+/* ui_quit_request's callback, called on the UI (main) thread when the user closes the window or
+ * presses Escape: it only sets the flag the machine thread's frame hook reads, so the shutdown
+ * runs on the machine thread through the same path a signal takes. */
+static void request_quit(void)
+{
+    atomic_store(&quit_requested, 1);
+}
+
+/* SPIKE verification (CARNEVIL_GUN_DEBUG): read back the game's OWN gun-poll results from guest
+ * RAM, so we see whether the game accepted our injected aim as a live on-screen crosshair, not
+ * just that the ADC registers held our bytes. fn_800D4F6C latches, for P1: the raw 12-bit X at
+ * 0x801E70B0 and raw Y at 0x70B4, the on-screen/valid flag (X-high bit 0x40) at 0x70B8, and the
+ * calibrated screen position (clamped to 1..399 / 1..255) at 0x70CC (X) and 0x70D0 (Y). Logged
+ * only when they change, to keep the frame hook quiet. */
+static void gun_debug_readback(void)
+{
+    static int on = -1;
+    static uint32_t last_x = 0xFFFFFFFFu, last_f = 0xFFFFFFFFu;
+    uint32_t rawx, rawy, flag, scrx, scry;
+    if (on < 0)
+        on = getenv("CARNEVIL_GUN_DEBUG") ? 1 : 0;
+    if (!on)
+        return;
+    rawx = mem_r32(ram, &cpu, 0x801E70B0u);
+    rawy = mem_r32(ram, &cpu, 0x801E70B4u);
+    flag = mem_r32(ram, &cpu, 0x801E70B8u);
+    scrx = mem_r32(ram, &cpu, 0x801E70CCu);
+    scry = mem_r32(ram, &cpu, 0x801E70D0u);
+    if (scrx == last_x && flag == last_f)
+        return;
+    last_x = scrx;
+    last_f = flag;
+    fprintf(stderr, "carnevil: SPIKE GUN game-poll: rawX=0x%03X rawY=0x%03X onscreen-flag=0x%02X "
+            "-> screen (%d,%d)\n", (unsigned)(rawx & 0xFFFu), (unsigned)(rawy & 0x3FFu),
+            (unsigned)(flag & 0xFFu), (int)scrx, (int)scry);
+}
+
+/* SPIKE: inject a known linear gun calibration into the game's calib constants every frame, so
+ * the mouse aim (sent in screen coordinates) lands the crosshair where the mouse points. The
+ * game's gun poll (fn_800D4F6C) computes screenX = (rawX - offX)/sclX and screenY = Cy -
+ * (rawY - offY)/sclY, with offX/sclX at 0x801E70C4/70BC, offY/sclY at 0x801E70C8/70C0, and the
+ * ROM constant Cy at 0x8016FC6C. Choosing sclX = +SCL_X, offX = 0, sclY = -SCL_Y, offY = SCL_Y*Cy
+ * makes the game recover screenX = rawX/SCL_X and screenY = rawY/SCL_Y exactly, i.e. the screen
+ * position gun_set_aim encoded (raw = screen*scale). The game's own (default/NVRAM) calibration is
+ * overwritten each frame, so an uncalibrated NVRAM no longer matters for aiming. Machine thread,
+ * same as the game's poll -- no cross-thread access. Disable with CARNEVIL_GUN_NOCALIB. */
+static void inject_gun_calib(void)
+{
+    static int on = -1;
+    static uint32_t sclx_b, offx_b, scly_b, offy_b;
+    static int ready;
+    if (on < 0)
+        on = getenv("CARNEVIL_GUN_NOCALIB") ? 0 : 1;
+    if (!on)
+        return;
+    if (!ready) {
+        uint32_t cy_b = mem_r32(ram, &cpu, 0x8016FC6Cu);
+        float cy, sclx = (float)GUN_CAL_SCL_X, offx = 0.0f;
+        float scly = -(float)GUN_CAL_SCL_Y, offy;
+        memcpy(&cy, &cy_b, 4);
+        offy = (float)GUN_CAL_SCL_Y * cy;
+        memcpy(&sclx_b, &sclx, 4);
+        memcpy(&offx_b, &offx, 4);
+        memcpy(&scly_b, &scly, 4);
+        memcpy(&offy_b, &offy, 4);
+        ready = 1;
+        if (getenv("CARNEVIL_GUN_DEBUG"))
+            fprintf(stderr, "carnevil: SPIKE GUN calib injected: sclX=%g offX=%g sclY=%g "
+                    "offY=%g (Cy=%g)\n", (double)sclx, (double)offx, (double)scly, (double)offy,
+                    (double)cy);
+    }
+    mem_w32(ram, &cpu, 0x801E70BCu, sclx_b); /* sclX */
+    mem_w32(ram, &cpu, 0x801E70C4u, offx_b); /* offX */
+    mem_w32(ram, &cpu, 0x801E70C0u, scly_b); /* sclY */
+    mem_w32(ram, &cpu, 0x801E70C8u, offy_b); /* offY */
+}
+
+/* Esc-pause (window.c publishes it through ui_paused): a REAL pause -- freeze virtual time here, at
+ * the frame boundary on the machine thread, so no guest instructions run and enemies stop. The
+ * wait always has two escapes so the window can still close: the UI thread's own quit (the close
+ * button / Cmd-Q sets quit_requested) and a signal (SIGINT/TERM/HUP, which rt_poll_signal turns
+ * into the clean window shutdown). The UI thread can always clear the pause (Esc again), so there
+ * is no deadlock. nanosleep keeps it idle, not a busy spin. */
+static void pause_wait(void)
+{
+    while (ui_paused()) {
+        struct timespec ts = {0, 8 * 1000 * 1000}; /* 8 ms */
+        rt_poll_signal();              /* a pending signal ends the run here (does not return) */
+        if (atomic_load(&quit_requested))
+            end_window();              /* close / Cmd-Q while paused: clean exit 0 (does not return) */
+        nanosleep(&ts, NULL);
+    }
+}
+
+/* The card's once-per-frame hook in --window mode (machine thread, at the retrace): end the run
+ * if the user has asked to quit, freeze while Esc-paused, hand the displayed frame to the window,
+ * keep the gun calibration injected, drain the DCS PCM ring to audio, dump it when --dump-frames
+ * is also set, then pace to the board's speed unless --unpaced. */
+static void window_frame_tick(void *arg)
+{
+    int w = 0, h = 0, number;
+    (void)arg;
+    if (atomic_load(&quit_requested))
+        end_window();
+    pause_wait(); /* if Esc-paused, block here until resumed / quit -- virtual time stops */
+    number = voodoo_screen(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
+    if (number >= 0)
+        ui_frame(win_xrgb, w, h);
+    inject_gun_calib();   /* keep the mouse aim landing the crosshair (game's NVRAM calib is unset) */
+    gun_debug_readback(); /* CARNEVIL_GUN_DEBUG: observe the game's own gun poll */
+    /* drain the DCS PCM ring to the audio device. The drain is lock-free and never blocks the
+     * machine thread; a small stack buffer flushes the whole ring in chunks. Until the board is
+     * clocked into the live run (Task 9) the ring is empty, so this is a no-op here. */
+    if (wav_file) {
+        wav_drain(); /* also feeds the audio device when it is open */
+    } else if (audio_on) {
+        int16_t out[1024 * 2];
+        size_t n;
+        while ((n = dcs_pcm_drain(out, 1024)) > 0)
+            audio_push(out, n);
+    }
+    if (opt.dump)
+        frames_dump_frame();
+    if (!opt.unpaced)
+        pace_frame(voodoo_ps_to_ns(voodoo_frame_time_ps()));
+}
+
+/* --- the run ------------------------------------------------------------------------------- */
+
+/* Start-up and the run (carnevil.c's top comment). In --window mode this runs on the machine
+ * thread, which becomes the scheduler's context (tasks_reset); headless it runs on main. It does
+ * not return: the run ends through trace_end, trace_interrupted or rt_stop, which exit. */
+static _Noreturn void run_machine(void)
 {
     char err[1024];
     uint8_t *exe;
     uint32_t size;
 
-    parse(argc, argv);
     machine_reset();
     hw_reset();
     loader_reset();
     tasks_reset();
-    /* from here a signal only sets a flag; the first check point after it ends the run */
-    rt_catch_signals(trace_interrupted);
+    /* from here a signal only sets a flag; the first check point after it ends the run.
+     * Headless, a signal interrupts (exit 130); in --window mode it is a quit (exit 0). */
+    rt_catch_signals(opt.window ? window_signal_end : trace_interrupted);
 
     check_disk();
     check_nvram();
+    check_sound_rom();
+    /* the dump folder is checked here, before the overlay and the NVRAM are created: a
+     * folder the program cannot write is the user's error, refused in one line (Review
+     * Focus 5), not a stop part way through a run that has already made files. */
+    if (opt.dump) {
+        const char *why = frames_dir_error(opt.dump);
+        if (why)
+            refuse("--dump-frames %s: %s", opt.dump, why);
+    }
     if (img_open(opt.disk, NULL, err, sizeof err) != 0)
         refuse("%s", err);
     free(read_game_exe(&size, ""));
@@ -323,6 +753,8 @@ int main(int argc, char **argv)
     exe = read_game_exe(&size, " (through the overlay)");
     cmos_load(opt.nvram);
     rt_at_stop(img_flush);
+    rt_at_stop(report_sound); /* the PCM the live board streamed, at the end of a --sound-rom run */
+    wav_begin();              /* --wav: the capture file, drained once per frame */
     /* from here a host I/O error on the image or the overlay stops, naming the file: it is
      * not the game's disk error, so it must not reach the game as the loader's -1 */
     img_set_host_error(host_io_failed);
@@ -338,9 +770,64 @@ int main(int argc, char **argv)
     trace_attach(ram, &cpu, opt.frames, opt.quiet);
     if (opt.seconds)
         vclock_at(opt.seconds * NS_PER_SECOND, time_up, NULL);
+    /* the dump's frames.txt is opened here, where a host-I/O error is a stop: the folder was
+     * checked above, so this fails only on something unknowable until the run (a file in the
+     * way, a full disk), which stops the runtime naming the file. */
+    if (opt.dump)
+        frames_begin(opt.dump, opt.dump_every);
+    /* in --window mode the card's frame hook drives the window (and the dump too, if any), so it
+     * takes the hook after frames_begin; the pacing starts here, at the entry (virtual time 0) */
+    if (opt.wav && !opt.window)
+        voodoo_set_frame_hook(wav_frame_tick, NULL);
+    if (opt.window) {
+        char aerr[256];
+        voodoo_set_frame_hook(window_frame_tick, NULL);
+        /* open the audio device at the board's stereo output rate. Audio is optional: on -1 the
+         * window runs silent (audio_open names the reason). The frame tick drains the ring into it. */
+        audio_on = audio_open((int)dcs_pcm_rate(), 2, aerr, sizeof aerr) == 0;
+        if (!audio_on && !opt.quiet)
+            fprintf(stderr, "carnevil: %s; the window runs without sound\n", aerr);
+        if (!opt.unpaced)
+            pace_start();
+    }
 
     rt_call(ram, &cpu, BOOT_ENTRY);
     rt_stop(RT_STOP_STATUS, "GAME.EXE's entry 0x%08X returned (pc as last stored 0x%08" PRIX32
             "): `_start` ends in a jump to main, whose scheduler never returns", BOOT_ENTRY,
             cpu.pc);
+}
+
+static void *machine_thread(void *arg)
+{
+    (void)arg;
+    run_machine(); /* does not return: the run ends by exiting the whole program */
+}
+
+int main(int argc, char **argv)
+{
+    parse(argc, argv);
+
+    if (!opt.window) {
+        run_machine(); /* headless: never returns */
+        return 0;      /* unreachable */
+    }
+
+    /* --window: open the window before any run file is created (so a window that cannot start is
+     * one clean line and exit 2, like the other file errors), then run the machine on its own
+     * thread and keep this, the first thread, for the window's event loop (ui_loop). */
+    {
+        char err[1024];
+        pthread_t t;
+        if (ui_open((int)opt.scale, opt.fullscreen, err, sizeof err) != 0)
+            refuse("%s", err);
+        win_xrgb = malloc((size_t)WIN_MAX_PIXELS * sizeof *win_xrgb);
+        if (!win_xrgb)
+            refuse("out of memory for the window's frame buffer");
+        ui_quit_request(request_quit);
+        if (pthread_create(&t, NULL, machine_thread, NULL) != 0)
+            refuse("cannot start the machine thread: %s", strerror(errno));
+        ui_loop();          /* until the machine ends the program, or the user quits */
+        pthread_join(t, NULL); /* the machine thread ends the program; this is for tidiness */
+        return 0;
+    }
 }

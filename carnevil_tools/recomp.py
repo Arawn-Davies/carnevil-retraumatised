@@ -25,14 +25,18 @@ emitted here, with the order of the reference interpreter (runtime/interp/interp
 - a host-switch point (`Analysis.host_switches`; the interpreter finds the same points with
   `rt_switch_kind`): the slot, `rt_host_switch(ram, c, RT_SWITCH_<KIND>)`, then for a resume
   (a `jr ra`) the code at addr + 8, for a yield or an exit (a `j`) `return`;
-- `break`: `rt_break(ram, c, addr, code)`, then the next instruction;
+- `break`: `rt_break(ram, c, addr, code, 0)`, then the next instruction; in a delay slot
+  `rt_break(ram, c, branch, code, 1)`, with the branch's address (the EPC the R5000 records,
+  with Cause bit 31, BD);
 - `RT_CHECK(ram, c, <pc>)` at entry, with the function's address, and, after the slot,
   before every `goto` to an address at or below the transfer's own, with the target; never
   before a transfer that leaves through a call (the callee's entry checks; see recomp.h).
   The address is the one the interpreter passes at the same check, and the resume pc an
   interrupt delivered there records;
 - `c->pc = <addr>;` before each FP divide (emit.DIVIDES: `div.s`, `div.d`, `recip.s`), in
-  every build, so that rt_fp_trap raises with the dividing instruction's address;
+  every build, so that rt_fp_trap raises with the dividing instruction's address; in a delay
+  slot `c->pc = <branch>;` and the divide's delay-slot flag set, so that it raises with the
+  branch's address and BD. A delay slot's copy under its own label (above) is not in a slot;
 - a function whose code can run off its end calls the function starting there, then
   returns; `RecompileError` if none does;
 - a function in a stub block is a thunk whose body is the `rt_loader` call; a function the
@@ -54,18 +58,28 @@ when complete, so a folder with a manifest is always a complete output. The only
 `recompile` ever deletes that it did not create is out_dir itself, and only when it holds a
 manifest.toml; on any failure the folders this run created are removed and an existing
 output is left as it was.
+
+The manifest names the recompiler's format (MANIFEST_FORMAT, raised whenever the generated
+code or the manifest changes shape, so code from an older recompiler is never built against
+a newer runtime) and the SHA-256 of the functions file it was made from (empty when
+`recompile` is not given one). `check_generated` compares both with this recompiler and a
+functions file: `make carnevil` refuses a stale folder through it (M2 review M8).
 """
 import dataclasses
+import hashlib
 import os
 import re
 import shutil
 import tempfile
+import tomllib
 
 from carnevil_tools import emit, functions, mips
 
 FUNCTIONS_PER_FILE = 64
 MANIFEST = "manifest.toml"
-MANIFEST_FORMAT = 1
+# 2: the manifest's functions_sha256; the delay-slot flag of rt_break and the divides
+# 3: RT_COST per basic block and the rt_blocks table (Task 4, virtual time counts instructions)
+MANIFEST_FORMAT = 3
 
 _M32 = 0xFFFFFFFF
 _TRANSFERS = frozenset(("branch", "branch_likely", "jump", "jump_reg", "call", "call_reg"))
@@ -136,10 +150,17 @@ class _Function:
         self.wordset = set(self.words)
         self.starts = {f.addr for f in analysis.functions}
         self.tables = {t.jr_addr: t for t in analysis.jump_tables}
+        self.blocks = dict(functions.basic_blocks(image, analysis, fn))  # leader -> cost (Task 4)
         self.unresolved = []  # each `jr` (not on ra) left to rt_jump
         self.callees = set()
         self.labels = set()
         self.lines = []
+
+    def cost(self, addr):
+        """RT_COST charging the basic block that begins at addr, or nothing when addr begins
+        no block (it is not a leader)."""
+        n = self.blocks.get(addr)
+        return [f"RT_COST(c, {n});"] if n else []
 
     # --- where control goes ------------------------------------------------------------
 
@@ -183,18 +204,24 @@ class _Function:
 
     # --- instructions ------------------------------------------------------------------
 
-    def straight(self, insn, addr):
-        if insn.mnemonic == "break":
-            return [f"rt_break(ram, c, {_u(addr)}, {_u(insn.word >> 6 & 0xFFFFF)});"]
+    def straight(self, insn, addr, branch=None):
+        """Lines for a non-transfer at addr; branch: the address of the transfer whose delay
+        slot addr is, or None when addr is not run as a delay slot."""
+        slot = branch is not None
+        if insn.mnemonic == "break":  # the EPC: the branch's address in a slot (BD)
+            return [f"rt_break(ram, c, {_u(branch if slot else addr)}, "
+                    f"{_u(insn.word >> 6 & 0xFFFFF)}, {int(slot)});"]
         try:
-            lines = emit.statement(insn, addr)
+            lines = emit.statement(insn, addr, in_delay_slot=slot)
             if insn.mnemonic in emit.DIVIDES:  # the pc rt_fp_trap raises with, in every build
-                return [f"c->pc = {_u(addr)};"] + lines
+                return [f"c->pc = {_u(branch if slot else addr)};"] + lines
             return self.trace(addr) + lines if insn.mnemonic in emit.ACCESSES else lines
         except emit.UnsupportedInstruction:
             raise RecompileError(addr, f"unsupported instruction {insn.mnemonic}") from None
 
-    def delay_slot(self, addr):
+    def delay_slot(self, addr, as_slot=True):
+        """Lines for the delay slot of the transfer at addr: run as its slot, or (as_slot
+        false) as the copy under its own label, reached by a branch to it."""
         slot = addr + 4
         if not self.image.contains(slot) or self.stub_slot(slot) is not None:
             raise RecompileError(addr, "the delay slot is not in the file")
@@ -202,7 +229,7 @@ class _Function:
         if insn.kind in _TRANSFERS:
             raise RecompileError(slot, f"control transfer {insn.mnemonic} in the delay slot "
                                        f"of {addr:08X}")
-        return self.straight(insn, slot)
+        return self.straight(insn, slot, addr if as_slot else None)
 
     def control(self, insn, addr):
         """Lines for a control transfer and its slot; whether execution can go on at
@@ -280,6 +307,7 @@ class _Function:
                 self.run_on(nxt, last)
             if addr in self.labels:
                 self.lines.append(f"{_label(addr)}:;")
+            self.lines += _indent(self.cost(addr))  # RT_COST, the first statement of the block
             insn = self.insn(addr)
             if insn.kind not in _TRANSFERS:
                 self.lines += _indent(self.straight(insn, addr))
@@ -297,7 +325,8 @@ class _Function:
                     self.labels.add(addr + 8)
                     self.lines.append(f"    goto {_label(addr + 8)};")
                 self.lines.append(f"{_label(addr + 4)}:;")
-                self.lines += _indent(self.delay_slot(addr))
+                self.lines += _indent(self.cost(addr + 4))  # the copy is its own block
+                self.lines += _indent(self.delay_slot(addr, as_slot=False))
                 nxt = addr + 8
             i += 2 if i + 1 < len(self.words) and self.words[i + 1] == addr + 4 else 1
         if nxt is not None:
@@ -333,6 +362,7 @@ class Manifest:
 
     format: int
     exe_sha256: str
+    functions_sha256: str  # of the functions file the analysis was read from, or ""
     functions: int
     files: int
     stubs: int
@@ -366,18 +396,54 @@ def _switch_kind(analysis):
             "    return -1;", "}"]
 
 
-def _sources(image, analysis, trace_pc=False):
+def all_blocks(image, analysis):
+    """Every basic block (leader, cost) of every function, sorted by leader, for the generated
+    rt_blocks table and for a test harness's block registry (Task 4). Leaders are unique: no
+    two functions share a word."""
+    out = []
+    for fn in sorted(analysis.functions, key=lambda f: f.addr):
+        out.extend(functions.basic_blocks(image, analysis, fn))
+    out.sort()
+    return out
+
+
+def _block_table(blocks):
+    """The lines of rt_blocks[] and rt_block_cost in func_table.c: a binary search over every
+    basic block's leader and cost, so the interpreter charges a block the same cost the emitter
+    charges with RT_COST at the same address (recompiler.md, "The clock follows the work")."""
+    entries = [f"    {{{_u(a)}, {n}u}}," for a, n in blocks]
+    return [
+        "/* every basic block's leader and cost (its instruction count), ascending */",
+        "static const rt_block_t blocks[] = {", *entries, "};", "",
+        "uint32_t rt_block_cost(uint32_t addr)", "{",
+        "    size_t lo = 0, hi = sizeof blocks / sizeof blocks[0];",
+        "    while (lo < hi) {",
+        "        size_t mid = lo + (hi - lo) / 2;",
+        "        if (blocks[mid].addr < addr)",
+        "            lo = mid + 1;",
+        "        else if (blocks[mid].addr > addr)",
+        "            hi = mid;",
+        "        else",
+        "            return blocks[mid].cost;",
+        "    }",
+        "    return 0;",
+        "}"]
+
+
+def _sources(image, analysis, trace_pc=False, functions_sha256=""):
     """{file name: text} of every C file, and the Manifest. Raises RecompileError."""
     fns = sorted(analysis.functions, key=lambda f: f.addr)
     sha = analysis.exe_sha256
     if not re.fullmatch(r"(?:[0-9a-f]{64})?", sha):
         raise ValueError(f"exe_sha256 {sha!r} is not a SHA-256 (64 lowercase hex digits) or "
                          "empty")
-    texts, unresolved = [], 0
+    texts, unresolved, blocks = [], 0, []
     for fn in fns:
         emitted = _Function(image, analysis, fn, trace_pc)
         texts.append(emitted.text(prototypes=False))
         unresolved += len(emitted.unresolved)
+        blocks.extend(emitted.blocks.items())
+    blocks.sort()
     files = {"funcs.h": _HEAD.format(name="funcs.h", sha=sha) + "\n".join(
         ["#ifndef FUNCS_H", "#define FUNCS_H", "", '#include "recomp.h"', ""]
         + [_prototype(f.addr) + ";" for f in fns] + ["", "#endif"]) + "\n"}
@@ -403,11 +469,11 @@ def _sources(image, analysis, trace_pc=False):
          "            return table[mid].fn;",
          "    }",
          "    return NULL;",
-         "}", "", *_switch_kind(analysis), "",
+         "}", "", *_switch_kind(analysis), "", *_block_table(blocks), "",
          "/* the SHA-256 of the EXE this code was generated from (manifest.toml's exe_sha256) */",
          f'const char recomp_exe_sha256[] = "{sha}";']) + "\n"
     stubs = sum(any(lo <= f.addr < hi for lo, hi in analysis.stub_blocks) for f in fns)
-    manifest = Manifest(MANIFEST_FORMAT, sha, len(fns),
+    manifest = Manifest(MANIFEST_FORMAT, sha, functions_sha256, len(fns),
                         -(-len(fns) // FUNCTIONS_PER_FILE), stubs, len(analysis.interpreted),
                         len(analysis.jump_tables), unresolved)
     return files, manifest
@@ -420,11 +486,12 @@ def _manifest_toml(m):
                       for k, v in dataclasses.asdict(m).items()))
 
 
-def recompile(image, analysis, out_dir, trace_pc=False):
+def recompile(image, analysis, out_dir, trace_pc=False, functions_sha256=""):
     """Write the C of every function of `analysis` (made from the ExeImage `image`) to
-    out_dir; the Manifest. trace_pc: as for `function_c`. Raises RecompileError (nothing is
-    written), ValueError when the image is not the one the analysis was made from or out_dir
-    exists without a manifest.toml (it is left as it is), OSError."""
+    out_dir; the Manifest. trace_pc: as for `function_c`. functions_sha256: the SHA-256 of
+    the functions file `analysis` was read from, for the manifest. Raises RecompileError
+    (nothing is written), ValueError when the image is not the one the analysis was made from
+    or out_dir exists without a manifest.toml (it is left as it is), OSError."""
     if image.sha256 != analysis.exe_sha256:
         raise ValueError(f"the EXE has SHA-256 {image.sha256 or '(none)'}, the functions were "
                          f"analysed from SHA-256 {analysis.exe_sha256 or '(none)'}")
@@ -433,7 +500,7 @@ def recompile(image, analysis, out_dir, trace_pc=False):
             os.path.isdir(out_dir) and os.path.isfile(os.path.join(out_dir, MANIFEST))):
         raise ValueError(f"{out_dir} exists and holds no {MANIFEST}: it is not a recompile "
                          "output, so it is not replaced")
-    files, manifest = _sources(image, analysis, trace_pc)
+    files, manifest = _sources(image, analysis, trace_pc, functions_sha256)
     parent, base = os.path.split(out_dir)
     parent = parent or os.curdir
     os.makedirs(parent, exist_ok=True)
@@ -463,3 +530,34 @@ def recompile(image, analysis, out_dir, trace_pc=False):
     if aside is not None:
         shutil.rmtree(aside)
     return manifest
+
+
+def file_sha256(path):
+    """The SHA-256 of a file's bytes, in hex."""
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def check_generated(out_dir, functions_path):
+    """None when out_dir's manifest names this recompiler's format and the functions file at
+    functions_path (its SHA-256); otherwise what differs, ending "run make recomp", which
+    writes the manifest again: a manifest that cannot be read is one. Raises OSError when the
+    functions file cannot be read, which a recompile cannot fix."""
+    path = os.path.join(out_dir, MANIFEST)
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except OSError as exc:
+        return f"{exc}: run make recomp"
+    except tomllib.TOMLDecodeError as exc:
+        return f"{path} cannot be read ({exc}): run make recomp"
+    found = data.get("format")
+    if found != MANIFEST_FORMAT:
+        return (f"{out_dir} was written by recompiler format {found}, and this recompiler "
+                f"writes format {MANIFEST_FORMAT}: run make recomp")
+    want, have = file_sha256(functions_path), data.get("functions_sha256")
+    if have != want:
+        return (f"{out_dir} was recompiled from a functions file with SHA-256 "
+                f"{have or '(not recorded)'}, and {functions_path} has SHA-256 {want}: "
+                "run make recomp")
+    return None

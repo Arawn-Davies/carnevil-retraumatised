@@ -2,7 +2,7 @@
 Voodoo model", "Video timing and retrace"): the game's timing registers (measured,
 voodoo-ramp.txt), the time of GAME.EXE's entry since power-on (measured), and the first
 retrace after the timing is programmed by MAME's rule, written out independently of
-runtime/hw/voodoo_null.c. Times are picoseconds since power-on unless they say ns."""
+runtime/hw/voodoo_video.c. Times are picoseconds since power-on unless they say ns."""
 
 ENTRY_PS = 5003569666667          # GAME.EXE's entry since power-on (hw.h, VOODOO_ENTRY_PS)
 ENTRY_NS = (ENTRY_PS + 500) // 1000  # the same in whole ns, for replaying capture times

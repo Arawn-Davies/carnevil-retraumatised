@@ -31,7 +31,7 @@
  *   state                "m STATUS CAUSE_IP INTCTL NOW FCSR VBLANK_ENABLE"
  *   handlers             "handlers LINE0 .. LINE7 GT4 FPE0 .. FPE5 BREAK7 BREAK6 GTMASK"
  *   atstop               rt_at_stop of a function that prints "at_stop" on stderr
- * The bus is the runtime's (runtime/core/bus.c, with runtime/hw): a guest pointer outside RAM
+ * The bus is the runtime's (runtime/hw/bus.c and the devices): a guest pointer outside RAM
  * and outside the devices it models stops (rt_stop) naming the address.
  *
  * recomp_lookup knows two functions: PROBE (0x80300000), which prints "probe A0 A1 A2 SP
@@ -95,6 +95,13 @@ recomp_fn recomp_lookup(uint32_t addr)
     if (addr == STUB_BLOCK + 0x0C8)
         return stub_ioctl;
     return NULL;
+}
+
+/* No recompiled blocks here: the interpreter charges one cycle per instruction (Task 4). */
+uint32_t rt_block_cost(uint32_t addr)
+{
+    (void)addr;
+    return 0;
 }
 
 /* --- hooks -------------------------------------------------------------------------------- */

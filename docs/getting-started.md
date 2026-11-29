@@ -1,13 +1,13 @@
 # Getting started
 
-Right now you can extract the game's files from your own disk image, run the analysis tools, translate the game's code to C, and build and run the game headless: it boots and runs its attract mode with no picture, no sound and no input, printing its console output to your terminal. There is no playable build yet: pictures are the next milestone. See the [roadmap](roadmap.md).
+From your own disk image and romset you can extract the game's files, run the analysis tools, translate the game's code to C, build it, and play it in a window on macOS with sound and a light gun on the mouse or a game controller. The first level plays through; the [roadmap](roadmap.md) has the status and the known problems.
 
 ## What you need
 
 - Python 3.12 or newer. The tools use the standard library only: nothing to install.
 - For the recompiled code (steps 5 to 7): a C compiler as `cc` (Apple clang on macOS and GCC on Linux are both tested) and GNU `make`. The tests that compile C skip, naming `cc`, when there is none.
 - `chdman` (it ships with MAME) to unpack the CHD.
-- Your own `carnevil.chd`.
+- Your own `carnevil.chd`, and for sound the DCS boot EPROM `sound102.u95` from your MAME `carnevil` romset.
 - About 8 GB of free disk space: the raw image (4.3 GB), the 17 partitions (3.2 GB) and the extracted files (0.07 GB). After splitting, only `work/parts/part0` is needed, so the raw image and the other 16 partitions can be deleted.
 
 ## 1. Unpack your CHD
@@ -93,23 +93,82 @@ The options:
 - `--disk FILE` (required): your raw image. It is only ever opened for reading; the program checks its size and that its `GAME.EXE` is the supported revision before it creates any other file.
 - `--overlay FILE`: where the game's writes to its disk go (audits, adjustments, high scores). Created on the first run, reused afterwards, and refused if it was made for another image.
 - `--nvram FILE`: the game's settings memory (CMOS), 32 KB. Created blank on the first run. It is saved when the run ends, whether it reached its limit, stopped, or was interrupted (below); a run killed with `SIGKILL` (or by a crash of the machine) cannot save it.
-- `--seconds N` or `--frames N`: stop after N seconds of game time (at most 18,000,000, about 208 days, the most the Voodoo model's picosecond clock can hold), or at the N-th frame (VBLANK interrupt). Without either, the game runs until something stops it.
+- `--sound-rom FILE`: the DCS sound board's boot EPROM, `sound102.u95` (32 KB), which you supply from the CarnEvil romset. With it the real sound board runs: its ADSP-2115 boots the EPROM, the game downloads its sound program and banks to it, and it plays (in a window through your speakers, or into `--wav`). The game's start-up then prints `Loading banks... done` and its self-test screen shows `DCS2: 0223`. Without it the board is a silent stand-in that answers the game's start-up as MAME's attract run did. A path that does not exist or is the wrong size is refused in one line, before any file is created.
+- `--wav FILE`: record what the sound board plays, as 16-bit stereo PCM at the board's rate (31,250 Hz), in game time. Needs `--sound-rom`.
+- `--seconds N` or `--frames N`: stop after N seconds of game time (at most 18,000,000, about 208 days, the most the Voodoo model's picosecond clock can hold), or at the N-th frame (VBLANK interrupt; at most 974,226,804, the same 18,000,000 seconds of the game's 54 Hz frames). Without either, the game runs until something stops it.
 - `--trace FILE`: write a log of what the game did, one line per event (see [analysis/runtime.md](analysis/runtime.md), "Reading a trace").
+- `--dump-frames DIR [--dump-every N]`: write the picture to `DIR` as MAME's capture did ([analysis/frame-capture.md](analysis/frame-capture.md), "The frames"): `frames.txt`, one line per frame (its number, its time in ns since power-on, the visible width and height, and the SHA-256 of the pixels as 24-bit RGB rows), and the pixels of every N-th frame (default every frame) as `NNNNN.rgb`. `DIR` must already exist and be writable, or the run is refused before any file is made. Attract mode and gameplay are drawn in full, textures and movies included. Fed the Voodoo writes MAME recorded from attract mode, the port's Voodoo reproduces MAME's frames byte for byte, all but six frames of the closing fade out of about 8,000 (`tests/test_frames.py`).
 - `--quiet`: keep the game's console output out of the terminal.
+- `--window [--scale N] [--fullscreen] [--unpaced]`: show the picture in a window and run at the board's speed (see "Watching it in a window" below). Needs a program built with `make carnevil WINDOW=1`.
 
 Without `--overlay` and `--nvram`, the two files are created next to the raw image as `carnevil.overlay` and `carnevil.nvram`. The image itself is never written either way, but if you keep it on a shared or read-only drive, give both options. `make run DISK=work/carnevil.raw SECONDS=20 OVERLAY=… NVRAM=… TRACE=…` builds and runs in one step; set `OVERLAY` and `NVRAM` there too, for the same reason (the folder they go in must exist). Without `DISK`, `make run` uses `$CARNEVIL_WORK/carnevil.raw`, and without `SECONDS`, 150.
 
 What a run prints: the game's own console lines, from the `Mother GOOSE - R5000` banner through `Setting 400x256 54Hz screen resolution`, `Starting process dispatcher`, the CMOS and high-score messages a blank NVRAM gives, to two blocks of `main_init_sound` lines, all within the first few seconds of game time. After that the game sits in its attract mode, printing nothing, until the time runs out; then one line on stderr, `carnevil: ran N ns of guest time; RAM SHA-256 …`, and exit status 0. On a Mac, 20 seconds of game time take a few seconds. A second run on the same NVRAM no longer prints `reseting high scores`, because the settings are no longer blank.
 
-Game time is not real time: there is no window yet, so the program runs as fast as it can, and its clock is not the arcade board's pace either ([analysis/runtime.md](analysis/runtime.md), "The clock").
+Game time is not real time: run headless (without `--window`) the program runs as fast as it can, so its wall-clock time has nothing to do with the game's ([analysis/runtime.md](analysis/runtime.md), "The clock"). With `--window` it is paced to the board's speed (below).
 
-Exit status 2 means a problem with your files, named in one line on stderr. Exit status 3, with a line starting `carnevil: stop:`, means the game asked for something the port does not model yet, such as a hardware access or a loader service attract mode never uses; the message names it. The port never guesses an answer, so a stop is expected whenever the game goes somewhere it was not checked: anything outside attract mode with a blank NVRAM and no input.
+Exit status 2 means a problem with your files, named in one line on stderr. Exit status 3, with a line starting `carnevil: stop:`, means the game asked for something the port does not model yet, such as a hardware access or a loader service attract mode never uses; the message names it. The port never guesses an answer, so a stop is possible whenever the game goes somewhere that has not been checked yet. Attract mode and the first level have been; later levels may meet one.
 
 How long attract mode runs: with a blank NVRAM and no input, 1,800 seconds of game time (half an hour, about two minutes on a Mac) run without a stop, which is as far as it has been measured (2026-11-20; `tests/test_boot.py` checks it). So a run without `--seconds` or `--frames` stays in attract mode at least that long, and then until you interrupt it (below) or until it meets something the port does not model, which stops it with its message. What it does past 1,800 seconds has not been tried. The sound board's exchange is modelled as MAME showed it over 600 seconds of attract mode, in which the sequence of sound commands repeats from about 132 seconds on; the port's 1,800 seconds sent no command outside it.
 
 Ending a run early: Ctrl-C (`SIGINT`), `kill` (`SIGTERM`) or closing the terminal (`SIGHUP`) ends the run cleanly at the next point where the game is between instructions, which comes within a fraction of a second: the NVRAM is saved, the overlay's writes are pushed to the disk, and the trace gets an `end interrupted SIGINT` line (or `SIGTERM`, `SIGHUP`) and its totals before it is closed. The program then prints `carnevil: interrupted by SIGINT at N ns of guest time` (not with `--quiet`) and exits with status 130, which is distinct from 0 (the limit was reached), 2 (a file or usage error) and 3 (a stop). The next run on the same files starts normally.
 
 `SIGKILL` (`kill -9`) cannot be caught, so a run killed that way, or one that dies with the machine, saves nothing at its end. What it leaves: the overlay holds every sector write the game finished before the kill, and the next run reads it as it is; the NVRAM file is the one the previous run saved (or the blank one this run created), so every CMOS write of the killed run is lost; the trace ends wherever its last buffered megabyte was written out, without its totals. When a first run was killed this way in the milestone's review, the next run on its files behaved as a first boot again (it reset the high scores once more) and ran normally; other combinations have not been tried.
+
+### Playing it in a window
+
+To see the game on screen and play it, build with a window and run with `--window`.
+
+The window uses SDL2, built project-local (nothing is installed on your machine): `make sdl` downloads one pinned SDL2 release from libsdl.org, checks its SHA-256, and builds it as a static library under `$CARNEVIL_WORK/build/<system>-<machine>/sdl` (the source unpacks into `third_party/`, which git ignores). Then `make carnevil WINDOW=1` links it in:
+
+```
+make sdl
+make carnevil WINDOW=1
+$CARNEVIL_WORK/build/$(uname -s)-$(uname -m)/carnevil --disk work/carnevil.raw \
+    --sound-rom work/sound102.u95 \
+    --overlay work/run/carnevil.overlay --nvram work/run/carnevil.nvram --window --scale 3
+```
+
+The game runs in the window at the arcade board's speed, with the sound board's output through SDL audio. The picture is drawn nearest-neighbour, scaled by a whole factor into a 4:3 rectangle centred on black, as an arcade monitor shows it. The options:
+
+- `--window`: open the window. A program built without `WINDOW=1` refuses this in one line, naming the build that gives a window.
+- `--scale N`: the window is N times a 4:3 box (the default is 2). The picture inside is still scaled only by whole factors to fit, so the window may show black bars.
+- `--fullscreen`: a full-screen window.
+- `--unpaced`: run as fast as the machine can, as a headless run does, but still show the picture (for seeing the attract loop quickly, not at the board's speed).
+
+**Controls.** The cabinet takes two coins per credit.
+
+| | Mouse / keyboard | DualShock 4 / game controller |
+|---|---|---|
+| Aim | mouse (the window takes the pointer) | either stick |
+| Fire (hold for auto-fire) | left button | R2 or Cross |
+| Reload (shoot off-screen) | right button | L2 or Circle |
+| Insert coin | 5 | Share |
+| Start / continue | Enter or 1 | Options |
+| Options menu | Esc | PS |
+
+A controller is optional and picked up when it is plugged in; the mouse keeps working alongside it. The crosshair is drawn over the picture and turns red-orange while you fire.
+
+**The options menu** (Esc or PS) pauses the game: the machine stops, the pointer is released and the cursor shown. Up/Down (or the D-pad) move, Left/Right change a value, Enter, Space or Cross selects, and Esc, PS or Circle closes it and resumes. It holds:
+
+- *Free play*: keeps credits topped up so Start always works (it inserts coins for you, so the game's coin count climbs; the game logic is untouched).
+- *Auto-fire* and *fire rate* (about 4 to 10 shots a second; the default, 6, is a fast trigger finger).
+- *Crosshair*: white, green, red or off.
+- *Pad aim speed*, *full screen* and *quit*.
+
+Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011).
+
+Pacing maps the game's clock onto real time: when the machine gets more than 100 ms behind — a slow stretch, or the host busy elsewhere — it re-anchors on the present and goes on at the board's speed rather than racing to catch up. The machine runs on a thread of its own; this first thread shows the window, reads the input and plays the sound.
+
+Closing the window, or *quit* in the menu, ends the run the same clean way a signal does — the NVRAM is saved, the overlay flushed, the trace closed — but with exit status 0 (an interactive window's quit is not an error). In `--window` mode `Ctrl-C` (and `SIGTERM`, `SIGHUP`) also end it with status 0, for the same reason; headless they still exit 130.
+
+**Known problems.** The audio is quieter than MAME's (turn the volume up). The music can stop before Evil Marie in Rickety Town, and the second level may not finish loading.
+
+**Diagnostics.** These print to stderr and change nothing in the game:
+
+- `CARNEVIL_SOUND_LOG=1`: one line per second of game time with the sound stream's traffic, plus every sound-board reset, file open and disk wait. Redirect stderr to a file and play.
+- `CARNEVIL_DCS_TRACE=1`: every command and reply between the game and the sound board (verbose).
+- `CARNEVIL_INPUT_SCRIPT="coin@11,coin@11.6,start@13"`: press coin, Start or `fire` at fixed game times, each held a quarter of a second, in a headless `--wav` run, so a run reaches a game reproducibly.
 
 ## 8. Run the tests
 

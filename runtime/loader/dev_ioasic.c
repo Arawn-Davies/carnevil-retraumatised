@@ -5,9 +5,10 @@
  * at the measured no-input values and ioasic_set_inputs replaces them; INTCTL is machine_t's
  * word (the dispatcher clears and sets its bit 14 around every exception), and a write of it
  * re-derives the IP3 level; INTSTAT and the sound-board commands come from the sound board's
- * model (runtime/hw/dcs_stub.c). Section 2: only init and ioctl, so open, close, read and
+ * model (runtime/hw/dcs.c). Section 2: only init and ioctl, so open, close, read and
  * write are the shared return-0 routine.
  */
+#include <stdatomic.h>
 #include <stdio.h>
 
 #include "../hw/hw.h"
@@ -25,6 +26,18 @@
 #define PORT3_IDLE 0xFFFFu
 
 static uint16_t ports[4]; /* PORT0 to PORT3 */
+
+/* SPIKE (out-of-milestone): a live PORT1 override the UI/window thread sets for on-demand coin
+ * and Start keypresses. PORT1 is active-low; the bits set here are forced CLEAR (pressed) on the
+ * machine thread's read, AND'd under the measured/injected base. It is a single atomic word (UI
+ * thread writes, machine thread reads in the ioctl below), so there is no data race with ports[]
+ * (which stays machine-thread-only). */
+static _Atomic uint16_t port1_live_clear;
+
+void ioasic_live_clear_port1(uint16_t mask)
+{
+    atomic_store_explicit(&port1_live_clear, mask, memory_order_relaxed);
+}
 
 void ioasic_set_inputs(const uint16_t p[4])
 {
@@ -44,8 +57,13 @@ void ld_ioasic_reset(void)
 static int ioasic_ioctl(int fd, uint32_t cmd, uint32_t arg)
 {
     switch (cmd) {
+    case 0x6901: { /* PORT1 (bus word 4, player inputs): apply the UI live coin/Start override */
+        uint16_t v = ports[1] &
+                     (uint16_t)~atomic_load_explicit(&port1_live_clear, memory_order_relaxed);
+        ld_put32(arg, v);
+        return 0;
+    }
     case 0x6900: /* PORT0 (bus word 3, DIP switches) */
-    case 0x6901: /* PORT1 (bus word 4, player inputs) */
     case 0x6902: /* PORT2 (bus word 2) */
     case 0x6903: /* PORT3 (bus word 1) */
         ld_put32(arg, ports[cmd - 0x6900]);
@@ -59,12 +77,22 @@ static int ioasic_ioctl(int fd, uint32_t cmd, uint32_t arg)
     case 0x6908: /* SOUNDOUT write */
     case 0x6909: /* SOUNDSTAT read */
     case 0x690A: /* SOUNDIN read */
-    case 0x6911: /* SOUNDIN write, the acknowledgement */
-        return dcs_ioctl(ld.c, cmd, arg);
+    case 0x6911: { /* SOUNDIN write, the acknowledgement */
+        /* the sound board's model gives a read's word to store, or the reason it refuses the
+         * request, which stops here with the call (hw.h, dcs_ioctl) */
+        uint32_t value = 0;
+        const char *why = NULL;
+        int done = dcs_ioctl(ld.c, cmd, arg, &value, &why);
+        if (done < 0)
+            ld_stop("%s", why);
+        if (done > 0)
+            ld_put32(arg, value);
+        return 0;
+    }
     case 0x690E: /* INTSTAT read */
         ld_put32(arg, dcs_intstat(ld.c) & 0xFFFFu);
         return 0;
-    case 0x690F: /* INTCTL write: its enables decide the IP3 level (dcs_stub.c) */
+    case 0x690F: /* INTCTL write: its enables decide the IP3 level (dcs.c) */
         /* the game wrote 0x4000 6 times, 0x4008 once and 0x4009 once (measured,
          * dcs-trace.txt): bits 14, 3 and 0. Another enable could make an INTSTAT bit the model
          * holds steady (0x0080 is always set) a permanent IP3, which the board never showed.

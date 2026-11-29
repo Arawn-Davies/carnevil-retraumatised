@@ -1,0 +1,36 @@
+# The unit tests on a clean checkout: no game files, no MAME captures, no SDL build.
+# The checks that need your own disk image, boot ROM or MAME captures skip (their skip
+# messages name the file), so this covers the tools, the recompiler, the interpreter, the
+# runtime's device models and the C build, on Apple clang (macOS) and GCC (Linux).
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    name: tests (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS, clang
+            os: macos-latest
+          - name: Linux, GCC
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: make test
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          make test CARNEVIL_WORK="$RUNNER_TEMP/work"
