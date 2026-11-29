@@ -50,6 +50,7 @@
     X(void, GetTexImage, (GLenum target, GLint level, GLenum format, GLenum type,             \
                           void *pixels))                                                      \
     X(void, GetTexLevelParameteriv, (GLenum target, GLint level, GLenum pname, GLint *params)) \
+    X(void, GetTexParameteriv, (GLenum target, GLenum pname, GLint *params))                 \
     X(void, GenFramebuffers, (GLsizei n, GLuint *framebuffers))                               \
     X(void, DeleteFramebuffers, (GLsizei n, const GLuint *framebuffers))                      \
     X(void, BindFramebuffer, (GLenum target, GLuint framebuffer))                             \

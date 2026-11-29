@@ -19,6 +19,10 @@
  *     The texture combine is not applied. 0 when the TMU sends its configuration word instead
  *     of texels (no texture), or before a reseed. At most TEXCACHE_ENTRIES textures are held;
  *     the least recently used goes first.
+ *     levels (not NULL) gets the texture's level range [base, max] as built: its
+ *     GL_TEXTURE_BASE_LEVEL and GL_TEXTURE_MAX_LEVEL, the Voodoo LODs it holds. A draw takes
+ *     the range from here (the shader's texelFetch level is relative to the base), never
+ *     re-derives it from tLOD.
  *     tex_gen is not relied on: the cache counts the writes its copy has taken in 64 bits of
  *     its own, which never wrap (texcache.c), and texcache_reseed's tex_gen likewise.
  *   texcache_age: a test hook: the copy's generation moved on by `writes`, as if that many
@@ -39,7 +43,7 @@
 
 int texcache_reseed(const uint8_t *tex, const uint8_t *known, uint32_t tex_gen);
 void texcache_write(const struct vdraw_tex *tw);
-GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen);
+GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2]);
 void texcache_age(uint64_t writes);
 void texcache_stats(unsigned long *builds, unsigned long *entries);
 void texcache_close(void);

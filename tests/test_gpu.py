@@ -101,6 +101,7 @@ def run_driver(test, scenario, scale):
     out = {line.split(" ", 1)[0]: line.split(" ", 1)[1] if " " in line else ""
            for line in res.stdout.splitlines()}
     out["stderr"] = res.stderr
+    out["stdout"] = res.stdout
     return out
 
 
@@ -215,6 +216,27 @@ class GpuTextureTest(unittest.TestCase):
         self.assertEqual((b2, new2), ("2", "0"))
         self.assertGreater(int(old2), 256 * 256 // 2)
         self.assertEqual(out["phase3"].split()[:2], ["2", "0"])
+
+    def test_texture_levels_reported_as_built(self):
+        """The level range a draw hands the shader (texcache_get's report, the base its
+        texelFetch level is relative to and the last level it clamps to) is the cached GL
+        texture's own GL_TEXTURE_BASE_LEVEL and GL_TEXTURE_MAX_LEVEL, and the card's LOD range
+        in whole levels: for [0, 8], [1, 8], lodmin past lodmax, the odd/even split (one level
+        more, capped at 8), an lodmax field past 8 and fractional LODs (Task 5 review: the
+        range was decoded twice, in gpu.c and in the cache's key, with nothing tying them)."""
+        out = run_driver(self, "texlevels", 1)
+        want = {0x00000800: (0, 8), 0x00000804: (1, 8), 0x0000010C: (1, 3),
+                0x000C0704: (1, 8), 0x00080800: (0, 8), 0x00000F00: (0, 8),
+                0x000002C2: (0, 2)}
+        lines = [ln for ln in out["stdout"].splitlines() if ln.startswith("levels ")]
+        self.assertEqual(len(lines), len(want))
+        for ln in lines:
+            w = ln.split()
+            tlod, (r, lo, hi, base, top) = int(w[1], 16), map(int, w[2:])
+            with self.subTest(tlod=hex(tlod)):
+                self.assertEqual(r, 0)
+                self.assertEqual((lo, hi), (base, top), "reported range != GL texture's")
+                self.assertEqual((lo, hi), want[tlod])
 
     def test_texture_cache_bounded_lru(self):
         """600 distinct textures: the cache holds at most 512, the least recently used one goes

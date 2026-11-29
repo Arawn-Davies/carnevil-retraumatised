@@ -59,6 +59,11 @@ void gpu_close(void);
  * the backend is off or failed, or the cache has no texture for s or no such level. */
 int gpu_texture_probe(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int *w, int *h,
                       unsigned long stats[2]);
+/* A test hook (render thread): the level range the texture cache reports for snapshot s's
+ * texture, the one gpu_draw_triangle hands the shader as its base and last level (out[0],
+ * out[1]), and that texture's own GL_TEXTURE_BASE_LEVEL and GL_TEXTURE_MAX_LEVEL (out[2],
+ * out[3]); the shader's texelFetch is right only while the two agree. 0, or -1 (no texture). */
+int gpu_texture_levels(const struct tmu_snapshot *s, int out[4]);
 /* A test hook (render thread): the texture cache's generation moved on by `writes`, as if that
  * many texture writes had landed outside every cached texture (texcache_age). */
 void gpu_texture_age(uint64_t writes);

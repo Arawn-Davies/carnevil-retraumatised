@@ -267,7 +267,7 @@ void texcache_write(const struct vdraw_tex *tw)
     c.gen++;
 }
 
-GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen)
+GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2])
 {
     struct key k;
     uint64_t h;
@@ -293,6 +293,8 @@ GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen)
         }
         lru_unlink(i);
         lru_front(i);
+        if (levels)
+            levels[0] = (int)e->k.lo, levels[1] = (int)e->k.hi;
         return e->tex;
     }
     if (!c.nfreed && c.used == TEXCACHE_ENTRIES)
@@ -309,6 +311,8 @@ GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen)
         drop(i);
         return 0;
     }
+    if (levels)
+        levels[0] = (int)k.lo, levels[1] = (int)k.hi;
     return c.e[i].tex;
 }
 

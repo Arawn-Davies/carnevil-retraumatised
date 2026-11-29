@@ -36,6 +36,9 @@
  *         not hide the rewrite)
  *   texlru  600 one-texel textures at distinct bases asked for in turn (`filled B E`, builds
  *         and entries held), then the first again (`first B E`), then the last (`last B E`)
+ *   texlevels  one texture under several tLOD words (LEVEL_TLODS): per word `levels TLOD R LO
+ *         HI BASE MAX`, gpu_texture_levels's result, the range the cache reports (what a draw
+ *         gives the shader) and the GL texture's own base and max levels
  *   tris  64 synthetic triangles (VD_TRIANGLE events built here), one in each cell of an 8 x 8
  *         grid over the visible area on a background fill, of every census fbzColorPath form
  *         and more, Gouraud and flat, textured (two smooth 256 x 256 textures of formats 13 and
@@ -450,8 +453,10 @@ static void modes(struct tri_case *c, int i)
         tm ^= 1u << 20; /* the texture combine's RGB inversion */
     tmu_reg_write(REG_TEXMODE, tm);
     {
+        /* [0, 8], [0, 0], [1, 8], bias +1 and -1, lodmin past lodmax (2 and 1), the odd split */
         static const uint32_t TLODS[] = {0x800u, 0x800u, 0x0u, 4u | 32u << 6, 0x800u | 4u << 12,
-                                         0x800u | 0x3Cu << 12};
+                                         0x800u | 0x3Cu << 12, 8u | 4u << 6,
+                                         4u | 28u << 6 | 1u << 19 | 1u << 18};
         tmu_reg_write(REG_TLOD, TLODS[pick(sizeof TLODS / sizeof TLODS[0])]);
     }
     tmu_reg_write(REG_TEXBASE, (((tm >> 8) & 0xFu) == 10 ? TEX10 : TEX13) >> 3);
@@ -949,6 +954,16 @@ static void replay_one(void)
     }
 }
 
+/* texlevels: tLOD words whose level ranges the cache must report as it built them: [0, 8],
+ * [1, 8], lodmin past lodmax (3 and 1: [1, 3]), the odd/even split ([1, 7] + 1, and [0, 8] + 1
+ * capped at 8), an lodmax field past 8 (15.0: capped), and fractional LODs (0.5 to 2.75) */
+static const uint32_t LEVEL_TLODS[] = {
+    0u | 32u << 6, 4u | 32u << 6, 12u | 4u << 6, 4u | 28u << 6 | 1u << 19 | 1u << 18,
+    0u | 32u << 6 | 1u << 19, 0u | 60u << 6, 2u | 11u << 6,
+};
+#define NLEVEL_TLODS (int)(sizeof LEVEL_TLODS / sizeof LEVEL_TLODS[0])
+static int level_out[NLEVEL_TLODS][5];
+
 static void *tex_thread(void *arg)
 {
     int w, h;
@@ -962,6 +977,10 @@ static void *tex_thread(void *arg)
             if (gpu_texture_probe(&snaps[k], 0, phase_px[k], &w, &h, phase_stats[k]) != 0)
                 phase_stats[k][0] = 9999;
         }
+    } else if (strcmp(scenario, "texlevels") == 0) {
+        replay_all(gpu_replay);
+        for (int i = 0; i < NLEVEL_TLODS; i++)
+            level_out[i][4] = gpu_texture_levels(&snaps[i], level_out[i]);
     } else if (strcmp(scenario, "texlru") == 0) {
         replay_all(gpu_replay);
         for (int i = 0; i < LRU_TEXTURES; i++)
@@ -1018,6 +1037,17 @@ static int tex_main(void)
         frame(3);
         tmu_snapshot(&snaps[2]);
         level0_samples(want[2]);
+    } else if (strcmp(scenario, "texlevels") == 0) {
+        tex_format = 10;
+        tex_regs(0, 8);
+        lcg = 3;
+        upload(-1);
+        reseed_tex();
+        frame(1);
+        for (int i = 0; i < NLEVEL_TLODS; i++) {
+            tmu_reg_write(REG_TLOD, LEVEL_TLODS[i]);
+            tmu_snapshot(&snaps[i]);
+        }
     } else if (strcmp(scenario, "texlru") == 0) {
         tex_format = 10;
         tex_regs(8, 8);
@@ -1051,6 +1081,10 @@ static int tex_main(void)
             printf("phase%d %lu %zu %zu\n", k + 1, phase_stats[k][0],
                    diff_texels(phase_px[k], want[k], LEVEL_TEXELS),
                    k ? diff_texels(phase_px[k], want[k - 1], LEVEL_TEXELS) : (size_t)0);
+    } else if (strcmp(scenario, "texlevels") == 0) {
+        for (int i = 0; i < NLEVEL_TLODS; i++)
+            printf("levels 0x%08X %d %d %d %d %d\n", (unsigned)LEVEL_TLODS[i], level_out[i][4],
+                   level_out[i][0], level_out[i][1], level_out[i][2], level_out[i][3]);
     } else if (strcmp(scenario, "texlru") == 0) {
         static const char *const NAMES[3] = {"filled", "first", "last"};
         for (int k = 0; k < 3; k++)
@@ -1076,7 +1110,7 @@ int main(int argc, char **argv)
                       strcmp(argv[1], "cpuswitch") != 0 && strncmp(argv[1], "tex", 3) != 0 &&
                       strcmp(argv[1], "tris") != 0)) {
         fprintf(stderr, "usage: gpu_driver fill|seed|cpuswitch|tris|texdraw|texdecodeF|"
-                        "texrewrite|texage|texlru SCALE\n");
+                        "texrewrite|texage|texlru|texlevels SCALE\n");
         return 2;
     }
     scenario = argv[1];

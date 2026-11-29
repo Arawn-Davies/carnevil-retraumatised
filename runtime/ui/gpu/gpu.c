@@ -433,11 +433,12 @@ static uint32_t field(uint32_t v, int lo, int bits)
 }
 
 /* The TMU's texel-path uniforms: voodoo_tmu.c's layout (the LOD fields), the scale's base LOD
- * (tmu_iter_start_hd's), and the cached texture's level range (texcache.c's key: [lodmin,
- * lodmax] in whole levels, one more under the odd/even split, capped at 8). */
-static void tmu_uniforms(const struct tmu_snapshot *s)
+ * (tmu_iter_start_hd's), and the level range [base, max] of the texture bound, as the texture
+ * cache reports it built (texcache_get), so the shader's texelFetch level, ilod - base, is
+ * relative to the texture's own GL_TEXTURE_BASE_LEVEL by construction. */
+static void tmu_uniforms(const struct tmu_snapshot *s, const int levels[2])
 {
-    uint32_t lod = s->tlod, det = s->tdetail, lodmask = 0x1FFu, lo, hi;
+    uint32_t lod = s->tlod, det = s->tdetail, lodmask = 0x1FFu;
     int32_t wmask = 0xFF, hmask = 0xFF;
     struct tmu_iter it;
     if (field(lod, 19, 1))
@@ -446,12 +447,6 @@ static void tmu_uniforms(const struct tmu_snapshot *s)
         hmask >>= field(lod, 21, 2);
     else
         wmask >>= field(lod, 21, 2);
-    lo = field(lod, 0, 6) >> 2, hi = field(lod, 6, 6) >> 2;
-    if (lo > hi) {
-        uint32_t x = lo;
-        lo = hi, hi = x;
-    }
-    hi += field(lod, 19, 1);
     tmu_iter_start_hd(&it, s, 0, 0, g.scale);
     gl.Uniform1ui(g.loc[U_TEXMODE], s->texmode);
     gl.Uniform1i(g.loc[U_SENDCFG], (s->trexinit1 & (1u << 18)) != 0);
@@ -465,8 +460,8 @@ static void tmu_uniforms(const struct tmu_snapshot *s)
     gl.Uniform1i(g.loc[U_DETAILMAX], (GLint)field(det, 0, 8));
     gl.Uniform1i(g.loc[U_DETAILBIAS], (GLint)(int8_t)(uint8_t)(field(det, 8, 6) << 2) * 64);
     gl.Uniform1i(g.loc[U_DETAILSCALE], (GLint)field(det, 14, 3));
-    gl.Uniform1i(g.loc[U_LEVEL0], (GLint)(lo > 8 ? 8 : lo));
-    gl.Uniform1i(g.loc[U_LEVEL1], (GLint)(hi > 8 ? 8 : hi));
+    gl.Uniform1i(g.loc[U_LEVEL0], levels[0]);
+    gl.Uniform1i(g.loc[U_LEVEL1], levels[1]);
 }
 
 void gpu_draw_triangle(const struct vdraw_tri *t)
@@ -477,6 +472,7 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
     int flip = (m->fbz & 0x20000u) != 0, i, sendcfg;
     float vb[3 * VERTEX_FLOATS];
     GLuint tex = 0;
+    int levels[2] = {0, 0}; /* the bound texture's [base, max] (none: unread, u_texon 0) */
     if (!g.on || !g.prog)
         return;
     check_layout(t->rowpixels, 1, t->aux_base);
@@ -510,7 +506,7 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
     sendcfg = (t->tmu.trexinit1 & (1u << 18)) != 0;
     gl.ActiveTexture(GL_TEXTURE0);
     if (t->textured && !sendcfg)
-        tex = texcache_get(&t->tmu, t->tmu.tex_gen); /* binds and unbinds on unit 0 */
+        tex = texcache_get(&t->tmu, t->tmu.tex_gen, levels); /* binds, unbinds unit 0 */
     gl.UseProgram(g.prog);
     gl.Uniform2f(g.loc[U_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
     gl.Uniform1i(g.loc[U_SCALE], g.scale);
@@ -527,7 +523,7 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
     gl.Uniform1i(g.loc[U_TEXTURED], t->textured != 0);
     gl.Uniform1i(g.loc[U_TEXON], tex != 0);
     if (t->textured)
-        tmu_uniforms(&t->tmu);
+        tmu_uniforms(&t->tmu, levels);
     gl.BindTexture(GL_TEXTURE_2D, tex ? tex : g.notex); /* the shader reads it only if tex */
     gl.ActiveTexture(GL_TEXTURE1);
     gl.BindTexture(GL_TEXTURE_2D, g.fogtex);
@@ -726,7 +722,7 @@ int gpu_texture_probe(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int 
     stats[0] = stats[1] = 0;
     if (!g.opened || g.failed || !g.bound || !g.on)
         return -1;
-    tex = texcache_get(s, s->tex_gen);
+    tex = texcache_get(s, s->tex_gen, NULL);
     texcache_stats(&stats[0], &stats[1]);
     if (!tex)
         return -1;
@@ -742,6 +738,26 @@ int gpu_texture_probe(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int 
     if (gl_ok("reading a cached texture back", err, sizeof err) != 0 || tw <= 0 || th <= 0)
         return -1;
     return 0;
+}
+
+int gpu_texture_levels(const struct tmu_snapshot *s, int out[4])
+{
+    int levels[2] = {-1, -1};
+    GLint base = -1, max = -1;
+    char err[256];
+    GLuint tex;
+    if (!g.opened || g.failed || !g.bound || !g.on)
+        return -1;
+    gl.ActiveTexture(GL_TEXTURE0);
+    tex = texcache_get(s, s->tex_gen, levels); /* as gpu_draw_triangle asks */
+    if (!tex)
+        return -1;
+    gl.BindTexture(GL_TEXTURE_2D, tex);
+    gl.GetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &base);
+    gl.GetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &max);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    out[0] = levels[0], out[1] = levels[1], out[2] = (int)base, out[3] = (int)max;
+    return gl_ok("reading a cached texture's levels", err, sizeof err) != 0 ? -1 : 0;
 }
 
 void gpu_texture_age(uint64_t writes)
