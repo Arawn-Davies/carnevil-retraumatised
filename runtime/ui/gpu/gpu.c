@@ -330,6 +330,8 @@ static void fastfill(const struct vdraw_fill *fl)
 {
     int64_t r0 = fl->top, r1 = fl->bottom;
     int i;
+    if (!g.on) /* off (a CPU renderer's batches): no GL work; the next GPU reseed lays out */
+        return;
     check_layout(fl->rowpixels, 1, fl->aux_base);
     if (!g.on || !g.tw || fl->top >= fl->bottom || fl->left >= fl->right)
         return;
@@ -354,6 +356,8 @@ static void frame(const struct vdraw_frame *fr)
     char err[256];
     struct slot *s;
     int i;
+    if (!g.on) /* as in fastfill: never a layout change, or a failure, while off */
+        return;
     check_layout(fr->rowpixels, 0, 0);
     if (!g.on)
         return;

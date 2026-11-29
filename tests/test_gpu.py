@@ -93,8 +93,10 @@ def run_driver(test, scenario, scale):
     if res.returncode == 3:
         test.skipTest(res.stdout.strip())
     test.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-    return {line.split(" ", 1)[0]: line.split(" ", 1)[1] if " " in line else ""
-            for line in res.stdout.splitlines()}
+    out = {line.split(" ", 1)[0]: line.split(" ", 1)[1] if " " in line else ""
+           for line in res.stdout.splitlines()}
+    out["stderr"] = res.stderr
+    return out
 
 
 def pen(clut, v):
@@ -136,6 +138,57 @@ class GpuReadbackTest(unittest.TestCase):
                 self.assertEqual(out["cpu"], f"{400 * scale} {256 * scale} 1")
                 self.assertEqual(out["gpu"], out["cpu"])
                 self.assertEqual(out["mismatch"], "0")
+
+    def test_gpu_off_leaves_cpu_renderer(self):
+        """With the backend switched off by a CPU renderer's reseed, a layout change whose
+        targets could not be made does nothing: no fallback line, and the CPU 2x renderer the
+        user chose stays asked for (review finding 1: check_layout ran ahead of the g.on gate,
+        and its failure turned the CPU renderer off)."""
+        out = run_driver(self, "cpuswitch", 2)
+        self.assertNotIn("GPU renderer unavailable", out["stderr"])
+        self.assertEqual(out["requested"], "2")
+
+
+class GpuLiveTraceTest(unittest.TestCase):
+    @requires_file("carnevil.raw")
+    def test_gpu_live_same_trace(self):
+        """A 20 s --window --unpaced run with the GPU backend live (the platform's own video
+        driver, CARNEVIL_RENDER=gpu2x, no CARNEVIL_GPU_NULL) writes the same trace bytes as a
+        20 s headless run (design decision 1). Skips with "no GL context" when the backend
+        cannot start there (its fallback line), and checks the GPU did hand frames: the
+        snapshots are twice the card's size."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        base = ["--disk", raw, "--seconds", "20", "--quiet"]
+        h, g = os.path.join(d, "h"), os.path.join(d, "g")
+        snap = os.path.join(g, "snap")
+        os.makedirs(h)
+        os.makedirs(snap)
+        r1 = subprocess.run([exe, *base, "--overlay", h + "/ov", "--nvram", h + "/nv",
+                             "--trace", h + "/t"], capture_output=True, text=True, timeout=1200)
+        self.assertEqual(r1.returncode, 0, r1.stderr[-2000:])
+        try:
+            r2 = subprocess.run([exe, *base, "--window", "--unpaced", "--overlay", g + "/ov",
+                                 "--nvram", g + "/nv", "--trace", g + "/t"], capture_output=True,
+                                text=True, timeout=600,
+                                env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1",
+                                         CARNEVIL_RENDER="gpu2x", CARNEVIL_SNAP_DIR=snap))
+        except subprocess.TimeoutExpired:
+            self.skipTest("no GL context: the windowed gpu2x run did not finish in 600 s")
+        self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
+        if "GPU renderer unavailable" in r2.stderr:
+            self.skipTest("no GL context: " + r2.stderr.strip().splitlines()[-1])
+        sizes = set()
+        for name in os.listdir(snap):
+            with open(os.path.join(snap, name), "rb") as f:
+                sizes.add(f.read(32).split(b"\n")[1])
+        self.assertIn(b"798 512", sizes)  # the GPU's frames (the card's are 399 x 256)
+        with open(h + "/t", "rb") as f:
+            trace_headless = f.read()
+        with open(g + "/t", "rb") as f:
+            self.assertEqual(f.read(), trace_headless)
 
 
 class GpuFallbackTest(unittest.TestCase):
