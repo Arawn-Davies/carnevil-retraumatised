@@ -414,7 +414,27 @@ static int text_w(const char *str, int s)
 
 /* --- the Esc options menu ------------------------------------------------------------------ */
 enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_CHEATS,
-       MI_DITHER, MI_FULLSCREEN, MI_QUIT, MI_COUNT };
+       MI_DITHER, MI_SCALING, MI_FULLSCREEN, MI_QUIT, MI_COUNT };
+
+/* SCALING (display only): how the frame is stretched into the window's 4:3 picture.
+ * SHARP = nearest neighbour; SMOOTH = bilinear (also evens out the non-whole stretch of the
+ * 399x256 frame to 4:3, which nearest neighbour shows as uneven pixel widths); CRT = bilinear
+ * plus a dark scanline between source rows. CARNEVIL_SCALING=sharp|smooth|crt sets the start
+ * (default sharp). UI thread only. */
+enum { SCALE_SHARP, SCALE_SMOOTH, SCALE_CRT, SCALE_COUNT };
+static const char *const SCALE_NAMES[SCALE_COUNT] = {"SHARP", "SMOOTH", "CRT"};
+static int scale_mode = -1;
+static int scaling(void)
+{
+    if (scale_mode < 0) {
+        const char *s = getenv("CARNEVIL_SCALING");
+        scale_mode = SCALE_SHARP;
+        for (int i = 0; s && i < SCALE_COUNT; i++)
+            if (SDL_strcasecmp(s, SCALE_NAMES[i]) == 0)
+                scale_mode = i;
+    }
+    return scale_mode;
+}
 
 /* DITHER FILTER (display only, dither_filter.c): smooth the Voodoo's ordered dither on the way
  * to the screen. On unless CARNEVIL_DITHER_FILTER=0. UI thread only. */
@@ -462,6 +482,7 @@ static void menu_item_text(int i, char *buf, size_t n)
     case MI_PADSPEED:   snprintf(buf, n, "PAD AIM SPEED: < %d >", pad_speed); break;
     case MI_CHEATS:     snprintf(buf, n, "CHEATS >"); break;
     case MI_DITHER:     snprintf(buf, n, "DITHER FILTER: %s", dither_filter_on() ? "ON" : "OFF"); break;
+    case MI_SCALING:    snprintf(buf, n, "SCALING: < %s >", SCALE_NAMES[scaling()]); break;
     case MI_FULLSCREEN: snprintf(buf, n, "FULLSCREEN: %s", is_fullscreen() ? "ON" : "OFF"); break;
     default:            snprintf(buf, n, "QUIT"); break;
     }
@@ -512,6 +533,36 @@ static void draw_menu(void)
     }
     SDL_SetRenderDrawColor(w.ren, 140, 130, 125, 255);
     draw_text(px + (pw - text_w("ESC / PS: BACK", s)) / 2, py + ph - lh, s, "ESC / PS: BACK");
+}
+
+/* CRT scaling: a dark, half-transparent line along the foot of each source row, a third of a
+ * row tall (at least one output pixel), over the bilinear picture. Skipped when a source row is
+ * under three output pixels tall, where lines would only darken the picture. UI thread. */
+static void draw_scanlines(const SDL_Rect *dst, int rows)
+{
+    SDL_Rect r[512];
+    int n = 0, rh;
+    if (rows <= 0 || dst->h < rows * 3)
+        return;
+    rh = dst->h / rows / 3;
+    if (rh < 1)
+        rh = 1;
+    SDL_SetRenderDrawBlendMode(w.ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(w.ren, 0, 0, 0, 96);
+    for (int i = 0; i < rows; i++) {
+        int y1 = dst->y + (int)((long)(i + 1) * dst->h / rows);
+        r[n].x = dst->x;
+        r[n].y = y1 - rh;
+        r[n].w = dst->w;
+        r[n].h = rh;
+        if (++n == (int)(sizeof r / sizeof r[0])) {
+            SDL_RenderFillRects(w.ren, r, n);
+            n = 0;
+        }
+    }
+    if (n)
+        SDL_RenderFillRects(w.ren, r, n);
+    SDL_SetRenderDrawBlendMode(w.ren, SDL_BLENDMODE_NONE);
 }
 
 /* Present the latest frame: copy it (under the lock), smooth its dither unless the filter is
@@ -578,7 +629,11 @@ static void present(void)
         dst.h = unit * 3;
         dst.x = (ow - dst.w) / 2;
         dst.y = (oh - dst.h) / 2;
+        SDL_SetTextureScaleMode(w.tex, scaling() == SCALE_SHARP ? SDL_ScaleModeNearest
+                                                                : SDL_ScaleModeLinear);
         SDL_RenderCopy(w.ren, w.tex, NULL, &dst);
+        if (scaling() == SCALE_CRT)
+            draw_scanlines(&dst, bh);
         draw_reticle(&dst); /* our own crosshair, over the picture, at the aim position */
     }
     if (menu_open)
@@ -1029,6 +1084,7 @@ static void menu_change(int dir)
         pad_speed = pad_speed < 1 ? 1 : (pad_speed > 10 ? 10 : pad_speed);
         break;
     case MI_DITHER: dither_on = !dither_filter_on(); break;
+    case MI_SCALING: scale_mode = (scaling() + (fwd ? 1 : SCALE_COUNT - 1)) % SCALE_COUNT; break;
     case MI_FULLSCREEN:
         if (w.win)
             SDL_SetWindowFullscreen(w.win, is_fullscreen() ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
