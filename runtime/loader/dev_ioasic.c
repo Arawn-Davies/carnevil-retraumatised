@@ -29,14 +29,28 @@ static uint16_t ports[4]; /* PORT0 to PORT3 */
 
 /* SPIKE (out-of-milestone): a live PORT1 override the UI/window thread sets for on-demand coin
  * and Start keypresses. PORT1 is active-low; the bits set here are forced CLEAR (pressed) on the
- * machine thread's read, AND'd under the measured/injected base. It is a single atomic word (UI
- * thread writes, machine thread reads in the ioctl below), so there is no data race with ports[]
- * (which stays machine-thread-only). */
-static _Atomic uint16_t port1_live_clear;
+ * machine thread's read, AND'd under the measured/injected base. The UI thread writes a pending
+ * atomic word; the machine thread copies it to the live mask the ioctl below uses once per frame
+ * at the retrace (ioasic_port1_latch), so a press lands at the same point of the run every time,
+ * which an input recording needs to replay exactly (ioasic_port1_set_live). ports[] and the live
+ * mask stay machine-thread-only. */
+static _Atomic uint16_t port1_pending_clear;
+static uint16_t port1_live_clear;
 
 void ioasic_live_clear_port1(uint16_t mask)
 {
-    atomic_store_explicit(&port1_live_clear, mask, memory_order_relaxed);
+    atomic_store_explicit(&port1_pending_clear, mask, memory_order_relaxed);
+}
+
+uint16_t ioasic_port1_latch(void)
+{
+    port1_live_clear = atomic_load_explicit(&port1_pending_clear, memory_order_relaxed);
+    return port1_live_clear;
+}
+
+void ioasic_port1_set_live(uint16_t mask)
+{
+    port1_live_clear = mask;
 }
 
 void ioasic_set_inputs(const uint16_t p[4])
@@ -58,8 +72,7 @@ static int ioasic_ioctl(int fd, uint32_t cmd, uint32_t arg)
 {
     switch (cmd) {
     case 0x6901: { /* PORT1 (bus word 4, player inputs): apply the UI live coin/Start override */
-        uint16_t v = ports[1] &
-                     (uint16_t)~atomic_load_explicit(&port1_live_clear, memory_order_relaxed);
+        uint16_t v = ports[1] & (uint16_t)~port1_live_clear;
         ld_put32(arg, v);
         return 0;
     }

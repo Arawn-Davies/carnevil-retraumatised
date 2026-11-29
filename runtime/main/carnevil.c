@@ -591,11 +591,130 @@ static void input_script_tick(void)
     }
 }
 
+/* --- input: the per-frame latch, recording and replay --------------------------------------- */
+
+/* Every input the game can see reaches it at the retrace, once per frame, on the machine thread:
+ * input_frame takes the window's (or the input script's) latest gun aim and PORT1 mask as the
+ * live ones (gun_latch, ioasic_port1_latch), and the options menu's cheats are applied right after.
+ * So the game's whole run is a function of (frame number -> gun, PORT1, cheats), and:
+ *
+ *   CARNEVIL_INPUT_RECORD=FILE  writes that function, one line per frame where it changes:
+ *                               "FRAME GUN PORT1 CHEATS" (decimal, then hex), after a header line;
+ *   CARNEVIL_INPUT_REPLAY=FILE  (headless only) sets the live inputs from such a file instead, and
+ *                               applies the window's per-frame patches (the gun calibration and
+ *                               the recorded cheats) as the window did.
+ *
+ * A replay of a window run's recording, on the same disk image, NVRAM and overlay files as they
+ * were when the recording started, runs the game exactly as the window did: a window run with no
+ * input writes the same trace as a headless one (tests/test_window.py), and the input arrives at
+ * the same frames. Copy the NVRAM and overlay before recording; the run changes them. */
+static uint32_t input_frame_no;
+static FILE *rec_file;
+static uint32_t rec_gun;
+static int rec_p1 = -1, rec_cheats = -1;
+struct input_rec { uint32_t frame, gun; uint16_t p1; uint8_t cheats; };
+static struct input_rec *replay;
+static size_t replay_n, replay_i;
+static int replay_on;
+static unsigned replay_cheats;
+
+static void input_rec_close(void)
+{
+    if (rec_file)
+        fclose(rec_file);
+    rec_file = NULL;
+}
+
+/* input_begin: open the recording and/or load the replay named in the environment (run start,
+ * before any frame). A file that cannot be opened or a malformed replay line refuses the run. */
+static void input_begin(void)
+{
+    const char *rec = getenv("CARNEVIL_INPUT_RECORD"), *rep = getenv("CARNEVIL_INPUT_REPLAY");
+    if (rep && *rep) {
+        FILE *f = fopen(rep, "r");
+        char line[256];
+        size_t cap = 0;
+        if (opt.window)
+            refuse("CARNEVIL_INPUT_REPLAY replays headless; run it without --window");
+        if (!f)
+            refuse("%s: %s", rep, strerror(errno));
+        while (fgets(line, sizeof line, f)) {
+            struct input_rec r;
+            unsigned p1, ch;
+            if (line[0] == '#' || line[0] == '\n')
+                continue;
+            if (sscanf(line, "%" SCNu32 " %" SCNx32 " %x %x", &r.frame, &r.gun, &p1, &ch) != 4)
+                refuse("%s: not an input recording line: %.60s", rep, line);
+            r.p1 = (uint16_t)p1;
+            r.cheats = (uint8_t)ch;
+            if (replay_n == cap) {
+                cap = cap ? cap * 2 : 256;
+                replay = realloc(replay, cap * sizeof *replay);
+                if (!replay)
+                    refuse("%s: out of memory", rep);
+            }
+            replay[replay_n++] = r;
+        }
+        fclose(f);
+        replay_on = 1;
+    }
+    if (rec && *rec) {
+        rec_file = fopen(rec, "w");
+        if (!rec_file)
+            refuse("%s: %s", rec, strerror(errno));
+        fprintf(rec_file, "# carnevil input recording v1, build %s: FRAME GUN PORT1 CHEATS\n",
+                BUILD_COMMIT);
+        rt_at_stop(input_rec_close);
+    }
+}
+
+/* input_frame: at each retrace, make the frame's inputs live and return the cheats to apply.
+ * `cheats_now` is the options menu's (window) or 0 (headless). */
+static unsigned input_frame(unsigned cheats_now)
+{
+    uint32_t frame = input_frame_no++, gun;
+    uint16_t p1;
+    unsigned cheats;
+    if (replay_on) {
+        while (replay_i < replay_n && replay[replay_i].frame <= frame) {
+            gun_set_live(replay[replay_i].gun);
+            ioasic_port1_set_live(replay[replay_i].p1);
+            replay_cheats = replay[replay_i].cheats;
+            replay_i++;
+        }
+        return replay_cheats;
+    }
+    gun = gun_latch();
+    p1 = ioasic_port1_latch();
+    cheats = cheats_now;
+    if (rec_file && (gun != rec_gun || (int)p1 != rec_p1 || (int)cheats != rec_cheats)) {
+        fprintf(rec_file, "%" PRIu32 " %08" PRIX32 " %04X %02X\n", frame, gun, (unsigned)p1,
+                cheats);
+        rec_gun = gun;
+        rec_p1 = (int)p1;
+        rec_cheats = (int)cheats;
+    }
+    return cheats;
+}
+
+static void inject_gun_calib(void);
+static void apply_cheats(unsigned on);
+
+/* The headless frame hook of a --wav run or an input replay (machine thread, at the retrace):
+ * the input script, the inputs' latch (or the replay), the window's per-frame patches when
+ * replaying, the WAV drain, and a --dump-frames dump, as the window's tick does. */
 static void wav_frame_tick(void *arg)
 {
+    unsigned cheats;
     (void)arg;
     input_script_tick();
-    wav_drain();
+    cheats = input_frame(0);
+    if (replay_on) {
+        inject_gun_calib();
+        apply_cheats(cheats);
+    }
+    if (opt.wav)
+        wav_drain();
     if (opt.dump)
         frames_dump_frame();
 }
@@ -717,9 +836,8 @@ static void inject_gun_calib(void)
 #define PLAYER_CLIP    0xA0u
 #define PLAYER_IN_PLAY 4u
 
-static void apply_cheats(void)
+static void apply_cheats(unsigned on)
 {
-    unsigned on = ui_cheats();
     if (!on)
         return;
     for (uint32_t p = 0; p < 2; p++) {
@@ -762,15 +880,17 @@ static void pause_wait(void)
 static void window_frame_tick(void *arg)
 {
     int w = 0, h = 0, number;
+    unsigned cheats;
     (void)arg;
     if (atomic_load(&quit_requested))
         end_window();
     pause_wait(); /* if Esc-paused, block here until resumed / quit -- virtual time stops */
+    cheats = input_frame(ui_cheats()); /* this frame's inputs go live (and are recorded) */
     number = voodoo_screen(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
     if (number >= 0)
         ui_frame(win_xrgb, w, h);
     inject_gun_calib();   /* keep the mouse aim landing the crosshair (game's NVRAM calib is unset) */
-    apply_cheats();       /* the options menu's CHEATS page */
+    apply_cheats(cheats); /* the options menu's CHEATS page */
     gun_debug_readback(); /* CARNEVIL_GUN_DEBUG: observe the game's own gun poll */
     /* drain the DCS PCM ring to the audio device. The drain is lock-free and never blocks the
      * machine thread; a small stack buffer flushes the whole ring in chunks. Until the board is
@@ -854,7 +974,8 @@ static _Noreturn void run_machine(void)
         frames_begin(opt.dump, opt.dump_every);
     /* in --window mode the card's frame hook drives the window (and the dump too, if any), so it
      * takes the hook after frames_begin; the pacing starts here, at the entry (virtual time 0) */
-    if (opt.wav && !opt.window)
+    input_begin();
+    if ((opt.wav || replay_on) && !opt.window)
         voodoo_set_frame_hook(wav_frame_tick, NULL);
     if (opt.window) {
         char aerr[256];
