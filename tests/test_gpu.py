@@ -353,15 +353,22 @@ class GpuBlendDepthTest(unittest.TestCase):
                 self.assertLessEqual(s["maxdiff"], 2)
                 self.assertGreater(s["interior"], min_interior)
                 self.assertLess(s["disc"], s["interior"] // 10)
+                fast, shader, reading = map(int, out["paths"].split())
                 if exact:
-                    self.assertGreater(s["exact"], s["interior"] * 9 // 10)
+                    # the exact path: every blending or depth-testing draw read in the shader,
+                    # at most 1 off (a float32 iteration step) and nearly every sample equal;
+                    # the fast path's GL blend scores ~91% and reaches 2
+                    self.assertEqual(shader, reading, "a reading draw took the fast path")
+                    self.assertLessEqual(s["maxdiff"], 1)
+                    self.assertGreaterEqual(s["exact"], s["interior"] - s["interior"] // 1000)
                 # the stored depth and alpha, read back from the aux target, against the stack's
-                r, cmp, disc, exact, worst = map(int, out["aux"].split())
+                r, cmp, disc, auxexact, worst = map(int, out["aux"].split())
                 self.assertEqual(r, 0, "the aux target could not be read back")
                 self.assertGreater(cmp, min_interior)
                 self.assertLess(disc, cmp // 100)
                 self.assertLessEqual(worst, 1, f"an aux value differs by more than 1: {first}")
-                self.assertGreaterEqual(exact, cmp * 99 // 100, f"aux values differ: {first}")
+                self.assertGreaterEqual(auxexact, cmp * 99 // 100,
+                                        f"aux values differ: {first}")
                 outs.append(out)
         return outs
 
@@ -388,7 +395,7 @@ class GpuBlendDepthTest(unittest.TestCase):
         planes): coverage identical, every interior sample within 2 a channel of the CPU, the
         stored depth and alpha as exact as before."""
         for out in self.run_stacked("blend", 25000, exact=False):
-            fast, shader = map(int, out["paths"].split())
+            fast, shader, _ = map(int, out["paths"].split())
             self.assertGreater(fast, shader)
 
     def test_gpu_fast_path_depth_within_two(self):
@@ -396,7 +403,7 @@ class GpuBlendDepthTest(unittest.TestCase):
         depth attachment kept in step with the aux values): as test_gpu_depth_clip_masks_
         match_cpu, colour within 2 a channel."""
         for out in self.run_stacked("depth", 40000, exact=False):
-            fast, shader = map(int, out["paths"].split())
+            fast, shader, _ = map(int, out["paths"].split())
             self.assertGreater(fast, shader)
 
     def test_gpu_fast_path_census_modes(self):
@@ -404,7 +411,7 @@ class GpuBlendDepthTest(unittest.TestCase):
         0x000B4779, 0x000342F9, 0x000B43F9, 0x00034679, textured) all take the fast path: no
         draw reads in the shader; and they are within 2 a channel of the CPU."""
         for out in self.run_stacked("census", 2000, exact=False):
-            fast, shader = map(int, out["paths"].split())
+            fast, shader, _ = map(int, out["paths"].split())
             self.assertEqual(shader, 0, "a census draw took the shader-read path")
             self.assertEqual(fast, 18)
 

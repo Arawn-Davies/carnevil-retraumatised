@@ -65,7 +65,8 @@
  *     is exact), the shader's gl_FragDepth the depth test's source; and GL's blend
  *     (glBlendFuncSeparate, the factor codes' GL equivalents). GL's normalised blend rounds
  *     where the card's (c * s + d * d') >> 8 with its +1 factors truncates: within 2 a channel
- *     (1 measured). Nothing is read in the shader, so the draw costs no pass break.
+ *     (2 at worst, reached by 13 of the 64 GL-mapped factor pairs; the census's pair stays
+ *     within 1). Nothing is read in the shader, so the draw costs no pass break.
  *   - The shader-read path for the rest (factor code 15, alpha planes, a depth test without an
  *     aux buffer or with the zaColor source while the depth is written), and for every
  *     blending or depth-testing draw under CARNEVIL_GPU_EXACT=1: the shader compares against

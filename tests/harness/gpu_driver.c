@@ -1274,7 +1274,8 @@ static void print_stats(const char *name, const struct tri_stats *s)
  *                                           alpha planes, of destination 15 under fog
  *   depthcover F0..F7 Z W ZFLOAT BIAS ZASRC COLOROFF CLIP EQUAL PLANES AUXOFF   cells of each
  *       depth function, depth source and form, and of each mask and clip form
- *   paths FAST SHADER          the GPU's draws on the fast path and the shader-read path
+ *   paths FAST SHADER READING  the GPU's draws on the fast path and the shader-read path, and
+ *                              the scene's triangles that blend or depth-test
  *   aux R CMP DISC EXACT MAX   the GPU's aux target (gpu_aux_probe, R its result) against the
  *       stack's aux value, at samples more than one sample from every edge: compared, left
  *       out as discontinuous (compare_aux), exactly equal, the largest difference */
@@ -1289,8 +1290,12 @@ static int tris_report(void)
     if (strcmp(scenario, "tris") == 0)
         printf("features %d %d %d %d %d %d %d %d\n", n_bilinear, n_point, n_persp, n_fog, n_flip,
                n_wbuf, n_flat, n_gouraud);
-    if (stacked())
-        printf("paths %lu %lu\n", gpu_paths[0], gpu_paths[1]);
+    if (stacked()) {
+        int reading = 0;
+        for (int i = 0; i < ntc; i++)
+            reading += (tc[i].t.m.alpha & 0x10u) || (tc[i].t.m.fbz & 0x10u);
+        printf("paths %lu %lu %d\n", gpu_paths[0], gpu_paths[1], reading);
+    }
     if (strcmp(scenario, "blend") == 0 || strcmp(scenario, "census") == 0)
         printf("blendcover %d %d %d %d\n", n_pairs, n_census, n_planes, n_fogdst);
     if (strcmp(scenario, "depth") == 0)
