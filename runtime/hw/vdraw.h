@@ -127,7 +127,9 @@ struct vdraw_frame {
  * pixel range [aux_lo, aux_hi) (depth or alpha there, colour elsewhere); a copy of the texture
  * memory (TMU_TEX_BYTES) and its written-since-reset bitmap; the latched clut; the scale the
  * renderer is asked to draw at (0: off), and which renderer (gpu 0: the CPU ENHANCED one,
- * voodoo_hd.c; 1: the GPU backend). */
+ * voodoo_hd.c; 1: the GPU backend); the layout (vfb_buffers: the colour buffers' first pixels,
+ * VFB_NO_BUFFER for none, a buffer's size in pixels and the row pitch), which the GPU backend
+ * sizes its render targets by. */
 struct vdraw_reseed {
     int scale;
     int gpu;
@@ -136,6 +138,7 @@ struct vdraw_reseed {
     const uint8_t *tex, *tex_known;
     uint32_t tex_gen;
     uint32_t clut[33];
+    uint32_t rgb_base[3], bufpixels, rowpixels;
 };
 
 struct vdraw_event {

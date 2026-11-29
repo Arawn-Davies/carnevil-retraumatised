@@ -118,8 +118,10 @@ uint32_t voodoo_pen(uint16_t px);
  * thread): a batch's events into the ENHANCED renderer. voodoo_screen_hd (render thread): the
  * displayed buffer from the shadow as the last VD_FRAME described it, S times the card's frame
  * each way (cap pixels at most); -1 as voodoo_screen when nothing is visible or the shadow is
- * off. vhd_shows (machine thread): whether the ENHANCED renderer hands the window its frames
- * (from the render thread), so the machine thread must not hand it the card's. */
+ * off. vhd_shows (machine thread): whether the ENHANCED renderer, or with the GPU backend
+ * applied that backend, hands the window its frames (from the render thread), so the machine
+ * thread must not hand it the card's. vhd_gpu_shows (render thread): whether the GPU backend
+ * is handing the window frames now (it says 0 until its first frame, and when it fails). */
 struct vdraw_batch;
 void voodoo_render_request(int gpu, int scale);
 void voodoo_hd_request(int scale);
@@ -127,6 +129,7 @@ int voodoo_hd_requested(void);
 void vhd_replay(const struct vdraw_batch *b);
 int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h);
 int vhd_shows(void);
+void vhd_gpu_shows(int on);
 void vhd_apply(void);
 /* Inside the model: the clut and the pens (voodoo_screen.c). vscr_reset: the power-on clut.
  * vscr_clut_write: a clutData write. vscr_vblank: the card's retrace, at card time `at`.
@@ -249,6 +252,9 @@ const uint16_t *vfb_front_pixels(uint32_t *rowpixels, uint32_t *npix);
  * (for the draw events' VD_FRAME and VD_RESEED, vdraw.h). */
 uint32_t vfb_front_base(uint32_t *rowpixels);
 void vfb_aux_range(uint32_t *lo, uint32_t *hi);
+/* vfb_buffers: the layout as it stands, for a VD_RESEED: the colour buffers' first pixels
+ * (VFB_NO_BUFFER for none), a buffer's size in pixels and the row pitch. */
+void vfb_buffers(uint32_t rgb_base[3], uint32_t *bufpixels, uint32_t *rowpixels);
 int vfb_front_dropped(void);
 /* Pure helpers of the triangle fill, shared with the shadow renderer (voodoo_hd.c), which
  * redraws a triangle from its event by the same rules: poly.h's round_coordinate and

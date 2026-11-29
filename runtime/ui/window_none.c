@@ -4,9 +4,10 @@
  * program is one clean line and exit 2 (carnevil.c refuses on it) before any run file is
  * created. The other calls are never reached (the caller refuses on ui_open) but are defined so
  * the program links. This file includes no SDL header: a build without WINDOW=1 has no SDL
- * symbol at all.
+ * symbol at all, and it stands in for the GPU backend (gpu/gpu.h) the same way.
  */
 #include "ui.h"
+#include "gpu/gpu.h"
 
 #include <stdio.h>
 
@@ -63,5 +64,32 @@ void audio_push(const int16_t *interleaved, size_t frames)
 }
 
 void audio_close(void)
+{
+}
+
+/* the GPU backend (gpu/gpu.h) needs GL through SDL: never available here, and never reached,
+ * since the render thread runs only in --window mode */
+int gpu_open(int scale, char *err, size_t errlen)
+{
+    (void)scale;
+    snprintf(err, errlen, "this program was built without a window (no SDL, no GL)");
+    return -1;
+}
+
+void gpu_replay(const struct vdraw_batch *b)
+{
+    (void)b;
+}
+
+int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h)
+{
+    (void)xrgb;
+    (void)cap;
+    (void)w;
+    (void)h;
+    return -1;
+}
+
+void gpu_close(void)
 {
 }

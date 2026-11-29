@@ -1,0 +1,46 @@
+/* gpu.h: the GPU renderer backend (gpu.c, built with WINDOW=1; window_none.c's stubs without):
+ * the Voodoo's buffers as off-screen GL render targets, redrawn from the draw events
+ * (runtime/hw/vdraw.h) at a whole-number scale, and read back for the window.
+ *
+ * No GL or SDL header is included here: the rest of the program (carnevil.c's render thread,
+ * the test driver) reaches the backend through these four calls only.
+ *
+ * Threads (ruling R2): gpu_open runs on the main thread, where SDL wants its windows made; it
+ * creates a hidden window and a GL context and releases the context there. gpu_replay and
+ * gpu_frame run on the render thread (vdraw_consumer_start), which makes the context current at
+ * its first call and keeps it. If that, or anything later, fails, the backend prints one line,
+ * `carnevil: GPU renderer unavailable: <reason>; using the accurate picture`, asks for the
+ * accurate picture (voodoo_render_request(0, 0)) and from then on ignores its batches.
+ *
+ *   gpu_open: the window, the context (GL 3.3 core; on macOS 4.1 core, forward-compatible), the
+ *     function table (gl.h), and trial render targets at scale (the brief's three RGBA8 colour
+ *     targets and the GL_R32F aux target), so an incomplete framebuffer is found here. 0, or -1
+ *     with the reason in err. CARNEVIL_GPU_FORCE_FAIL=1 makes it fail (a test's stand-in for a
+ *     host without GL).
+ *   gpu_replay: a batch's events in order. A VD_RESEED for the GPU (gpu 1, scale > 0) turns the
+ *     backend on at that scale and seeds its targets from the reseed's copy of the card's memory;
+ *     any other VD_RESEED turns it off. While on: VD_FASTFILL is a scissored clear, VD_CLUT and
+ *     VD_FRAME are kept, and at each VD_FRAME the displayed buffer is read into a pixel buffer
+ *     object; the event kinds not yet drawn (triangles, LFB writes, texture writes; Tasks 4 to 6)
+ *     are consumed and ignored.
+ *   gpu_frame: the frame read at the VD_FRAME before the last one (one frame behind, so the
+ *     read-back never waits on the GPU), through that frame's clut as 8-bit pens (the rule of
+ *     voodoo_screen_hd), as 0x00RRGGBB, w by h (scale times the visible size each way). Returns
+ *     the frame's number, or -1 when there is none (off, failed, not visible, more than cap).
+ *   gpu_close: everything released (the thread calling it must be the only one using the
+ *     context; the program itself ends without it).
+ */
+#ifndef CARNEVIL_GPU_H
+#define CARNEVIL_GPU_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct vdraw_batch;
+
+int gpu_open(int scale, char *err, size_t errlen);
+void gpu_replay(const struct vdraw_batch *b);
+int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h);
+void gpu_close(void);
+
+#endif

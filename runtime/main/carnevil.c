@@ -76,6 +76,7 @@
 #include "../hw/hw.h"
 #include "../hw/vdraw.h"
 #include "../loader/loader.h"
+#include "../ui/gpu/gpu.h"
 #include "../ui/ui.h"
 #include "boot_state.h"
 #include "frames.h"
@@ -977,17 +978,24 @@ static void snap_frame(int number, const uint32_t *xrgb, int w, int h)
 /* The render thread's consumer (vdraw_consumer_start, --window): every batch, in order, to the
  * renderers. The CPU ENHANCED renderer takes them (vhd_replay; it does nothing unless an
  * ENHANCED VD_RESEED is in force) and, once a batch ends with its frame's VD_FRAME, hands that
- * frame to the window and the snapshots. A GPU renderer's batches go to the null backend,
- * which consumes and discards them (ruling R4, until a GPU backend exists; the machine thread
- * then shows the card's picture). */
+ * frame to the window and the snapshots. The GPU backend (runtime/ui/gpu/gpu.h) takes them
+ * too (gpu_replay; it does nothing unless it was opened and a GPU VD_RESEED is in force) and,
+ * when it has a frame read back, hands that instead; whether it does is told to the machine
+ * thread (vhd_gpu_shows), which shows the card's picture until then, and again if the backend
+ * fails. With CARNEVIL_GPU_NULL=1 the backend is never opened: the null backend of ruling R4. */
 static void render_batch(const struct vdraw_batch *b, void *arg)
 {
     int w = 0, h = 0, number;
     (void)arg;
     vhd_replay(b);
+    gpu_replay(b);
     if (b->frame == VDRAW_NO_FRAME)
         return;
     number = voodoo_screen_hd(hd_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
+    if (number < 0) {
+        number = gpu_frame(hd_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
+        vhd_gpu_shows(number >= 0);
+    }
     if (number >= 0) {
         ui_frame(hd_xrgb, w, h);
         snap_frame(number, hd_xrgb, w, h);

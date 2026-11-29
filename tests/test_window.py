@@ -166,9 +166,13 @@ def tearDownModule():
 
 class SdlIsolationTest(unittest.TestCase):
     def test_no_sdl_outside_ui(self):
-        """No source file outside runtime/ui/ includes an SDL header: the window is reached only
-        through ui.h, so a build without WINDOW=1 has no SDL dependency at all."""
+        """No source file outside runtime/ui/ includes an SDL header or an OpenGL one (GL/,
+        OpenGL/, gl.h, glext.h, gl3.h, glcorearb.h, ...; runtime/ui/gpu/gl.h is one too): the
+        window is reached only through ui.h and the GPU backend through gpu/gpu.h, so a build
+        without WINDOW=1 has no SDL or GL dependency at all."""
         ui_dir = os.path.abspath(os.path.join(REPO, "runtime", "ui"))
+        gl_header = re.compile(r'(^|/)(GL|GLES\d*|OpenGL|OpenGLES)/|'
+                               r'(^|/)(gl|glext|gl3|gl3ext|glcorearb|glu|egl)\.h$')
         offenders = []
         for base in ("runtime", "tests", "tools", "carnevil_tools"):
             for dirpath, dirnames, filenames in os.walk(os.path.join(REPO, base)):
@@ -182,9 +186,10 @@ class SdlIsolationTest(unittest.TestCase):
                     with open(path, encoding="latin-1") as f:
                         text = f.read()
                     for m in re.finditer(r'#\s*include\s*[<"]([^>"]+)[>"]', text):
-                        if re.search(r'(^|/)SDL', m.group(1)):
+                        if re.search(r'(^|/)SDL', m.group(1)) or gl_header.search(m.group(1)):
                             offenders.append((os.path.relpath(path, REPO), m.group(1)))
-        self.assertEqual(offenders, [], f"SDL headers included outside runtime/ui/: {offenders}")
+        self.assertEqual(offenders, [],
+                         f"SDL or GL headers included outside runtime/ui/: {offenders}")
 
 
 class WindowMissingTest(unittest.TestCase):

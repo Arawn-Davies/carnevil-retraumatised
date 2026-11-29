@@ -95,7 +95,13 @@ SDL_CFLAGS := -DHAVE_WINDOW $(shell "$(SDL_CONFIG)" --cflags)
 # the carnevil link already passes -lm; drop sdl2-config's copy so ld gets no duplicate
 SDL_LIBS := $(filter-out -lm,$(shell "$(SDL_CONFIG)" --static-libs))
 endif
-UI_SRCS := $(ROOT)/runtime/ui/window.c $(ROOT)/runtime/ui/audio.c $(ROOT)/runtime/ui/dither_filter.c
+# the GPU renderer backend (runtime/ui/gpu/): GL through SDL's context, its entry points loaded
+# with SDL_GL_GetProcAddress; macOS's GL is the OpenGL framework
+ifeq ($(shell uname -s),Darwin)
+SDL_LIBS += -framework OpenGL
+endif
+UI_SRCS := $(ROOT)/runtime/ui/window.c $(ROOT)/runtime/ui/audio.c $(ROOT)/runtime/ui/dither_filter.c \
+           $(ROOT)/runtime/ui/gpu/gl.c $(ROOT)/runtime/ui/gpu/gpu.c
 else
 UI_SRCS := $(ROOT)/runtime/ui/window_none.c
 endif
@@ -213,8 +219,11 @@ $(BUILD)/runtime/main/carnevil.o: C_FLAGS += -I "$(BUILD)"
 .PHONY: FORCE
 FORCE:
 # the window object: ui.h, and (window.c) the SDL cflags sdl2-config records
-$(UI_OBJS): $(ROOT)/runtime/ui/ui.h
+$(UI_OBJS): $(ROOT)/runtime/ui/ui.h $(ROOT)/runtime/ui/gpu/gpu.h $(ROOT)/runtime/ui/gpu/gl.h \
+            $(ROOT)/runtime/hw/hw.h $(ROOT)/runtime/hw/vdraw.h
 $(UI_OBJS): C_FLAGS += $(SDL_CFLAGS)
+$(BUILD)/runtime/main/carnevil.o: $(ROOT)/runtime/ui/gpu/gpu.h $(ROOT)/runtime/hw/hw.h \
+                                  $(ROOT)/runtime/hw/vdraw.h
 
 $(BUILD)/generated/%.o: $(GENERATED)/%.c $(GENERATED)/funcs.h $(INCLUDE)/recomp.h
 	@mkdir -p "$(@D)"

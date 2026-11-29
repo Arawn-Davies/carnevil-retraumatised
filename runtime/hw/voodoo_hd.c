@@ -48,6 +48,7 @@
 static _Atomic int requested;
 static int applied;            /* the last VD_RESEED's (machine thread) */
 static _Atomic int hd_failed;  /* the render thread found no memory for the shadow */
+static _Atomic int gpu_showing; /* the GPU backend hands the window frames (render thread) */
 
 /* The renderer's own state, built from events only (render thread). */
 static struct {
@@ -61,8 +62,16 @@ static struct {
 
 int vhd_shows(void)
 {
-    return applied && !(applied & GPU_BIT) &&
-           !atomic_load_explicit(&hd_failed, memory_order_relaxed);
+    if (!applied)
+        return 0;
+    if (applied & GPU_BIT)
+        return atomic_load_explicit(&gpu_showing, memory_order_relaxed);
+    return !atomic_load_explicit(&hd_failed, memory_order_relaxed);
+}
+
+void vhd_gpu_shows(int on)
+{
+    atomic_store_explicit(&gpu_showing, on != 0, memory_order_relaxed);
 }
 
 void voodoo_render_request(int gpu, int s)
@@ -360,6 +369,7 @@ void vhd_apply(void)
         memcpy(tex, live, TMU_TEX_BYTES);
         memcpy(known, live_known, TMU_TEX_BYTES / 8);
         vfb_aux_range(&rs->aux_lo, &rs->aux_hi);
+        vfb_buffers(rs->rgb_base, &rs->bufpixels, &rs->rowpixels);
         rs->fb = fb, rs->tex = tex, rs->tex_known = known;
         rs->tex_gen = tmu_tex_generation();
         vscr_shown_clut(rs->clut);

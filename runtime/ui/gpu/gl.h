@@ -1,0 +1,92 @@
+/* gl.h: the GPU backend's OpenGL: a hand-written table of the entry points it calls, loaded with
+ * SDL_GL_GetProcAddress (no loader library), and the context it runs in (gl.c).
+ *
+ * The types and constants come from SDL's own copy of the GL headers (SDL_opengl.h, with
+ * SDL_opengl_glext.h); no GL function is called by its name, only through `gl`, so the program
+ * links against no GL library symbol and a host whose driver lacks an entry point is told so
+ * by gl_load, not by the dynamic linker. This header, like every SDL and GL header, is included
+ * only under runtime/ui/ (tests/test_window.py, test_no_sdl_outside_ui).
+ *
+ * The context (gl_create, main thread): a hidden SDL window with an OpenGL context, GL 3.3
+ * core, else (macOS) 4.1 core, forward-compatible; the table loaded with it current, then the
+ * context released on that thread (SDL_GL_MakeCurrent(win, NULL)), so the render thread can
+ * take it (gl_bind). glsl is the shading language's #version line for the context (330 or 410).
+ */
+#ifndef CARNEVIL_GPU_GL_H
+#define CARNEVIL_GPU_GL_H
+
+#include <stddef.h>
+
+#include <SDL.h>
+#include <SDL_opengl.h>
+
+/* The entry points: X(return type, name without the gl prefix, parameter list). */
+#define GL_FUNCS(X)                                                                           \
+    X(GLenum, GetError, (void))                                                               \
+    X(const GLubyte *, GetString, (GLenum name))                                              \
+    X(void, GetIntegerv, (GLenum pname, GLint *data))                                         \
+    X(void, Enable, (GLenum cap))                                                             \
+    X(void, Disable, (GLenum cap))                                                            \
+    X(void, Scissor, (GLint x, GLint y, GLsizei width, GLsizei height))                       \
+    X(void, Viewport, (GLint x, GLint y, GLsizei width, GLsizei height))                      \
+    X(void, ColorMask, (GLboolean r, GLboolean g, GLboolean b, GLboolean a))                  \
+    X(void, ClearBufferfv, (GLenum buffer, GLint drawbuffer, const GLfloat *value))           \
+    X(void, PixelStorei, (GLenum pname, GLint param))                                         \
+    X(void, ReadBuffer, (GLenum src))                                                         \
+    X(void, ReadPixels, (GLint x, GLint y, GLsizei width, GLsizei height, GLenum format,      \
+                         GLenum type, void *pixels))                                          \
+    X(void, Flush, (void))                                                                    \
+    X(void, Finish, (void))                                                                   \
+    X(void, GenTextures, (GLsizei n, GLuint *textures))                                       \
+    X(void, DeleteTextures, (GLsizei n, const GLuint *textures))                              \
+    X(void, BindTexture, (GLenum target, GLuint texture))                                     \
+    X(void, TexParameteri, (GLenum target, GLenum pname, GLint param))                        \
+    X(void, TexImage2D, (GLenum target, GLint level, GLint internalformat, GLsizei width,     \
+                         GLsizei height, GLint border, GLenum format, GLenum type,            \
+                         const void *pixels))                                                 \
+    X(void, TexSubImage2D, (GLenum target, GLint level, GLint xoffset, GLint yoffset,         \
+                            GLsizei width, GLsizei height, GLenum format, GLenum type,        \
+                            const void *pixels))                                              \
+    X(void, GenFramebuffers, (GLsizei n, GLuint *framebuffers))                               \
+    X(void, DeleteFramebuffers, (GLsizei n, const GLuint *framebuffers))                      \
+    X(void, BindFramebuffer, (GLenum target, GLuint framebuffer))                             \
+    X(void, FramebufferTexture2D, (GLenum target, GLenum attachment, GLenum textarget,        \
+                                   GLuint texture, GLint level))                              \
+    X(GLenum, CheckFramebufferStatus, (GLenum target))                                        \
+    X(void, DrawBuffers, (GLsizei n, const GLenum *bufs))                                     \
+    X(void, GenBuffers, (GLsizei n, GLuint *buffers))                                         \
+    X(void, DeleteBuffers, (GLsizei n, const GLuint *buffers))                                \
+    X(void, BindBuffer, (GLenum target, GLuint buffer))                                       \
+    X(void, BufferData, (GLenum target, GLsizeiptr size, const void *data, GLenum usage))     \
+    X(void *, MapBufferRange, (GLenum target, GLintptr offset, GLsizeiptr length,             \
+                               GLbitfield access))                                            \
+    X(GLboolean, UnmapBuffer, (GLenum target))
+
+#define GL_MEMBER(ret, name, args) ret(APIENTRY *name) args;
+struct gl_table {
+    GL_FUNCS(GL_MEMBER)
+};
+#undef GL_MEMBER
+
+extern struct gl_table gl;
+
+struct gl_ctx {
+    SDL_Window *win;
+    SDL_GLContext ctx;
+    int major, minor;  /* the version the context reports */
+    const char *glsl;  /* "#version 330 core" or "#version 410 core" */
+    int video;         /* gl_create started SDL's video (SDL counts the starts) */
+};
+
+/* gl_create (main thread, SDL video started or startable): the hidden window, the context and
+ * the table, then the context released. 0, or -1 with the reason in err (nothing left made). */
+int gl_create(struct gl_ctx *c, char *err, size_t errlen);
+/* gl_bind (the thread that will draw): the context made current there. 0, or -1 with the
+ * reason. */
+int gl_bind(struct gl_ctx *c, char *err, size_t errlen);
+/* gl_release: the context no longer current on the calling thread. */
+void gl_release(struct gl_ctx *c);
+/* gl_destroy: the context and the window released (the context current on no other thread). */
+void gl_destroy(struct gl_ctx *c);
+
+#endif

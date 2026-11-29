@@ -219,6 +219,14 @@ uint32_t vfb_front_base(uint32_t *rowpixels)
     return f.rgboffs[f.shown];
 }
 
+void vfb_buffers(uint32_t rgb_base[3], uint32_t *bufpixels, uint32_t *rowpixels)
+{
+    for (int i = 0; i < 3; i++)
+        rgb_base[i] = f.rgboffs[i];
+    *bufpixels = f.bufpixels;
+    *rowpixels = f.rowpixels;
+}
+
 void vfb_aux_range(uint32_t *lo, uint32_t *hi)
 {
     *lo = *hi = 0;

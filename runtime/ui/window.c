@@ -1,6 +1,7 @@
 /* window.c: the on-screen window with SDL2 (ui.h; built only with WINDOW=1, HAVE_WINDOW).
  *
- * This is the one file that includes an SDL header (test_window.py, test_no_sdl_outside_ui).
+ * With audio.c and the GPU backend (gpu/), the only code that includes an SDL header
+ * (test_window.py, test_no_sdl_outside_ui).
  * SDL wants the window, the renderer and the event pump on the program's first thread, so
  * ui_open, ui_loop and ui_frame divide the work by thread:
  *   - ui_open and ui_loop run on the main thread and own every SDL call;
@@ -24,6 +25,7 @@
 
 #include "../hw/hw.h" /* gun_set_aim (no SDL here, so test_no_sdl_outside_ui holds) */
 #include "dither_filter.h"
+#include "gpu/gpu.h"
 
 /* The window's keyboard drives coins/Start through this (runtime/loader/dev_ioasic.c),
  * thread-safely (atomic). Forward-declared rather than pulling loader.h into the UI layer. */
@@ -148,6 +150,7 @@ static void set_mouse_grab(int on)
 }
 
 static int render(void);
+static void gpu_start(void);
 
 int ui_open(int scale, int fullscreen, char *err, size_t errlen)
 {
@@ -206,6 +209,7 @@ int ui_open(int scale, int fullscreen, char *err, size_t errlen)
     SDL_SetRenderDrawColor(w.ren, 0, 0, 0, 255);
     SDL_RenderClear(w.ren);
     SDL_RenderPresent(w.ren);
+    gpu_start();
     return 0;
 }
 
@@ -424,10 +428,11 @@ enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_C
  * ENHANCED shadow renderer's (runtime/hw/voodoo_hd.c), drawn at that many samples a pixel each
  * way in 24-bit colour with no dither, on the render thread. CARNEVIL_RENDER=accurate|2x|4x|
  * gpu2x|gpu4x|gpunative sets the start (default accurate). The GPU values send the draw events
- * down the queue to the GPU backend; until one exists that is the null backend, which consumes
- * and discards them, and the window shows the accurate picture (saying so in one line unless
- * CARNEVIL_GPU_NULL=1 asks for the null backend). gpunative is scale 1 for now. The menu
- * steps through the first three. The machine takes a change at its next frame. UI thread
+ * down the queue to the GPU backend (gpu/gpu.h, opened by gpu_start below), which draws them
+ * on the render thread and hands the window its frames there; where it cannot start it says so
+ * in one line and the window shows the accurate picture. CARNEVIL_GPU_NULL=1 asks for the null
+ * backend instead, which consumes and discards the batches. gpunative is scale 1 for now. The
+ * menu steps through the first three. The machine takes a change at its next frame. UI thread
  * only. */
 #define RENDER_MENU 3
 #define RENDER_COUNT 6
@@ -445,17 +450,32 @@ static int render(void)
 {
     if (render_mode < 0) {
         const char *s = getenv("CARNEVIL_RENDER");
-        const char *null = getenv("CARNEVIL_GPU_NULL");
         render_mode = 0;
         for (int i = 0; s && i < RENDER_COUNT; i++)
             if (SDL_strcasecmp(s, RENDER_NAMES[i]) == 0)
                 render_mode = i;
-        if (render_mode >= RENDER_MENU && !(null && strcmp(null, "1") == 0))
-            fprintf(stderr, "carnevil: GPU renderer unavailable: this build has no GPU backend; "
-                            "using the accurate picture\n");
         render_request();
     }
     return render_mode;
+}
+
+/* ui_open, main thread, once SDL's video runs: a GPU renderer asked for opens the backend
+ * (gpu/gpu.h: its hidden window and GL context, released for the render thread). If it cannot,
+ * one line says why and the run starts on the accurate picture (design decision 6). With
+ * CARNEVIL_GPU_NULL=1 nothing is opened: the batches still go down the queue and are consumed
+ * and ignored (the null backend, ruling R4), and the accurate picture is shown. */
+static void gpu_start(void)
+{
+    const char *null = getenv("CARNEVIL_GPU_NULL");
+    char err[512];
+    if (render() < RENDER_MENU || (null && strcmp(null, "1") == 0))
+        return;
+    if (gpu_open(RENDER_SCALE[render_mode], err, sizeof err) != 0) {
+        fprintf(stderr, "carnevil: GPU renderer unavailable: %s; using the accurate picture\n",
+                err);
+        render_mode = 0;
+        render_request();
+    }
 }
 
 /* SCALING (display only): how the frame is stretched into the window's 4:3 picture.
