@@ -2,11 +2,14 @@
 it (runtime/hw/voodoo_hd.c): the software Voodoo emits each draw, fully decoded, at the hooks
 the ENHANCED renderer used (commit 49be213), and that renderer now reads only the events.
 
-Three checks, by what each needs:
+Four checks, by what each needs:
 
 - EventFieldsTest (tests/harness/hw_driver.c, no game data): a Gouraud and a textured triangle
   drawn through the registers; the captured VD_TRIANGLE event's vertices, iterated starts,
   gradients, mode words and TMU state are the values written.
+- QueueTest (hw_driver.c, no game data): the batches that carry a frame's events to the render
+  thread. A slow consumer gets every batch in order while the producer waits at
+  VDRAW_QUEUE_FRAMES pending, and a batch stores each event at its own payload size (ruling R7).
 - EventsMachineTest (game data, the WINDOW=1 program of tests/test_window.py run headless): with
   the counting sink (CARNEVIL_VDRAW_COUNT=1) a 20 s trace is byte-identical to one without, and
   the count line on stderr reports triangles, fastfills and LFB pixels.
@@ -127,6 +130,34 @@ class EventFieldsTest(HwTestCase):
         for name, off in (("starts", STARTS), ("startt", STARTT), ("dsdx", DSDX),
                           ("dtdx", DTDX), ("dsdy", DSDY), ("dtdy", DTDY)):
             self.assertEqual(got[name], s32(tmu[off]) << 14, name)
+
+
+class QueueTest(HwTestCase):
+    def test_queue_blocks_not_drops(self):
+        """100 batches pushed through the batching sink (one VD_FRAME each, frames 0 to 99) to
+        a render thread whose consumer sleeps 5 ms a batch: it receives every frame, in order,
+        and the producer waited rather than run ahead, never more than VDRAW_QUEUE_FRAMES (8)
+        batches pending, and it did reach 8 (so the wait was exercised)."""
+        out, _ = self.drive(["vdqueue 100 5"])
+        lines = out.all("vdqueue")
+        self.assertEqual(len(lines), 1, out.text)
+        fields = lines[0]
+        self.assertEqual(fields[0], "maxpending")
+        self.assertEqual(int(fields[1]), 8)
+        self.assertEqual(fields[2], "frames")
+        self.assertEqual([int(v) for v in fields[3:]], list(range(100)))
+
+    def test_batch_stores_payload_sizes(self):
+        """A queued batch stores each event at its own payload size, never the whole event
+        union (ruling R7): 1000 raw LFB pixel writes and a VD_FRAME take at most 24 bytes an
+        event, and every write comes back from the batch as it was given."""
+        out, _ = self.drive(["vdbatch 1000"])
+        lines = out.all("vdbatch")
+        self.assertEqual(len(lines), 1, out.text)
+        events, nbytes, intact = (int(v) for v in lines[0])
+        self.assertEqual(events, 1001)
+        self.assertLessEqual(nbytes, 1001 * 24)
+        self.assertEqual(intact, 1)
 
 
 @requires_file("part0_files", "GAME.EXE")

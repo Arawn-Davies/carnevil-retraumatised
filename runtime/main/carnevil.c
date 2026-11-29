@@ -127,7 +127,8 @@ static struct {
 
 static uint8_t *ram;
 static cpu_t cpu;
-static uint32_t *win_xrgb;        /* the window's frame read-out (--window) */
+static uint32_t *win_xrgb;        /* the window's frame read-out (--window, machine thread) */
+static uint32_t *hd_xrgb;         /* the ENHANCED frame's read-out (--window, render thread) */
 static int audio_on;              /* the DCS audio device opened (--window; audio is optional) */
 static FILE *wav_file;            /* the --wav capture, open for the run (machine thread only) */
 static uint64_t wav_frames;       /* stereo frames written to it so far */
@@ -935,6 +936,9 @@ static void vdraw_count_end(void)
     char line[256];
     vdraw_count_line(line, sizeof line);
     fprintf(stderr, "%s\n", line);
+    vdraw_batch_line(line, sizeof line); /* and the batches, when a renderer took them */
+    if (line[0])
+        fprintf(stderr, "%s\n", line);
 }
 
 static void vdraw_count_begin(void)
@@ -946,17 +950,16 @@ static void vdraw_count_begin(void)
 }
 
 /* CARNEVIL_SNAP_DIR=DIR (diagnostic): every 270th frame the window shows, as DIR/NNNNN.ppm,
- * exactly what it was handed (the card's frame, or the ENHANCED renderer's). */
-static void snap_frame(int number, int w, int h)
+ * exactly what it was handed (the card's frame from the machine thread, or the ENHANCED
+ * renderer's from the render thread; each frame is shown by one of them). snap_dir is read once
+ * at the start, before either thread hands a frame. */
+static const char *snap_dir;
+
+static void snap_frame(int number, const uint32_t *xrgb, int w, int h)
 {
-    static const char *dir;
-    static int checked;
     char path[1024];
     FILE *fp;
-    if (!checked) {
-        dir = getenv("CARNEVIL_SNAP_DIR");
-        checked = 1;
-    }
+    const char *dir = snap_dir;
     if (!dir || number % 270 != 0)
         return;
     snprintf(path, sizeof path, "%s/%05d.ppm", dir, number);
@@ -965,15 +968,35 @@ static void snap_frame(int number, int w, int h)
         return;
     fprintf(fp, "P6\n%d %d\n255\n", w, h);
     for (int i = 0; i < w * h; i++) {
-        uint8_t px[3] = {(uint8_t)(win_xrgb[i] >> 16), (uint8_t)(win_xrgb[i] >> 8),
-                         (uint8_t)win_xrgb[i]};
+        uint8_t px[3] = {(uint8_t)(xrgb[i] >> 16), (uint8_t)(xrgb[i] >> 8), (uint8_t)xrgb[i]};
         fwrite(px, 1, 3, fp);
     }
     fclose(fp);
 }
 
+/* The render thread's consumer (vdraw_consumer_start, --window): every batch, in order, to the
+ * renderers. The CPU ENHANCED renderer takes them (vhd_replay; it does nothing unless an
+ * ENHANCED VD_RESEED is in force) and, once a batch ends with its frame's VD_FRAME, hands that
+ * frame to the window and the snapshots. A GPU renderer's batches go to the null backend,
+ * which consumes and discards them (ruling R4, until a GPU backend exists; the machine thread
+ * then shows the card's picture). */
+static void render_batch(const struct vdraw_batch *b, void *arg)
+{
+    int w = 0, h = 0, number;
+    (void)arg;
+    vhd_replay(b);
+    if (b->frame == VDRAW_NO_FRAME)
+        return;
+    number = voodoo_screen_hd(hd_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
+    if (number >= 0) {
+        ui_frame(hd_xrgb, w, h);
+        snap_frame(number, hd_xrgb, w, h);
+    }
+}
+
 /* The card's once-per-frame hook in --window mode (machine thread, at the retrace): end the run
- * if the user has asked to quit, freeze while Esc-paused, hand the displayed frame to the window,
+ * if the user has asked to quit, freeze while Esc-paused, hand the displayed frame to the window
+ * (the card's own; with the ENHANCED renderer on, the render thread hands its frame instead),
  * keep the gun calibration injected, drain the DCS PCM ring to audio, dump it when --dump-frames
  * is also set, then pace to the board's speed unless --unpaced. */
 static void window_frame_tick(void *arg)
@@ -985,12 +1008,12 @@ static void window_frame_tick(void *arg)
         end_window();
     pause_wait(); /* if Esc-paused, block here until resumed / quit -- virtual time stops */
     cheats = input_frame(ui_cheats()); /* this frame's inputs go live (and are recorded) */
-    number = vhd_scale() ? voodoo_screen_hd(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h) : -1;
-    if (number < 0) /* the card's own picture, unless the ENHANCED shadow gave one */
+    if (!vhd_shows()) { /* the card's own picture */
         number = voodoo_screen(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
-    if (number >= 0) {
-        ui_frame(win_xrgb, w, h);
-        snap_frame(number, w, h);
+        if (number >= 0) {
+            ui_frame(win_xrgb, w, h);
+            snap_frame(number, win_xrgb, w, h);
+        }
     }
     inject_gun_calib();   /* keep the mouse aim landing the crosshair (game's NVRAM calib is unset) */
     apply_cheats(cheats); /* the options menu's CHEATS page */
@@ -1057,7 +1080,16 @@ static _Noreturn void run_machine(void)
     cmos_load(opt.nvram);
     rt_at_stop(img_flush);
     rt_at_stop(report_sound); /* the PCM the live board streamed, at the end of a --sound-rom run */
-    vdraw_count_begin();      /* CARNEVIL_VDRAW_COUNT: the draw events, counted */
+    if (opt.window) {
+        /* the render thread the draw events go to a frame at a time (vdraw.h). Its stop
+         * consumes every batch and joins it, so it never runs past the exit; it is registered
+         * before the count's line, which then counts every batch consumed. */
+        snap_dir = getenv("CARNEVIL_SNAP_DIR");
+        if (vdraw_consumer_start(render_batch, NULL) != 0)
+            refuse("cannot start the render thread");
+        rt_at_stop(vdraw_consumer_stop);
+    }
+    vdraw_count_begin(); /* CARNEVIL_VDRAW_COUNT: the draw events, counted */
     wav_begin();              /* --wav: the capture file, drained once per frame */
     /* from here a host I/O error on the image or the overlay stops, naming the file: it is
      * not the game's disk error, so it must not reach the game as the loader's -1 */
@@ -1127,7 +1159,8 @@ int main(int argc, char **argv)
         if (ui_open((int)opt.scale, opt.fullscreen, err, sizeof err) != 0)
             refuse("%s", err);
         win_xrgb = malloc((size_t)WIN_MAX_PIXELS * sizeof *win_xrgb);
-        if (!win_xrgb)
+        hd_xrgb = malloc((size_t)WIN_MAX_PIXELS * sizeof *hd_xrgb);
+        if (!win_xrgb || !hd_xrgb)
             refuse("out of memory for the window's frame buffer");
         ui_quit_request(request_quit);
         if (pthread_create(&t, NULL, machine_thread, NULL) != 0)

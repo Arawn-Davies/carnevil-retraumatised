@@ -109,16 +109,24 @@ void voodoo_set_frame_hook(void (*fn)(void *), void *arg);
 uint64_t voodoo_frame_time_ps(void);
 uint32_t voodoo_pen(uint16_t px);
 /* The ENHANCED renderer (voodoo_hd.c): a display-only shadow of the card's memory at S x S
- * samples a pixel, 24-bit, undithered, drawn from the draw events (vdraw.h). voodoo_hd_request:
- * ask for scale 0 (off), 2 or 4, from any thread; taken at the next retrace (vhd_apply, machine
- * thread), which installs the renderer's sink and sends it a VD_RESEED. voodoo_screen_hd: the
+ * samples a pixel, 24-bit, undithered, drawn from the draw events (vdraw.h) on the render
+ * thread. voodoo_render_request: ask, from any thread, for the renderer the window shows: gpu 0
+ * the ENHANCED one at scale 2 or 4 (0: none, the card's own picture), gpu 1 the GPU backend at
+ * scale 1 to 8; voodoo_hd_request(s) is voodoo_render_request(0, s). It is taken at the next
+ * retrace (vhd_apply, machine thread) when the render thread runs (vdraw_consumer_start):
+ * the batching sink is installed and a VD_RESEED sent down the queue. vhd_replay (render
+ * thread): a batch's events into the ENHANCED renderer. voodoo_screen_hd (render thread): the
  * displayed buffer from the shadow as the last VD_FRAME described it, S times the card's frame
  * each way (cap pixels at most); -1 as voodoo_screen when nothing is visible or the shadow is
- * off. vhd_scale: the scale the shadow is drawn at (0 off). */
+ * off. vhd_shows (machine thread): whether the ENHANCED renderer hands the window its frames
+ * (from the render thread), so the machine thread must not hand it the card's. */
+struct vdraw_batch;
+void voodoo_render_request(int gpu, int scale);
 void voodoo_hd_request(int scale);
 int voodoo_hd_requested(void);
+void vhd_replay(const struct vdraw_batch *b);
 int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h);
-int vhd_scale(void);
+int vhd_shows(void);
 void vhd_apply(void);
 /* Inside the model: the clut and the pens (voodoo_screen.c). vscr_reset: the power-on clut.
  * vscr_clut_write: a clutData write. vscr_vblank: the card's retrace, at card time `at`.

@@ -25,12 +25,14 @@
  * VD_FRAME names it, through the last VD_CLUT as 8-bit pens, giving a frame S times the card's
  * in each direction.
  *
- * The scale is asked for from any thread (voodoo_hd_request, the window's menu) and taken at
- * the next retrace on the machine thread (vhd_apply), which installs this renderer's sink and
- * sends a VD_RESEED holding a copy of the card's memory, the texture memory and the clut
- * (ruling R3); the renderer seeds its shadow from that copy, never from live memory. Nothing
- * here writes the card's state, so a run with the shadow on does exactly what it does without
- * it. In this form the sink runs synchronously on the machine thread.
+ * The renderer is asked for from any thread (voodoo_render_request, the window's menu) and
+ * taken at the next retrace on the machine thread (vhd_apply), which installs the batching
+ * sink (vdraw.h) and sends a VD_RESEED holding a copy of the card's memory, the texture memory
+ * and the clut (ruling R3); the renderer seeds its shadow from that copy, never from live
+ * memory. The events reach this renderer a frame at a time on the render thread (ruling R2):
+ * vhd_replay and voodoo_screen_hd run there, and everything in `r` is that thread's. The
+ * machine side (vhd_apply, vhd_shows) keeps only what was asked for and applied. Nothing here
+ * writes the card's state, so a run with the shadow on does exactly what it does without it.
  */
 #include <math.h>
 #include <stdatomic.h>
@@ -40,10 +42,14 @@
 #include "hw.h"
 #include "vdraw.h"
 
-static _Atomic int requested; /* 0 off, else the scale asked for */
-static int applied;           /* the scale the last VD_RESEED asked for (machine thread) */
+/* What the window asked for and what the machine applied: the scale, with GPU_BIT for the GPU
+ * backend; 0 none. */
+#define GPU_BIT 0x100
+static _Atomic int requested;
+static int applied;            /* the last VD_RESEED's (machine thread) */
+static _Atomic int hd_failed;  /* the render thread found no memory for the shadow */
 
-/* The renderer's own state, built from events only. */
+/* The renderer's own state, built from events only (render thread). */
 static struct {
     int scale;                  /* the scale in force (0 off) */
     uint32_t *sh;               /* VFB_PIXELS * scale * scale samples */
@@ -53,21 +59,31 @@ static struct {
     int have_frame;
 } r;
 
-int vhd_scale(void)
+int vhd_shows(void)
 {
-    return r.scale;
+    return applied && !(applied & GPU_BIT) &&
+           !atomic_load_explicit(&hd_failed, memory_order_relaxed);
+}
+
+void voodoo_render_request(int gpu, int s)
+{
+    int want;
+    if (gpu)
+        want = s >= 1 && s <= 8 ? (s | GPU_BIT) : 0;
+    else
+        want = s == 2 || s == 4 ? s : 0;
+    atomic_store_explicit(&requested, want, memory_order_relaxed);
 }
 
 void voodoo_hd_request(int s)
 {
-    if (s != 0 && s != 2 && s != 4)
-        s = 0;
-    atomic_store_explicit(&requested, s, memory_order_relaxed);
+    voodoo_render_request(0, s);
 }
 
 int voodoo_hd_requested(void)
 {
-    return atomic_load_explicit(&requested, memory_order_relaxed);
+    int want = atomic_load_explicit(&requested, memory_order_relaxed);
+    return want & GPU_BIT ? 0 : want;
 }
 
 /* --- the consumer ------------------------------------------------------------------------ */
@@ -90,19 +106,22 @@ static void drop_all(void)
 }
 
 /* Start again from a VD_RESEED's copy: colour expanded to 24 bits, the aux buffer's depth or
- * alpha as it is, in every sample; the texture memory and the clut as they are. */
+ * alpha as it is, in every sample; the texture memory and the clut as they are. A reseed for
+ * the GPU backend, or of scale 0, turns this renderer off. */
 static void reseed(const struct vdraw_reseed *rs)
 {
     uint32_t n;
     drop_all();
-    if (!rs->scale)
+    atomic_store_explicit(&hd_failed, 0, memory_order_relaxed);
+    if (!rs->scale || rs->gpu || !rs->fb)
         return;
     n = (uint32_t)(rs->scale * rs->scale);
     r.sh = malloc((size_t)VFB_PIXELS * n * sizeof *r.sh);
     r.tex = malloc(TMU_TEX_BYTES);
     r.tex_known = malloc(TMU_TEX_BYTES / 8);
     if (!r.sh || !r.tex || !r.tex_known) {
-        drop_all(); /* no memory: the window keeps the card's own picture */
+        drop_all(); /* no memory: the machine shows the card's own picture (vhd_shows) */
+        atomic_store_explicit(&hd_failed, 1, memory_order_relaxed);
         return;
     }
     for (uint32_t p = 0; p < VFB_PIXELS; p++) {
@@ -270,9 +289,8 @@ static void hd_triangle(const struct vdraw_tri *t)
     }
 }
 
-static void sink(const struct vdraw_event *e, void *arg)
+static void consume(const struct vdraw_event *e)
 {
-    (void)arg;
     if (e->kind == VD_RESEED) {
         reseed(&e->u.reseed);
         return;
@@ -293,11 +311,24 @@ static void sink(const struct vdraw_event *e, void *arg)
     }
 }
 
+/* A batch's events, in order (render thread). The event is decoded into a local each time:
+ * vdraw_batch_next writes only the members it stores. */
+void vhd_replay(const struct vdraw_batch *b)
+{
+    struct vdraw_event e;
+    size_t pos = 0;
+    while (vdraw_batch_next(b, &pos, &e))
+        consume(&e);
+}
+
 /* --- the machine side -------------------------------------------------------------------- */
 
-/* At a retrace (machine thread): a scale the window asked for takes effect. The sink is this
- * renderer's while a scale is on (another sink, a test's, is left alone and the shadow stays
- * off), and a VD_RESEED carries the copy it starts from. */
+/* At a retrace (machine thread): a renderer the window asked for takes effect, once the render
+ * thread runs (headless it never does, and nothing is shown). The batching sink is installed
+ * while a renderer is on (another sink, a test's, is left alone and the renderer stays off),
+ * and a VD_RESEED carries the copy it starts from. Off, the reseed is sent at once and the
+ * render thread is waited for, so its last frames reach the window before the machine thread
+ * shows the card's picture again. */
 void vhd_apply(void)
 {
     int want = atomic_load_explicit(&requested, memory_order_relaxed);
@@ -305,13 +336,14 @@ void vhd_apply(void)
     struct vdraw_reseed *rs = &e.u.reseed;
     uint16_t *fb = NULL;
     uint8_t *tex = NULL, *known = NULL;
-    if (want == applied)
+    if (want == applied || !vdraw_consumer_running())
         return;
-    if (vdraw_sink() != NULL && vdraw_sink() != sink)
+    if (vdraw_sink() != NULL && vdraw_sink() != vdraw_batch_sink)
         return;
     memset(&e, 0, sizeof e);
     e.kind = VD_RESEED;
-    rs->scale = want;
+    rs->scale = want & ~GPU_BIT;
+    rs->gpu = (want & GPU_BIT) != 0;
     if (want) {
         const uint8_t *live_known, *live = tmu_memory(&live_known);
         fb = malloc((size_t)VFB_PIXELS * sizeof *fb);
@@ -331,11 +363,14 @@ void vhd_apply(void)
         rs->fb = fb, rs->tex = tex, rs->tex_known = known;
         rs->tex_gen = tmu_tex_generation();
         vscr_shown_clut(rs->clut);
-        vdraw_set_sink(sink, NULL);
+        vdraw_set_sink(vdraw_batch_sink, NULL);
     }
-    vdraw_emit(&e);
-    if (!want)
+    vdraw_emit(&e); /* the batching sink copies the memories into the batch */
+    if (!want) {
+        vdraw_batch_flush();
         vdraw_set_sink(NULL, NULL);
+        vdraw_queue_wait_empty();
+    }
     free(fb);
     free(tex);
     free(known);
@@ -373,16 +408,20 @@ int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h)
     base = r.frame.shown_base;
     rowpix = r.frame.rowpixels;
     n = S * S;
+    /* output row by output row, so the writes run in order (sample k = sy * S + sx of each
+     * pixel lands at output (row * S + sy, c * S + sx)) */
     for (uint32_t row = 0; row < vh; row++)
-        for (uint32_t c = 0; c < vw; c++) {
-            uint64_t idx = (uint64_t)base + (uint64_t)row * rowpix + c;
-            for (uint32_t k = 0; k < n; k++) {
-                uint32_t px = 0, sy = k / S, sx = k % S;
-                if (base != VFB_NO_BUFFER && idx < VFB_PIXELS)
-                    px = sm[idx * n + k];
-                xrgb[(size_t)(row * S + sy) * (vw * S) + c * S + sx] =
-                    (uint32_t)r8[(px >> 16) & 0xFFu] << 16 | (uint32_t)g8[(px >> 8) & 0xFFu] << 8 |
-                    b8[px & 0xFFu];
+        for (uint32_t sy = 0; sy < S; sy++) {
+            uint32_t *out = xrgb + (size_t)(row * S + sy) * (vw * S);
+            for (uint32_t c = 0; c < vw; c++) {
+                uint64_t idx = (uint64_t)base + (uint64_t)row * rowpix + c;
+                int inside = base != VFB_NO_BUFFER && idx < VFB_PIXELS;
+                const uint32_t *in = inside ? sm + idx * n + sy * S : NULL;
+                for (uint32_t sx = 0; sx < S; sx++) {
+                    uint32_t px = inside ? in[sx] : 0;
+                    *out++ = (uint32_t)r8[(px >> 16) & 0xFFu] << 16 |
+                             (uint32_t)g8[(px >> 8) & 0xFFu] << 8 | b8[px & 0xFFu];
+                }
             }
         }
     return (int)r.frame.number;

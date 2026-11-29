@@ -13,8 +13,15 @@
  * built only when someone takes it. Nothing an event does reaches the machine: the card's
  * memory, the frame dumps and the traces are the same with emission on or off.
  *
- * Machine thread only: the model emits on the machine thread and the sink is called there,
- * synchronously; an event and what it points to are valid only during the call.
+ * The model emits on the machine thread and the sink is called there, synchronously; an event
+ * and what it points to are valid only during the call.
+ *
+ * The batches (the second half of this header) carry the events to a renderer on another
+ * thread: the batching sink (vdraw_batch_sink) appends every event to the frame's batch and,
+ * at the VD_FRAME that ends the frame, pushes the batch on a queue; ONE render thread owned by
+ * this layer (vdraw_consumer_start) pops the batches in order and hands each to the consumer.
+ * Nothing is ever dropped: with VDRAW_QUEUE_FRAMES batches pending the machine thread waits
+ * for the render thread, which costs wall time only, never virtual time.
  */
 #ifndef VDRAW_H
 #define VDRAW_H
@@ -119,9 +126,11 @@ struct vdraw_frame {
  * or rescaled. A copy of the card's memory (VFB_PIXELS 16-bit pixels) with the aux buffer's
  * pixel range [aux_lo, aux_hi) (depth or alpha there, colour elsewhere); a copy of the texture
  * memory (TMU_TEX_BYTES) and its written-since-reset bitmap; the latched clut; the scale the
- * renderer is asked to draw at (0: off). */
+ * renderer is asked to draw at (0: off), and which renderer (gpu 0: the CPU ENHANCED one,
+ * voodoo_hd.c; 1: the GPU backend). */
 struct vdraw_reseed {
     int scale;
+    int gpu;
     const uint16_t *fb;
     uint32_t aux_lo, aux_hi;
     const uint8_t *tex, *tex_known;
@@ -161,5 +170,58 @@ void vdraw_emit(const struct vdraw_event *e);
 void vdraw_count_enable(int on);
 uint64_t vdraw_count(enum vdraw_kind kind);
 void vdraw_count_line(char *buf, size_t n);
+
+/* --- the batches: a frame's events handed to the render thread ---------------------------- */
+
+#define VDRAW_QUEUE_FRAMES 8       /* batches pending before the machine thread waits */
+#define VDRAW_NO_FRAME 0xFFFFFFFFu /* a batch pushed without a VD_FRAME (vdraw_batch_flush) */
+
+/* One frame's events, in the order emitted, ended by its VD_FRAME (frame is that frame's
+ * number, or VDRAW_NO_FRAME for a batch flushed part-way). Each event is stored at its own
+ * payload size (ruling R7), never as the whole union: a 4-byte header (the kind and the
+ * payload's size) and the members that event uses. A triangle without the TMU's texel stops
+ * before its tmu member, a raw LFB write before its in member (those members are then not
+ * filled); a VD_RESEED carries its copies of the memories after it. vdraw_batch_next reads
+ * them back. */
+struct vdraw_batch {
+    uint32_t frame;
+    size_t n;            /* events */
+    size_t bytes, cap;   /* data's bytes used, and allocated */
+    unsigned char *data;
+    struct vdraw_batch *next; /* the queue's link (vdraw.c) */
+};
+
+/* The event at *pos of b into *e, *pos moved past it: 1, or 0 past the last. Only the members
+ * the event stores are written (above); a VD_RESEED's pointers point into b, valid while b is. */
+int vdraw_batch_next(const struct vdraw_batch *b, size_t *pos, struct vdraw_event *e);
+
+/* The batching sink (machine thread): the event appended to the frame's batch, which a
+ * VD_FRAME ends and pushes (vdraw_queue_push). vdraw_batch_flush pushes the batch so far, if
+ * it holds any event, as a VDRAW_NO_FRAME one. */
+void vdraw_batch_sink(const struct vdraw_event *e, void *arg);
+void vdraw_batch_flush(void);
+
+/* The queue. vdraw_queue_push (machine thread) waits while VDRAW_QUEUE_FRAMES batches are
+ * pending. vdraw_queue_pop (render thread) takes the oldest, NULL when empty. vdraw_batch_free
+ * gives a batch back (its memory is kept for a later batch). vdraw_queue_max_pending: the most
+ * batches ever pending at once. vdraw_queue_wait_empty (machine thread): returns once the
+ * render thread has consumed every batch pushed. */
+void vdraw_queue_push(struct vdraw_batch *b);
+struct vdraw_batch *vdraw_queue_pop(void);
+void vdraw_batch_free(struct vdraw_batch *b);
+size_t vdraw_queue_max_pending(void);
+void vdraw_queue_wait_empty(void);
+
+/* The render thread: vdraw_consumer_start starts it, with fn called on it for every batch in
+ * order (the batch is freed after); 0, or -1 if the thread cannot start. vdraw_consumer_stop
+ * (machine thread, also an at-stop function): the batch so far flushed, every pending batch
+ * consumed, the thread joined; after it nothing runs on that thread. vdraw_consumer_running:
+ * whether it is started. vdraw_batch_line: the batch counts as one line (CARNEVIL_VDRAW_COUNT),
+ * or an empty string when no batch was made. */
+typedef void (*vdraw_consume_fn)(const struct vdraw_batch *b, void *arg);
+int vdraw_consumer_start(vdraw_consume_fn fn, void *arg);
+void vdraw_consumer_stop(void);
+int vdraw_consumer_running(void);
+void vdraw_batch_line(char *buf, size_t n);
 
 #endif

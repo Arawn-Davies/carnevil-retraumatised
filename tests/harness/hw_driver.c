@@ -56,6 +56,16 @@
  *                        (decimal): the last captured triangle, vertices in 1/16 pixels, then
  *                        TMU0's S/T/W and gradients, textureMode, tLOD, the texture
  *                        generation, and the number captured
+ *   vdqueue N MS         starts the render thread (vdraw_consumer_start) with a consumer that
+ *                        sleeps MS ms a batch and keeps each batch's frame, pushes N batches
+ *                        through the batching sink (a VD_FRAME numbered 0 to N-1 each), stops
+ *                        it (every batch consumed), then prints "vdqueue maxpending M frames
+ *                        F0 F1 ..." (decimal): the most batches ever pending, the frames in
+ *                        the order consumed
+ *   vdbatch N            N raw LFB pixel writes (pixel i, colour i, i + 1, i + 2) and a
+ *                        VD_FRAME through the batching sink, the batch popped back (no render
+ *                        thread): "vdbatch EVENTS BYTES INTACT" (decimal), INTACT 1 when every
+ *                        write read back from the batch is the one given
  * A stop (rt_stop) ends the run with status 3 and its message on stderr.
  *
  * recomp_lookup knows one function, PROBE (0x80300000), which prints "probe A0 SP RA NOW"
@@ -63,10 +73,12 @@
  * and lo (scratch registers a callee may change), so a test sees whether the caller kept
  * them.
  */
+#define _POSIX_C_SOURCE 200809L /* nanosleep */
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "disk.h"
 #include "hw.h"
@@ -91,6 +103,80 @@ static void capture_sink(const struct vdraw_event *e, void *arg)
         captured_tri = e->u.tri;
         captured_tris++;
     }
+}
+
+static _Noreturn void die(const char *what, const char *detail);
+
+/* vdqueue: the consumer and what it saw (the render thread writes, the main reads after the
+ * join) */
+#define VDQ_MAX 1000
+static uint32_t vdq_frames[VDQ_MAX];
+static size_t vdq_n;
+static long vdq_sleep_ms;
+
+static void vdq_consume(const struct vdraw_batch *b, void *arg)
+{
+    struct timespec ts = {vdq_sleep_ms / 1000, (vdq_sleep_ms % 1000) * 1000000L};
+    (void)arg;
+    nanosleep(&ts, NULL);
+    if (vdq_n < VDQ_MAX)
+        vdq_frames[vdq_n++] = b->frame;
+}
+
+static void vdqueue(uint64_t n, uint64_t ms)
+{
+    struct vdraw_event e;
+    memset(&e, 0, sizeof e);
+    e.kind = VD_FRAME;
+    vdq_sleep_ms = (long)ms;
+    if (vdraw_consumer_start(vdq_consume, NULL) != 0)
+        die("vdqueue", "cannot start the render thread");
+    for (uint64_t i = 0; i < n; i++) {
+        e.u.frame.number = (uint32_t)i;
+        vdraw_batch_sink(&e, NULL);
+    }
+    vdraw_consumer_stop();
+    printf("vdqueue maxpending %zu frames", vdraw_queue_max_pending());
+    for (size_t i = 0; i < vdq_n; i++)
+        printf(" %" PRIu32, vdq_frames[i]);
+    putchar('\n');
+}
+
+static void vdbatch(uint64_t n)
+{
+    struct vdraw_event e;
+    struct vdraw_batch *b;
+    size_t pos = 0, events = 0;
+    int intact = 1;
+    for (uint64_t i = 0; i < n; i++) {
+        e.kind = VD_LFB_PIXEL; /* only the raw write's members set, as voodoo_fb.c sets them */
+        e.u.lfb.p = (uint32_t)i;
+        e.u.lfb.rgb[0] = (uint8_t)i, e.u.lfb.rgb[1] = (uint8_t)(i + 1);
+        e.u.lfb.rgb[2] = (uint8_t)(i + 2);
+        e.u.lfb.depth = 0;
+        e.u.lfb.has_color = 1, e.u.lfb.has_depth = 0;
+        e.u.lfb.pipeline = 0;
+        vdraw_batch_sink(&e, NULL);
+    }
+    e.kind = VD_FRAME;
+    memset(&e.u.frame, 0, sizeof e.u.frame);
+    vdraw_batch_sink(&e, NULL);
+    b = vdraw_queue_pop();
+    if (!b)
+        die("vdbatch", "no batch pushed");
+    while (vdraw_batch_next(b, &pos, &e)) {
+        if (events < n) {
+            const struct vdraw_lfb *l = &e.u.lfb;
+            intact &= e.kind == VD_LFB_PIXEL && l->p == events && l->has_color == 1 &&
+                      l->has_depth == 0 && l->pipeline == 0 && l->rgb[0] == (uint8_t)events &&
+                      l->rgb[1] == (uint8_t)(events + 1) && l->rgb[2] == (uint8_t)(events + 2);
+        } else {
+            intact &= e.kind == VD_FRAME;
+        }
+        events++;
+    }
+    printf("vdbatch %zu %zu %d\n", events, b->bytes, intact);
+    vdraw_batch_free(b);
 }
 
 static void print_vdtri(void)
@@ -519,6 +605,11 @@ int main(void)
             vdraw_set_sink(capture_sink, NULL);
         } else if (strcmp(key, "vdtri") == 0) {
             print_vdtri();
+        } else if (strcmp(key, "vdqueue") == 0) {
+            uint64_t n = dec();
+            vdqueue(n, dec());
+        } else if (strcmp(key, "vdbatch") == 0) {
+            vdbatch(dec());
         } else if (strcmp(key, "pixsetup") == 0) {
             /* point the pixel pipeline at the current draw buffer (voodoo_fb.c) */
             vfb_pix_setup();

@@ -187,6 +187,8 @@ $(TASKS_OBJS): C_FLAGS += -pthread
 $(LOADER_OBJS): $(ROOT)/runtime/loader/loader.h $(INCLUDE)/machine.h $(ROOT)/runtime/disk/disk.h \
                 $(ROOT)/runtime/hw/hw.h $(INCLUDE)/le.h
 $(HW_OBJS): $(ROOT)/runtime/hw/hw.h $(ROOT)/runtime/hw/vdraw.h $(INCLUDE)/machine.h
+# vdraw.c's queue and render thread (vdraw.h) use pthreads
+$(BUILD)/runtime/hw/vdraw.o: C_FLAGS += -pthread
 # the ADSP core depends only on its own headers (not hw.h/machine.h)
 $(BUILD)/runtime/hw/adsp2115.o: $(ROOT)/runtime/hw/adsp2115.h $(ROOT)/runtime/hw/adsp2115_ops.h
 $(MAIN_OBJS): $(GENERATED)/boot_state.h $(ROOT)/runtime/main/trace.h $(INCLUDE)/machine.h \

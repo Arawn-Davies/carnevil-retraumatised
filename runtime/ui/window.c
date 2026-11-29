@@ -4,8 +4,9 @@
  * SDL wants the window, the renderer and the event pump on the program's first thread, so
  * ui_open, ui_loop and ui_frame divide the work by thread:
  *   - ui_open and ui_loop run on the main thread and own every SDL call;
- *   - ui_frame runs on the machine thread and only copies the frame's pixels into one shared
- *     buffer under a lock, which ui_loop reads to upload a texture and present it.
+ *   - ui_frame runs on the machine thread (the card's picture) or on the render thread (the
+ *     ENHANCED renderer's, runtime/hw/vdraw.h) and only copies the frame's pixels into one
+ *     shared buffer under a lock, which ui_loop reads to upload a texture and present it.
  * The picture is shown nearest-neighbour, scaled by a whole factor into a 4:3 rectangle centred
  * on black, as an arcade monitor shows it; SDL's own vsync is left off, since pace.c sets the
  * speed. SDL's signal handlers are turned off (SDL_HINT_NO_SIGNAL_HANDLERS): carnevil.c owns
@@ -421,20 +422,38 @@ enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_C
 
 /* RENDERER (display only): ACCURATE shows the card's own 16-bit, dithered frame; 2X and 4X the
  * ENHANCED shadow renderer's (runtime/hw/voodoo_hd.c), drawn at that many samples a pixel each
- * way in 24-bit colour with no dither. CARNEVIL_RENDER=accurate|2x|4x sets the start (default
- * accurate). The machine takes a change at its next frame. UI thread only. */
-static const char *const RENDER_NAMES[3] = {"ACCURATE", "2X", "4X"};
-static const int RENDER_SCALE[3] = {0, 2, 4};
+ * way in 24-bit colour with no dither, on the render thread. CARNEVIL_RENDER=accurate|2x|4x|
+ * gpu2x|gpu4x|gpunative sets the start (default accurate). The GPU values send the draw events
+ * down the queue to the GPU backend; until one exists that is the null backend, which consumes
+ * and discards them, and the window shows the accurate picture (saying so in one line unless
+ * CARNEVIL_GPU_NULL=1 asks for the null backend). gpunative is scale 1 for now. The menu
+ * steps through the first three. The machine takes a change at its next frame. UI thread
+ * only. */
+#define RENDER_MENU 3
+#define RENDER_COUNT 6
+static const char *const RENDER_NAMES[RENDER_COUNT] = {"ACCURATE", "2X",    "4X",
+                                                       "GPU2X",    "GPU4X", "GPUNATIVE"};
+static const int RENDER_SCALE[RENDER_COUNT] = {0, 2, 4, 2, 4, 1};
 static int render_mode = -1;
+
+static void render_request(void)
+{
+    voodoo_render_request(render_mode >= RENDER_MENU, RENDER_SCALE[render_mode]);
+}
+
 static int render(void)
 {
     if (render_mode < 0) {
         const char *s = getenv("CARNEVIL_RENDER");
+        const char *null = getenv("CARNEVIL_GPU_NULL");
         render_mode = 0;
-        for (int i = 0; s && i < 3; i++)
+        for (int i = 0; s && i < RENDER_COUNT; i++)
             if (SDL_strcasecmp(s, RENDER_NAMES[i]) == 0)
                 render_mode = i;
-        voodoo_hd_request(RENDER_SCALE[render_mode]);
+        if (render_mode >= RENDER_MENU && !(null && strcmp(null, "1") == 0))
+            fprintf(stderr, "carnevil: GPU renderer unavailable: this build has no GPU backend; "
+                            "using the accurate picture\n");
+        render_request();
     }
     return render_mode;
 }
@@ -1112,8 +1131,8 @@ static void menu_change(int dir)
     case MI_DITHER: dither_on = !dither_filter_on(); break;
     case MI_SCALING: scale_mode = (scaling() + (fwd ? 1 : SCALE_COUNT - 1)) % SCALE_COUNT; break;
     case MI_RENDER:
-        render_mode = (render() + (fwd ? 1 : 2)) % 3;
-        voodoo_hd_request(RENDER_SCALE[render_mode]);
+        render_mode = render() >= RENDER_MENU ? 0 : (render() + (fwd ? 1 : 2)) % RENDER_MENU;
+        render_request();
         break;
     case MI_FULLSCREEN:
         if (w.win)

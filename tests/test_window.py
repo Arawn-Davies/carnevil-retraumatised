@@ -237,6 +237,45 @@ class WindowSdlTest(unittest.TestCase):
             trace_window = f.read()
         self.assertEqual(trace_headless, trace_window)
 
+    def test_gpu_queue_same_trace(self):
+        """A 20 s --window --unpaced run with its draw events queued a frame at a time to the
+        render thread writes the same trace bytes as a 20 s headless run: CARNEVIL_RENDER=gpu2x
+        with the null GPU backend (CARNEVIL_GPU_NULL=1, which consumes and discards the
+        batches), and CARNEVIL_RENDER=2x, the CPU ENHANCED renderer on that thread. The count
+        line (CARNEVIL_VDRAW_COUNT) shows the batches were made and every one consumed, about
+        one a frame."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        base = ["--disk", raw, "--seconds", "20", "--quiet"]
+        h = os.path.join(d, "h")
+        os.makedirs(h)
+        r1 = subprocess.run([exe, *base, "--overlay", h + "/ov", "--nvram", h + "/nv",
+                             "--trace", h + "/t"], capture_output=True, text=True, timeout=1200)
+        self.assertEqual(r1.returncode, 0, r1.stderr[-2000:])
+        with open(h + "/t", "rb") as f:
+            trace_headless = f.read()
+        batches = re.compile(r"carnevil: vdraw: (\d+) batches, (\d+) consumed")
+        for mode, extra in (("gpu2x", {"CARNEVIL_GPU_NULL": "1"}), ("2x", {})):
+            with self.subTest(mode=mode):
+                w = os.path.join(d, mode)
+                os.makedirs(w)
+                r2 = subprocess.run([exe, *base, "--window", "--unpaced", "--overlay",
+                                     w + "/ov", "--nvram", w + "/nv", "--trace", w + "/t"],
+                                    capture_output=True, text=True, timeout=1200,
+                                    env=dict(DUMMY, CARNEVIL_GUN_NOCALIB="1",
+                                             CARNEVIL_RENDER=mode, CARNEVIL_VDRAW_COUNT="1",
+                                             **extra))
+                self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
+                m = batches.search(r2.stderr)
+                self.assertIsNotNone(m, r2.stderr[-2000:])
+                made, consumed = int(m.group(1)), int(m.group(2))
+                self.assertGreater(made, 1000)  # 20 s at the board's 54 Hz: about 1080 frames
+                self.assertEqual(consumed, made)
+                with open(w + "/t", "rb") as f:
+                    self.assertEqual(f.read(), trace_headless)
+
     def test_input_replay_same_trace(self):
         """A windowed run with input arriving on the UI thread's own wall-clock schedule (the
         synthetic keyboard and mouse of CARNEVIL_KB_TEST and CARNEVIL_GUN_SWEEP: coins, Start, a
