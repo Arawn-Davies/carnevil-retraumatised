@@ -755,6 +755,59 @@ static void pause_wait(void)
     }
 }
 
+/* CARNEVIL_FRAME_STATS (diagnostic): the host time between consecutive frame ticks, without
+ * the pacing's sleep, kept for the run and summarised on stderr at its end: percentiles and the
+ * frames over the board's frame time (where a paced window has to catch up: visible stutter). */
+static struct { int on; uint64_t last, *ms100; size_t n, cap; uint64_t slept; } fstats;
+
+static uint64_t host_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void frame_stats_end(void)
+{
+    size_t over = 0;
+    if (!fstats.n)
+        return;
+    qsort(fstats.ms100, fstats.n, sizeof *fstats.ms100, cmp_u64);
+    for (size_t i = 0; i < fstats.n; i++)
+        over += fstats.ms100[i] > 1852; /* 18.52 ms: the board's 54 Hz frame */
+    fprintf(stderr, "carnevil: frame stats: %zu frames, ms p50 %.2f p90 %.2f p99 %.2f max %.2f, "
+            "%zu over 18.5 ms\n", fstats.n, fstats.ms100[fstats.n / 2] / 100.0,
+            fstats.ms100[fstats.n * 9 / 10] / 100.0, fstats.ms100[fstats.n * 99 / 100] / 100.0,
+            fstats.ms100[fstats.n - 1] / 100.0, over);
+}
+
+static void frame_stats_tick(uint64_t slept_ns)
+{
+    uint64_t now;
+    if (!fstats.on) {
+        if (!getenv("CARNEVIL_FRAME_STATS"))
+            return;
+        fstats.on = 1;
+        rt_at_stop(frame_stats_end);
+        fstats.last = host_ns();
+        return;
+    }
+    now = host_ns();
+    if (fstats.n == fstats.cap) {
+        fstats.cap = fstats.cap ? fstats.cap * 2 : 4096;
+        fstats.ms100 = realloc(fstats.ms100, fstats.cap * sizeof *fstats.ms100);
+    }
+    if (fstats.ms100)
+        fstats.ms100[fstats.n++] = (now - fstats.last - slept_ns) / 10000u;
+    fstats.last = now;
+}
+
 /* CARNEVIL_SNAP_DIR=DIR (diagnostic): every 270th frame the window shows, as DIR/NNNNN.ppm,
  * exactly what it was handed (the card's frame, or the ENHANCED renderer's). */
 static void snap_frame(int number, int w, int h)
@@ -816,8 +869,12 @@ static void window_frame_tick(void *arg)
     }
     if (opt.dump)
         frames_dump_frame();
-    if (!opt.unpaced)
-        pace_frame(voodoo_ps_to_ns(voodoo_frame_time_ps()));
+    {
+        uint64_t t0 = fstats.on ? host_ns() : 0;
+        if (!opt.unpaced)
+            pace_frame(voodoo_ps_to_ns(voodoo_frame_time_ps()));
+        frame_stats_tick(fstats.on ? host_ns() - t0 : 0);
+    }
 }
 
 /* --- the run ------------------------------------------------------------------------------- */
