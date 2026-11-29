@@ -14,19 +14,16 @@ permissions:
 
 jobs:
   unittest:
+    name: tests (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            required: true
-          # Linux is milestone M6. Known open there: under GCC, the recompiled C and the
-          # interpreter pick different NaN payloads for madd.s/msub.s with NaN operands
-          # (test_emit, aliased and zero operands), so this job reports but does not gate.
-          - os: ubuntu-latest
-            required: false
+          - name: macOS, clang
+            os: macos-latest
+          - name: Linux, GCC
+            os: ubuntu-latest
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ !matrix.required }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

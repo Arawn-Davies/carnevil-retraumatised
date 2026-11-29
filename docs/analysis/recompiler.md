@@ -332,7 +332,13 @@ And one divergence between hosts: a NaN that an FP operation generates (0/0, inf
 square root of a negative number) has the host's bits, 0x7FC00000 on arm64 and 0xFFC00000 on
 x86-64, where the R5000's default NaN is 0x7FBFFFFF. Nothing canonicalises it: that would cost a
 branch on every FP operation, for bits the game would have to inspect as integers to notice. A
-NaN operand's payload propagates the same way on both hosts.
+single NaN operand's payload propagates the same way on both hosts. When two NaNs meet in one
+operation (two NaN operands, or a NaN operand and a NaN the operation generates), both hosts
+return the NaN of the instruction's first source operand, and C fixes no operand order: a
+compiler may commute `a + b` or `a * b`, and GCC does, differently in the interpreter and in the
+inlined generated code (measured 2026-11-29, GCC on x86-64 and arm64 Linux; Apple clang keeps
+one order). Which of the two NaNs comes out is therefore unspecified, for the same reason
+nothing canonicalises: `test_emit` compares such results as NaNs, not by payload.
 
 MAME-only behaviour the vectors cannot show: `cache` is a no-op, no FP exception is raised
 except division by zero with its enable set, and `addi` never traps on overflow
