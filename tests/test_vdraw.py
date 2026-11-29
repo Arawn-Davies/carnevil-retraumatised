@@ -17,7 +17,7 @@ Three checks, by what each needs:
   shows (carnevil.c's patch_boot_screen draws the commit and the date into the card's memory,
   so the boot-screen frames of two builds differ by that text alone). CARNEVIL_HD_PROGRAM
   therefore names the program to run, built from the same generated code and with the same
-  stamp as the golden run's (else tests/test_window.py's window_program()).
+  stamp as the golden run's; the test skips unless both variables are set (ruling R6).
 """
 import os
 import re
@@ -172,15 +172,18 @@ class HdGoldenTest(unittest.TestCase):
         snapshot bytes (every 270th frame, CARNEVIL_SNAP_DIR) as the golden run of the
         pre-event build (CARNEVIL_HD_GOLDEN, ruling R1)."""
         golden = os.environ.get("CARNEVIL_HD_GOLDEN")
+        exe = os.environ.get("CARNEVIL_HD_PROGRAM")
         if not golden or not os.path.isdir(golden):
             self.skipTest("CARNEVIL_HD_GOLDEN is not set to a folder of golden 4x snapshots")
+        # ruling R6: no fallback build, whose boot-screen stamp would differ from the golden's
+        if not exe or not os.path.isfile(exe):
+            self.skipTest("CARNEVIL_HD_PROGRAM is not set to a program stamped like the golden")
         want = sorted(n for n in os.listdir(golden) if re.fullmatch(r"\d{5}\.ppm", n))
         if not want:
             self.skipTest(f"no NNNNN.ppm in {golden}")
         rom = sound_rom()
         if rom is None:
             self.skipTest("sound ROM not found: sound102.u95")
-        exe = os.environ.get("CARNEVIL_HD_PROGRAM") or window_program()
         raw = work_path("carnevil.raw")
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
