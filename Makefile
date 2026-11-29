@@ -193,6 +193,22 @@ $(MAIN_OBJS): $(GENERATED)/boot_state.h $(ROOT)/runtime/main/trace.h $(INCLUDE)/
               $(ROOT)/runtime/core/tasks.h $(ROOT)/runtime/disk/disk.h \
               $(ROOT)/runtime/loader/loader.h $(ROOT)/runtime/hw/hw.h $(INCLUDE)/le.h
 $(MAIN_OBJS): C_FLAGS += -I "$(GENERATED)"
+# carnevil.c puts the build on the game's boot screen (patch_boot_screen): $(BUILD)/buildinfo.h
+# holds the short commit hash, the build date and the port's version. It is regenerated on every
+# make but rewritten only when its text changes, so carnevil.o rebuilds only for a new commit or
+# a new day. Outside a git checkout the commit is UNKNOWN.
+CARNEVIL_VERSION ?= 1.0.4
+$(BUILD)/buildinfo.h: FORCE
+	@mkdir -p "$(BUILD)"
+	@{ printf '#define BUILD_COMMIT "%s"\n' \
+	       "$$(git -C "$(ROOT)" rev-parse --short HEAD 2>/dev/null | tr a-f A-F | cut -c1-12 || true)"; \
+	   printf '#define BUILD_DATE "%s"\n' "$$(date +%Y/%m/%d)"; \
+	   printf '#define BUILD_VERSION "%s"\n' "$(CARNEVIL_VERSION)"; } > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv "$@.tmp" "$@"; fi
+$(BUILD)/runtime/main/carnevil.o: $(BUILD)/buildinfo.h
+$(BUILD)/runtime/main/carnevil.o: C_FLAGS += -I "$(BUILD)"
+.PHONY: FORCE
+FORCE:
 # the window object: ui.h, and (window.c) the SDL cflags sdl2-config records
 $(UI_OBJS): $(ROOT)/runtime/ui/ui.h
 $(UI_OBJS): C_FLAGS += $(SDL_CFLAGS)

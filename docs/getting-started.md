@@ -136,14 +136,14 @@ The game runs in the window at the arcade board's speed, with the sound board's 
 - `--fullscreen`: a full-screen window.
 - `--unpaced`: run as fast as the machine can, as a headless run does, but still show the picture (for seeing the attract loop quickly, not at the board's speed).
 
-**Controls.** The cabinet takes two coins per credit.
+**Controls.** The cabinet takes two coins per credit, so one press of 5 (or Share) puts in both: a whole credit. Presses made while coins are still going in are queued, not lost.
 
 | | Mouse / keyboard | DualShock 4 / game controller |
 |---|---|---|
 | Aim | mouse (the window takes the pointer) | either stick |
 | Fire (hold for auto-fire) | left button | R2 or Cross |
 | Reload (shoot off-screen) | right button | L2 or Circle |
-| Insert coin | 5 | Share |
+| Insert a credit (two coins) | 5 | Share |
 | Start / continue | Enter or 1 | Options |
 | Options menu | Esc | PS |
 
@@ -154,15 +154,19 @@ A controller is optional and picked up when it is plugged in; the mouse keeps wo
 - *Free play*: keeps credits topped up so Start always works (it inserts coins for you, so the game's coin count climbs; the game logic is untouched).
 - *Auto-fire* and *fire rate* (about 4 to 10 shots a second; the default, 6, is a fast trigger finger).
 - *Crosshair*: white, green, red or off.
-- *Pad aim speed*, *full screen* and *quit*.
+- *Pad aim speed*.
+- *Cheats*, a page of its own: *max health* (the health bar stays full), *infinite ammo* (the clip never empties) and *auto-reload* (an empty clip refills at once, without shooting off-screen). They act on both players, only while a player is in play.
+- *Full screen* and *quit*.
 
-Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011).
+Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011), `CARNEVIL_CHEATS` (any of `health`, `ammo`, `reload`, comma-separated: those cheats on).
+
+The boot screen shows the port's build where the board's serial number and manufacture date were: `CARNEVIL V1.0.4`, `COMMIT` and the short commit hash, and `BUILD DATE`. `make carnevil CARNEVIL_VERSION=…` sets the version shown.
 
 Pacing maps the game's clock onto real time: when the machine gets more than 100 ms behind — a slow stretch, or the host busy elsewhere — it re-anchors on the present and goes on at the board's speed rather than racing to catch up. The machine runs on a thread of its own; this first thread shows the window, reads the input and plays the sound.
 
 Closing the window, or *quit* in the menu, ends the run the same clean way a signal does — the NVRAM is saved, the overlay flushed, the trace closed — but with exit status 0 (an interactive window's quit is not an error). In `--window` mode `Ctrl-C` (and `SIGTERM`, `SIGHUP`) also end it with status 0, for the same reason; headless they still exit 130.
 
-**Known problems.** The audio is quieter than MAME's (turn the volume up). The music can stop before Evil Marie in Rickety Town, and the second level may not finish loading.
+**Known problems.** The audio is quieter than MAME's (turn the volume up). Under WSL2 (WSLg) it can crackle: WSLg's audio goes to Windows over remote desktop, which is jittery. The program keeps about 100 ms of sound queued before it plays (`CARNEVIL_AUDIO_LATENCY_MS` changes it), which helps but does not cure it. The music can stop before Evil Marie in Rickety Town, and the second level may not finish loading.
 
 **Diagnostics.** These print to stderr and change nothing in the game:
 

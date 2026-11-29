@@ -71,6 +71,7 @@
 #include <unistd.h>
 
 #include "../core/tasks.h"
+#include "buildinfo.h" /* $(BUILD)/buildinfo.h: BUILD_COMMIT, BUILD_DATE, BUILD_VERSION */
 #include "../disk/disk.h"
 #include "../hw/hw.h"
 #include "../loader/loader.h"
@@ -376,6 +377,38 @@ static void load_image(const uint8_t *exe, uint32_t size)
     memcpy(ram + (load & 0x1FFFFFFFu), exe + EXE_HEADER, n);
 }
 
+/* The boot screen (drawn by 0x800C65D4) shows the version, then the serial number and the
+ * manufacture date the U96 security chip reports. Those three sprintf formats are replaced in RAM
+ * with this build's: the port's version, the short commit hash and the build date (buildinfo.h,
+ * written by the Makefile). The new texts hold no '%', so the game's sprintf prints them as they
+ * are and ignores its arguments. Each is checked against the original first and must fit in that
+ * string's own slot (its length plus the NUL, before the next string), so nothing around it moves.
+ * The game's arcade font has no lower case, so the hash is upper case. */
+
+static void patch_string(uint32_t addr, const char *orig, uint32_t slot, const char *text)
+{
+    uint8_t *p = ram + (addr & 0x1FFFFFFFu);
+    char buf[64];
+    if (strlen(text) + 1 > slot || slot > sizeof buf)
+        return; /* never spill into the next string */
+    if (memcmp(p, orig, strlen(orig) + 1) != 0)
+        return; /* not the supported image's text: leave it */
+    memset(buf, 0, sizeof buf);
+    memcpy(buf, text, strlen(text));
+    memcpy(p, buf, slot);
+}
+
+static void patch_boot_screen(void)
+{
+    char text[64];
+    snprintf(text, sizeof text, "CARNEVIL V%s", BUILD_VERSION);
+    patch_string(0x8016E248u, "CARNEVIL V%d.%d.%d", 0x14u, text);
+    snprintf(text, sizeof text, "COMMIT %s", BUILD_COMMIT[0] ? BUILD_COMMIT : "UNKNOWN");
+    patch_string(0x8016E274u, "SERIAL NUMBER: %d", 0x14u, text);
+    snprintf(text, sizeof text, "BUILD DATE %s", BUILD_DATE);
+    patch_string(0x8016E288u, "MANUFACTURE DATE %02d/%02d/%02d", 0x20u, text);
+}
+
 static void entry_state(void)
 {
     static const uint32_t gpr[32] = BOOT_GPR;
@@ -663,6 +696,48 @@ static void inject_gun_calib(void)
     mem_w32(ram, &cpu, 0x801E70C8u, offy_b); /* offY */
 }
 
+/* The options menu's cheats (ui_cheats, UI_CHEAT_*), applied once per frame to the two player
+ * structs: P1 at 0x801E0F60, P2 0x120 bytes on (GAME.EXE initialises both from 0x800E2FE4 and
+ * updates them from 0x800E3DE8). Found from the code and checked by RAM snapshots of a scripted
+ * game (a shot steps the ammo 6, 5, ... 0; the health bar stays full with MAX HEALTH on):
+ *   +0x04 state: 4 while the player is in play (decrement_health, 0x800E2A34, does nothing
+ *         otherwise), so nothing is written on the attract, select or continue screens;
+ *   +0x24 health and +0x28 its maximum, floats (set together at the player's start, 0x800E2D48;
+ *         the health-up path, 0x800E2A08, caps at +0x28);
+ *   +0x9C rounds left and +0xA0 the clip size, ints (a shot, 0x800D5E78, decrements +0x9C; a
+ *         reload, 0x800D5A14, copies +0xA0 into it; a weapon pick-up sets both).
+ * Only values the game itself writes there are written, so turning a cheat off just lets the game
+ * carry on from them. */
+#define PLAYER_BASE    0x801E0F60u
+#define PLAYER_STRIDE  0x120u
+#define PLAYER_STATE   0x04u
+#define PLAYER_HEALTH  0x24u
+#define PLAYER_HEALTH_MAX 0x28u
+#define PLAYER_AMMO    0x9Cu
+#define PLAYER_CLIP    0xA0u
+#define PLAYER_IN_PLAY 4u
+
+static void apply_cheats(void)
+{
+    unsigned on = ui_cheats();
+    if (!on)
+        return;
+    for (uint32_t p = 0; p < 2; p++) {
+        uint32_t base = PLAYER_BASE + p * PLAYER_STRIDE;
+        uint32_t clip, ammo;
+        if (mem_r32(ram, &cpu, base + PLAYER_STATE) != PLAYER_IN_PLAY)
+            continue;
+        if (on & UI_CHEAT_HEALTH)
+            mem_w32(ram, &cpu, base + PLAYER_HEALTH, mem_r32(ram, &cpu, base + PLAYER_HEALTH_MAX));
+        clip = mem_r32(ram, &cpu, base + PLAYER_CLIP);
+        ammo = mem_r32(ram, &cpu, base + PLAYER_AMMO);
+        if (clip == 0 || clip > 1000) /* no weapon set up yet */
+            continue;
+        if ((on & UI_CHEAT_AMMO) || ((on & UI_CHEAT_RELOAD) && ammo == 0))
+            mem_w32(ram, &cpu, base + PLAYER_AMMO, clip);
+    }
+}
+
 /* Esc-pause (window.c publishes it through ui_paused): a REAL pause -- freeze virtual time here, at
  * the frame boundary on the machine thread, so no guest instructions run and enemies stop. The
  * wait always has two escapes so the window can still close: the UI thread's own quit (the close
@@ -695,6 +770,7 @@ static void window_frame_tick(void *arg)
     if (number >= 0)
         ui_frame(win_xrgb, w, h);
     inject_gun_calib();   /* keep the mouse aim landing the crosshair (game's NVRAM calib is unset) */
+    apply_cheats();       /* the options menu's CHEATS page */
     gun_debug_readback(); /* CARNEVIL_GUN_DEBUG: observe the game's own gun poll */
     /* drain the DCS PCM ring to the audio device. The drain is lock-free and never blocks the
      * machine thread; a small stack buffer flushes the whole ring in chunks. Until the board is
@@ -763,6 +839,7 @@ static _Noreturn void run_machine(void)
     if (!ram)
         refuse("out of memory for the guest's RAM");
     load_image(exe, size);
+    patch_boot_screen();
     free(exe);
     entry_state();
 
