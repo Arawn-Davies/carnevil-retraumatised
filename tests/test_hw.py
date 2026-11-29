@@ -472,20 +472,22 @@ class DmaTest(HwTestCase):
         self.assertEqual(out.v0s()[-4:], [0, 0, 0, 0])
 
     def test_dma0_stops(self):
-        """A record outside RAM, a chain that loops, one longer than 4,096 records, a start
-        while a chain is pending, an unmeasured control value or offset, and ioctl 0x7300
-        stop, naming the record or the request."""
+        """A record outside RAM, a chain that loops, one longer than CHAIN_MAX (262,144)
+        records, a start while a chain is pending, an unmeasured control value or offset, and
+        ioctl 0x7300 stop, naming the record or the request."""
         pci = open_("pci:", 2)
         a1 = "a1 0x00007301"
         self.stops(pci + start_chain(0x00900000), a1, "record 0x00900000", "outside RAM")
         loop = mem(CHAIN, 4, 0x002375D0, 0x0800010C, 0x002375C0)
         self.stops(loop + pci + start_chain(0x002375C0), "record 0x002375C0", "loops")
+        # 262,145 records of 16 bytes from 0x00300000 end at 0x00700010: inside RAM, clear of
+        # NAME, BUF and CHAIN.
         long_chain = []
-        for i in range(4097):
-            addr = 0x00400000 + 16 * i
+        for i in range(262145):
+            addr = 0x00300000 + 16 * i
             long_chain += mem(0x80000000 + addr, 4, 0x00500000, 0x001B31B8, addr + 16)
-        self.stops(long_chain + pci + start_chain(0x00400000), "4096 records",
-                   "record 0x00410000")
+        self.stops(long_chain + pci + start_chain(0x00300000), "262144 records",
+                   "record 0x00700000")
         ok = mem(CHAIN, 4, 0x002375D0, 0x001B31B8, 0)
         self.stops(ok + pci + start_chain(0x002375C0) + gt(0x830, 0x002375C0)
                    + gt(0x840, 0x1DC0), a1, "pending")

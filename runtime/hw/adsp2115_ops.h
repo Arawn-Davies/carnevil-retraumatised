@@ -546,7 +546,9 @@ static void alu_op_ar(adsp2115_t *a, uint32_t op)
 			res = xop + yop; CALC_NZVC(xop, yop, res); break;
 		case 0x04: res = ALU_GETYREG_UNSIGNED(yop) ^ 0xffff; CALC_NZ(res); break;
 		case 0x05: yop = ALU_GETYREG_UNSIGNED(yop); res = -yop; CALC_NZ(res);
-			if (yop == 0x8000) SET_V; if (yop == 0x0000) SET_C; break;
+			if (yop == 0x8000) SET_V;
+			if (yop == 0x0000) SET_C;
+			break;
 		case 0x06: xop = ALU_GETXREG_UNSIGNED(xop); yop = ALU_GETYREG_UNSIGNED(yop);
 			res = xop - yop + (GET_C >> 3) - 1; CALC_NZVC_SUB(xop, yop, res); break;
 		case 0x07: xop = ALU_GETXREG_UNSIGNED(xop); yop = ALU_GETYREG_UNSIGNED(yop);
@@ -566,7 +568,8 @@ static void alu_op_ar(adsp2115_t *a, uint32_t op)
 			res = xop ^ yop; CALC_NZ(res); break;
 		case 0x0f: xop = ALU_GETXREG_UNSIGNED(xop); res = (xop & 0x8000) ? -xop : xop;
 			CLR_FLAGS; CLR_S; if (xop == 0) SET_Z; if (xop == 0x8000) { SET_N; SET_V; }
-			if (xop & 0x8000) SET_S; break;
+			if (xop & 0x8000) SET_S;
+			break;
 		default: res = 0; break;
 	}
 
@@ -604,7 +607,8 @@ static void alu_op_ar_const(adsp2115_t *a, uint32_t op)
 		case 0x0e: xop = ALU_GETXREG_UNSIGNED(xop); res = xop ^ yop; CALC_NZ(res); break;
 		case 0x0f: xop = ALU_GETXREG_UNSIGNED(xop); res = (xop & 0x8000) ? -xop : xop;
 			CLR_FLAGS; CLR_S; if (xop == 0) SET_Z; if (xop == 0x8000) { SET_N; SET_V; }
-			if (xop & 0x8000) SET_S; break;
+			if (xop & 0x8000) SET_S;
+			break;
 		default: res = 0; break;
 	}
 
@@ -633,7 +637,9 @@ static void alu_op_af(adsp2115_t *a, uint32_t op)
 			res = xop + yop; CALC_NZVC(xop, yop, res); break;
 		case 0x04: res = ALU_GETYREG_UNSIGNED(yop) ^ 0xffff; CALC_NZ(res); break;
 		case 0x05: yop = ALU_GETYREG_UNSIGNED(yop); res = -yop; CALC_NZ(res);
-			if (yop == 0x8000) SET_V; if (yop == 0x0000) SET_C; break;
+			if (yop == 0x8000) SET_V;
+			if (yop == 0x0000) SET_C;
+			break;
 		case 0x06: xop = ALU_GETXREG_UNSIGNED(xop); yop = ALU_GETYREG_UNSIGNED(yop);
 			res = xop - yop + (GET_C >> 3) - 1; CALC_NZVC_SUB(xop, yop, res); break;
 		case 0x07: xop = ALU_GETXREG_UNSIGNED(xop); yop = ALU_GETYREG_UNSIGNED(yop);
@@ -653,7 +659,8 @@ static void alu_op_af(adsp2115_t *a, uint32_t op)
 			res = xop ^ yop; CALC_NZ(res); break;
 		case 0x0f: xop = ALU_GETXREG_UNSIGNED(xop); res = (xop & 0x8000) ? -xop : xop;
 			CLR_FLAGS; CLR_S; if (xop == 0) SET_Z; if (xop == 0x8000) { SET_N; SET_V; }
-			if (xop & 0x8000) SET_S; break;
+			if (xop & 0x8000) SET_S;
+			break;
 		default: res = 0; break;
 	}
 
@@ -690,7 +697,8 @@ static void alu_op_af_const(adsp2115_t *a, uint32_t op)
 		case 0x0e: xop = ALU_GETXREG_UNSIGNED(xop); res = xop ^ yop; CALC_NZ(res); break;
 		case 0x0f: xop = ALU_GETXREG_UNSIGNED(xop); res = (xop & 0x8000) ? -xop : xop;
 			CLR_FLAGS; CLR_S; if (xop == 0) SET_Z; if (xop == 0x8000) { SET_N; SET_V; }
-			if (xop & 0x8000) SET_S; break;
+			if (xop & 0x8000) SET_S;
+			break;
 		default: res = 0; break;
 	}
 
@@ -718,7 +726,9 @@ static void alu_op_none(adsp2115_t *a, uint32_t op)
 			res = xop + yop; CALC_NZVC(xop, yop, res); break;
 		case 0x04: res = ALU_GETYREG_UNSIGNED(yop) ^ 0xffff; CALC_NZ(res); break;
 		case 0x05: yop = ALU_GETYREG_UNSIGNED(yop); res = -yop; CALC_NZ(res);
-			if (yop == 0x8000) SET_V; if (yop == 0x0000) SET_C; break;
+			if (yop == 0x8000) SET_V;
+			if (yop == 0x0000) SET_C;
+			break;
 		case 0x06: xop = ALU_GETXREG_UNSIGNED(xop); yop = ALU_GETYREG_UNSIGNED(yop);
 			res = xop - yop + (GET_C >> 3) - 1; CALC_NZVC_SUB(xop, yop, res); break;
 		case 0x07: xop = ALU_GETXREG_UNSIGNED(xop); yop = ALU_GETYREG_UNSIGNED(yop);
@@ -738,7 +748,8 @@ static void alu_op_none(adsp2115_t *a, uint32_t op)
 			res = xop ^ yop; CALC_NZ(res); break;
 		case 0x0f: xop = ALU_GETXREG_UNSIGNED(xop); res = (xop & 0x8000) ? -xop : xop;
 			CLR_FLAGS; CLR_S; if (xop == 0) SET_Z; if (xop == 0x8000) { SET_N; SET_V; }
-			if (xop & 0x8000) SET_S; break;
+			if (xop & 0x8000) SET_S;
+			break;
 		default: res = 0; break;
 	}
 	(void)res;

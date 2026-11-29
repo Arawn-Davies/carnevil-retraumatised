@@ -1,0 +1,39 @@
+# The unit tests on a clean checkout: no game files, no MAME captures, no SDL build.
+# The checks that need your own disk image, boot ROM or MAME captures skip (their skip
+# messages name the file), so this covers the tools, the recompiler, the interpreter, the
+# runtime's device models and the C build, on Apple clang (macOS) and GCC (Linux).
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            required: true
+          # Linux is milestone M6. Known open there: under GCC, the recompiled C and the
+          # interpreter pick different NaN payloads for madd.s/msub.s with NaN operands
+          # (test_emit, aliased and zero operands), so this job reports but does not gate.
+          - os: ubuntu-latest
+            required: false
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ !matrix.required }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: make test
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          make test CARNEVIL_WORK="$RUNNER_TEMP/work"
