@@ -458,15 +458,18 @@ static struct crgba blend_factor(int code, struct crgba other, int sa, int da)
     }
 }
 
+/* dst is the destination pixel's colour (the 565 pixel expanded, or the shadow's 24-bit
+ * sample); `dithered` says the destination carries the card's dither, which the subtractive
+ * dither compensates (the shadow's never does). */
 static struct crgba alpha_blend(struct crgba color, uint32_t fbz, uint32_t alpha, int32_t x,
-                                int32_t y, uint16_t destpx, int32_t destdepth,
+                                int32_t y, struct crgba dst, int dithered, int32_t destdepth,
                                 struct crgba prefog)
 {
-    struct crgba dst = expand565(destpx), src_scale, dst_scale;
+    struct crgba src_scale, dst_scale;
     int da = 0xFF, sa = color.a;
     if (fbz & (1u << 18)) /* enable_alpha_planes: the aux buffer is the destination alpha */
         dst.a = da = destdepth;
-    if (fbz & (1u << 19)) { /* alpha_dither_subtract: dither the destination before the blend */
+    if (dithered && (fbz & (1u << 19))) { /* alpha_dither_subtract: undo the dest's dither */
         int32_t dith = alpha_dither(fbz, x, y);
         dst.r += dith, dst.g += dith >> 1, dst.b += dith; /* MAME's add_imm_rgba(0, d, d>>1, d) */
     }
@@ -486,6 +489,10 @@ static struct {
     uint32_t rgb_base, aux_base, rowpixels;
     uint32_t stipple;
     const char *stop;
+    int hd;           /* the shadow renderer's mode (pix_draw_hd) */
+    uint32_t hd_n;    /* its samples per pixel */
+    uint32_t hd_sub;  /* the sample being drawn */
+    uint32_t *hd_mem; /* its samples */
 } p;
 
 void pix_target(uint32_t rgb_base, uint32_t aux_base, uint32_t rowpixels)
@@ -523,7 +530,46 @@ static int64_t offset(uint32_t base, int32_t x, int32_t y)
     return o >= 0 && o < (int64_t)VFB_PIXELS ? o : -1;
 }
 
+/* The shadow sample of pixel index o (pix_draw_hd's mode). */
+static uint32_t *hd_at(int64_t o)
+{
+    return &p.hd_mem[(size_t)o * p.hd_n + p.hd_sub];
+}
+
+static struct crgba crgb888(uint32_t c)
+{
+    struct crgba v = {0xFF, (int32_t)(c >> 16) & 0xFF, (int32_t)(c >> 8) & 0xFF,
+                      (int32_t)c & 0xFF};
+    return v;
+}
+
+static int draw(const struct pix_in *in);
+
 int pix_draw(const struct pix_in *in)
+{
+    p.hd = 0;
+    return draw(in);
+}
+
+int pix_draw_hd(const struct pix_in *in, int sub)
+{
+    int scale = vhd_scale(), r;
+    const char *stop = p.stop;
+    uint32_t stipple = p.stipple;
+    if (!scale || !vhd_samples())
+        return 0;
+    p.hd = 1;
+    p.hd_n = (uint32_t)(scale * scale);
+    p.hd_sub = (uint32_t)sub;
+    p.hd_mem = vhd_samples();
+    r = draw(in);
+    p.hd = 0;
+    p.stop = stop;       /* the shadow never stops the run */
+    p.stipple = stipple; /* nor moves the rotating stipple */
+    return r;
+}
+
+static int draw(const struct pix_in *in)
 {
     uint32_t fbz = voodoo_reg(R_FBZMODE), fbzcp = voodoo_reg(R_FBZCOLORPATH);
     uint32_t alpha = voodoo_reg(R_ALPHAMODE), fog = voodoo_reg(R_FOGMODE);
@@ -533,8 +579,9 @@ int pix_draw(const struct pix_in *in)
     int32_t wfloat, depthval, destdepth = 0;
     int64_t prgb, paux = -1;
 
-    /* stipple */
-    if ((fbz & 0x4u) && !stipple_test(fbz, in->x, in->y))
+    /* stipple (the shadow takes the pattern form only: the rotate form is the card's own
+     * per-pixel state, which the shadow must not move) */
+    if ((fbz & 0x4u) && !(p.hd && rbit(fbz, 12, 1) == 0) && !stipple_test(fbz, in->x, in->y))
         return 0;
     /* the depth value (Z or W) and the depth test */
     wfloat = compute_wfloat(in->w);
@@ -542,7 +589,7 @@ int pix_draw(const struct pix_in *in)
     if (p.aux_base != VFB_NO_BUFFER)
         paux = offset(p.aux_base, in->x, in->y);
     if (paux >= 0)
-        destdepth = vfb_peek((uint32_t)paux);
+        destdepth = p.hd ? (int32_t)(*hd_at(paux) & 0xFFFFu) : vfb_peek((uint32_t)paux);
     if (fbz & 0x10u) { /* enable_depthbuf */
         int32_t source = (fbz & (1u << 20)) ? (int32_t)(voodoo_reg(R_ZACOLOR) & 0xFFFFu)
                                             : depthval;
@@ -561,32 +608,39 @@ int pix_draw(const struct pix_in *in)
         color = apply_fogging(color, fbz, fog, fbzcp, in->x, in->y, wfloat, in->z, in->w, iter.a);
     /* alpha blending */
     if (alpha & 0x10u) {
-        uint16_t destpx = 0;
+        struct crgba dst = expand565(0);
         prgb = offset(p.rgb_base, in->x, in->y);
         if (prgb >= 0)
-            destpx = vfb_peek((uint32_t)prgb);
-        color = alpha_blend(color, fbz, alpha, in->x, in->y, destpx, destdepth, prefog);
+            dst = p.hd ? crgb888(*hd_at(prgb)) : expand565(vfb_peek((uint32_t)prgb));
+        color = alpha_blend(color, fbz, alpha, in->x, in->y, dst, !p.hd, destdepth, prefog);
     }
     /* the RGB, depth and alpha writes with their masks */
     if (fbz & 0x200u) { /* rgb_buffer_mask */
         uint8_t rgb[3] = {(uint8_t)color.r, (uint8_t)color.g, (uint8_t)color.b};
         prgb = offset(p.rgb_base, in->x, in->y);
         if (prgb < 0) {
-            p.stop = "a triangle pixel outside the frame-buffer memory, which MAME's model "
-                     "does not define";
+            if (!p.hd)
+                p.stop = "a triangle pixel outside the frame-buffer memory, which MAME's model "
+                         "does not define";
             return 0;
         }
-        vfb_poke((uint32_t)prgb, vfb_dither(fbz, in->x, in->y, rgb));
+        if (p.hd)
+            *hd_at(prgb) = (uint32_t)rgb[0] << 16 | (uint32_t)rgb[1] << 8 | rgb[2];
+        else
+            vfb_poke((uint32_t)prgb, vfb_dither(fbz, in->x, in->y, rgb));
     }
     if (fbz & 0x400u) { /* aux_buffer_mask */
         if (p.aux_base == VFB_NO_BUFFER || paux < 0) {
-            if (p.aux_base != VFB_NO_BUFFER)
+            if (p.aux_base != VFB_NO_BUFFER && !p.hd)
                 p.stop = "a triangle aux pixel outside the frame-buffer memory, which MAME's "
                          "model does not define";
             return 0;
         }
-        vfb_poke((uint32_t)paux,
-                 (fbz & (1u << 18)) ? (uint16_t)color.a : (uint16_t)depthval);
+        if (p.hd)
+            *hd_at(paux) = (fbz & (1u << 18)) ? (uint16_t)color.a : (uint16_t)depthval;
+        else
+            vfb_poke((uint32_t)paux,
+                     (fbz & (1u << 18)) ? (uint16_t)color.a : (uint16_t)depthval);
     }
     return 1;
 }

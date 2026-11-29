@@ -156,9 +156,12 @@ A controller is optional and picked up when it is plugged in; the mouse keeps wo
 - *Crosshair*: white, green, red or off.
 - *Pad aim speed*.
 - *Cheats*, a page of its own: *max health* (the health bar stays full), *infinite ammo* (the clip never empties) and *auto-reload* (an empty clip refills at once, without shooting off-screen). They act on both players, only while a player is in play.
+- *Dither filter* (on): smooths away the fine dot pattern of the card's 16-bit dither, which an arcade monitor blurred but a sharp screen shows as grain; edges and text stay sharp.
+- *Scaling*: *sharp* (nearest neighbour, the default), *smooth* (bilinear) or *CRT* (bilinear with dark scanlines between the card's rows).
+- *Renderer*: *accurate* (the card's own 400 by 256, 16-bit picture, the default) or *2X* / *4X*, the enhanced renderer: every triangle is drawn again at 2 or 4 samples a pixel each way, in 24-bit colour with no dither and textures sampled a mipmap level finer, for smooth edges and no grain. It costs CPU: on an M-series Mac the game runs about 3 times faster than real time at 2X and 1.7 times at 4X, so both keep pace. The game itself still runs on the accurate picture, so its behaviour, the frame dumps and the traces do not change.
 - *Full screen* and *quit*.
 
-Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011), `CARNEVIL_CHEATS` (any of `health`, `ammo`, `reload`, comma-separated: those cheats on).
+Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011), `CARNEVIL_CHEATS` (any of `health`, `ammo`, `reload`, comma-separated: those cheats on), `CARNEVIL_DITHER_FILTER=0` (filter off), `CARNEVIL_SCALING=sharp|smooth|crt`, `CARNEVIL_RENDER=accurate|2x|4x`. `CARNEVIL_SNAP_DIR=DIR` saves every 270th frame the window shows, as `DIR/NNNNN.ppm`.
 
 The boot screen shows the port's build where the board's serial number and manufacture date were: `CARNEVIL V1.0.4`, `COMMIT` and the short commit hash, and `BUILD DATE`. `make carnevil CARNEVIL_VERSION=…` sets the version shown.
 

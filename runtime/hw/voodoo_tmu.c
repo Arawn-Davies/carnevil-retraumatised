@@ -329,6 +329,24 @@ void tmu_iter_start(struct tmu_iter *it, int32_t dx, int32_t dy)
     it->lodbase = compute_lodbase();
 }
 
+/* The shadow renderer's start (voodoo_hd.c): S, T and W at a fractional offset from vertex A,
+ * in double throughout (no 64-bit wrap: these are display-only samples), the X step a 1/scale
+ * of a pixel's, and the base LOD log2(scale) finer (24.8: 256 a doubling), so a texture is
+ * sampled from the mipmap level that matches the finer grid. */
+void tmu_iter_start_hd(struct tmu_iter *it, double dx, double dy, int scale)
+{
+    int32_t shift = 0;
+    for (int s = scale; s > 1; s >>= 1)
+        shift += 256;
+    it->s = (double)(t.starts + t.subs) + dy * (double)t.dsdy + dx * (double)t.dsdx;
+    it->t = (double)(t.startt + t.subt) + dy * (double)t.dtdy + dx * (double)t.dtdx;
+    it->w = (double)(t.startw + t.subw) + dy * (double)t.dwdy + dx * (double)t.dwdx;
+    it->ds = (double)t.dsdx / scale;
+    it->dt = (double)t.dtdx / scale;
+    it->dw = (double)t.dwdx / scale;
+    it->lodbase = compute_lodbase() - shift;
+}
+
 /* The sub-pixel adjustment (fbzColorPath bit 26), as MAME's triangle() applies it to every
  * iterated parameter: a shift from vertex A's integer position to its sampled centre along the
  * gradients. dxs and dys are 8 - (Ax & 15) and 8 - (Ay & 15), or 0 with no sub-pixel adjust.

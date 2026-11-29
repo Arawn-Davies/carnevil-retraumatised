@@ -73,7 +73,7 @@ LOADER_OBJS := $(patsubst $(ROOT)/runtime/%.c,$(BUILD)/runtime/%.o,$(LOADER_SRCS
 # headers and the adsp_bus vtable; it is built here so the main build enforces -Werror on it,
 # but nothing calls it yet (the SDRC wiring is Task 5), so the run is unchanged.
 HW_SRCS := $(addprefix $(ROOT)/runtime/hw/,bus.c voodoo.c voodoo_video.c voodoo_pci.c \
-           voodoo_fb.c voodoo_pix.c voodoo_tmu.c voodoo_screen.c gun.c misc.c dcs.c \
+           voodoo_fb.c voodoo_pix.c voodoo_tmu.c voodoo_screen.c voodoo_hd.c gun.c misc.c dcs.c \
            adsp2115.c)
 HW_OBJS := $(patsubst $(ROOT)/runtime/%.c,$(BUILD)/runtime/%.o,$(HW_SRCS))
 # the program's main: options, loading, start-up and the observers and trace

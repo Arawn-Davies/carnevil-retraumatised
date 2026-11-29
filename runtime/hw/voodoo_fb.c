@@ -191,6 +191,21 @@ const uint16_t *vfb_front_pixels(uint32_t *rowpixels, uint32_t *npix)
     return f.px + base;
 }
 
+uint32_t vfb_front_base(uint32_t *rowpixels)
+{
+    *rowpixels = f.rowpixels;
+    return f.rgboffs[f.shown];
+}
+
+void vfb_aux_range(uint32_t *lo, uint32_t *hi)
+{
+    *lo = *hi = 0;
+    if (f.auxoffs != NO_BUFFER) {
+        *lo = f.auxoffs;
+        *hi = f.auxoffs + f.bufpixels > FB_PIXELS ? FB_PIXELS : f.auxoffs + f.bufpixels;
+    }
+}
+
 int vfb_front_dropped(void)
 {
     return f.flag[f.shown];
@@ -666,16 +681,22 @@ static const char *lfb_raw(uint32_t base, uint32_t fbz, int64_t x, int64_t y,
         if (p < 0)
             return "an LFB write below the frame-buffer memory (the y origin flip gave a "
                    "negative row), which MAME's model does not define";
-        if (p < (int64_t)FB_PIXELS)
+        if (p < (int64_t)FB_PIXELS) {
             put((uint32_t)p, vfb_dither(fbz, x, y, px->rgb));
+            if (vhd_scale())
+                vhd_put_rgb((uint32_t)p, px->rgb); /* the shadow: undithered */
+        }
     }
     if (px->has_depth && f.auxoffs != NO_BUFFER && !(fbz & 0x40000u)) {
         int64_t p = (int64_t)f.auxoffs + y * (int64_t)f.rowpixels + x;
         if (p < 0)
             return "an LFB depth write below the frame-buffer memory, which MAME's model does "
                    "not define";
-        if (p < (int64_t)FB_PIXELS)
+        if (p < (int64_t)FB_PIXELS) {
             put((uint32_t)p, px->depth);
+            if (vhd_scale())
+                vhd_put_raw((uint32_t)p, px->depth);
+        }
     }
     return NULL;
 }
@@ -746,6 +767,8 @@ const char *vfb_lfb_write(uint32_t off, int size, uint32_t value)
             pix_draw(&in);
             if (pix_stop())
                 return pix_stop();
+            for (int k = 0; k < vhd_scale() * vhd_scale(); k++)
+                pix_draw_hd(&in, k); /* the shadow: every sample of the pixel, undithered */
         } else {
             const char *why = lfb_raw(base, fbz, x, y, &px);
             if (why)
@@ -813,6 +836,8 @@ uint32_t vfb_fastfill(const char **why)
                     return 0;
                 }
                 put((uint32_t)p, vfb_dither(fbz, x, y, rgb));
+                if (vhd_scale())
+                    vhd_put_rgb((uint32_t)p, rgb);
             }
             if ((fbz & 0x400u) && f.auxoffs != NO_BUFFER) {
                 int64_t p = at(f.auxoffs, row, x);
@@ -822,6 +847,8 @@ uint32_t vfb_fastfill(const char **why)
                     return 0;
                 }
                 put((uint32_t)p, (uint16_t)za);
+                if (vhd_scale())
+                    vhd_put_raw((uint32_t)p, (uint16_t)za);
             }
         }
     }
@@ -894,6 +921,97 @@ static int32_t round_coord(float v)
 static float vertex(uint32_t n)
 {
     return (float)(int16_t)(uint16_t)voodoo_reg(n) * (1.0f / 16.0f);
+}
+
+/* A double to int32, floored and saturated (the shadow's iterated values; no undefined cast). */
+static int32_t d2i(double v)
+{
+    v = floor(v);
+    return v < -2147483648.0 ? INT32_MIN : v > 2147483647.0 ? INT32_MAX : (int32_t)v;
+}
+
+static int64_t d2l(double v)
+{
+    v = floor(v);
+    return v < -9.2e18 ? INT64_MIN : v > 9.2e18 ? INT64_MAX : (int64_t)v;
+}
+
+/* The shadow renderer's pass over a triangle (voodoo_hd.c), after the card's own: the same
+ * edges, iterated values and pipeline, sampled on a grid S times finer each way. Shadow
+ * scanline Y is sampled at (Y + 0.5) / S, shadow column X spans [round(S * start),
+ * round(S * stop)), and sample (X, Y) takes its iterated values at (X + 0.5) / S - 0.5 pixels
+ * across and (Y + 0.5) / S - 0.5 down: with S = 1 every one of these is the card's own rule.
+ * Pixel (X / S, Y / S) of the card gets sample (Y % S) * S + X % S, the row within the pixel
+ * reversed under the y-origin flip so the samples keep the picture's orientation. Clipping
+ * is the card's, in its own pixels. A texel never written since reset leaves the sample as it
+ * was. Display only: nothing here writes the card's memory or stops the run. */
+static void hd_triangle(const float *v1, const float *v2, const float *v3, float d12, float d13,
+                        float d23, int32_t ax, int32_t ay, uint32_t fbz, uint32_t cp, int textured,
+                        int32_t sr, int32_t sg, int32_t sb, int32_t sa, int32_t sz, int64_t sw,
+                        int32_t drdx, int32_t dgdx, int32_t dbdx, int32_t dadx, int32_t dzdx,
+                        int64_t dwdx, int32_t drdy, int32_t dgdy, int32_t dbdy, int32_t dady,
+                        int32_t dzdy, int64_t dwdy)
+{
+    int S = vhd_scale();
+    int32_t lr = (int32_t)voodoo_reg(R_CLIPLR), tb = (int32_t)voodoo_reg(R_CLIPTB);
+    int32_t cl = (lr >> 16) & 0x3FF, cr = lr & 0x3FF, ct = (tb >> 16) & 0x3FF, cb = tb & 0x3FF;
+    int32_t Y1 = round_coord(v1[1] * (float)S), Y3 = round_coord(v3[1] * (float)S);
+    double ox = (double)(ax >> 4), oy = (double)(ay >> 4);
+    for (int32_t Y = Y1; Y < Y3; Y++) {
+        float fy = ((float)Y + 0.5f) / (float)S, sx = v1[0] + (fy - v1[1]) * d13, ex;
+        int32_t a, b, y = (int32_t)floorf((float)Y / (float)S), row, sy;
+        double dy = ((double)Y + 0.5) / S - 0.5 - oy;
+        struct tmu_iter it;
+        if (fy < v2[1])
+            ex = v1[0] + (fy - v1[1]) * d12;
+        else
+            ex = v2[0] + (fy - v2[1]) * d23;
+        a = round_coord(sx * (float)S), b = round_coord(ex * (float)S);
+        if (a > b) {
+            int32_t swap = a;
+            a = b, b = swap;
+        }
+        if (a >= b)
+            continue;
+        row = (fbz & 0x20000u) ? yorigin() - y : y;
+        sy = Y - y * S;
+        if (fbz & 0x20000u)
+            sy = S - 1 - sy;
+        if (fbz & 0x1u) {
+            if (row < ct || row >= cb || a >= cr * S)
+                continue;
+            if (b > cr * S)
+                b = cr * S;
+            if (a < cl * S)
+                a = cl * S;
+        }
+        if (textured)
+            tmu_iter_start_hd(&it, ((double)a + 0.5) / S - 0.5 - ox, dy, S);
+        for (int32_t X = a; X < b; X++) {
+            double dx = ((double)X + 0.5) / S - 0.5 - ox;
+            int32_t x = (int32_t)floor((double)X / S);
+            struct pix_in in = {0};
+            in.x = x, in.y = row;
+            in.r = iter_clamp((int32_t)((uint32_t)d2i(sr + dy * drdy + dx * drdx) << 8), cp);
+            in.g = iter_clamp((int32_t)((uint32_t)d2i(sg + dy * dgdy + dx * dgdx) << 8), cp);
+            in.b = iter_clamp((int32_t)((uint32_t)d2i(sb + dy * dbdy + dx * dbdx) << 8), cp);
+            in.a = iter_clamp((int32_t)((uint32_t)d2i(sa + dy * dady + dx * dadx) << 8), cp);
+            in.z = d2i(sz + dy * dzdy + dx * dzdx);
+            in.w = (int64_t)((uint64_t)d2l((double)sw + dy * (double)dwdy + dx * (double)dwdx)
+                             << 16);
+            if (textured) {
+                uint8_t rgba[4];
+                int known = tmu_texel(&it, rgba, x, row) == 0;
+                tmu_iter_step(&it);
+                if (!known)
+                    continue;
+                in.texel[0] = rgba[0], in.texel[1] = rgba[1], in.texel[2] = rgba[2];
+                in.texel[3] = rgba[3];
+                in.has_texel = 1;
+            }
+            pix_draw_hd(&in, sy * S + (X - x * S));
+        }
+    }
 }
 
 /* reg_triangle_w: MAME's render_triangle in single precision without clipping in the
@@ -1038,5 +1156,8 @@ uint32_t vfb_triangle(const char **why)
             }
         }
     }
+    if (cap == VFB_DRAWABLE && vhd_scale())
+        hd_triangle(v1, v2, v3, d12, d13, d23, ax, ay, fbz, cp, textured, sr, sg, sb, sa, sz, sw,
+                    drdx, dgdx, dbdx, dadx, dzdx, dwdx, drdy, dgdy, dbdy, dady, dzdy, dwdy);
     return TRIANGLE_SETUP_CLOCKS + pixels;
 }

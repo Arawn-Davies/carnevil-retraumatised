@@ -146,10 +146,13 @@ static void set_mouse_grab(int on)
         SDL_ShowCursor(on ? SDL_DISABLE : SDL_ENABLE);
 }
 
+static int render(void);
+
 int ui_open(int scale, int fullscreen, char *err, size_t errlen)
 {
     int pixels;
     Uint32 flags;
+    (void)render(); /* CARNEVIL_RENDER: the renderer the machine starts with */
     /* carnevil.c owns the signals (its handlers end the run cleanly); the window's own quit is the
      * close button / Cmd-Q (SDL_QUIT). Escape is a pause toggle, not a quit. Nearest-neighbour. */
     cheats_from_env();
@@ -414,7 +417,27 @@ static int text_w(const char *str, int s)
 
 /* --- the Esc options menu ------------------------------------------------------------------ */
 enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_CHEATS,
-       MI_DITHER, MI_SCALING, MI_FULLSCREEN, MI_QUIT, MI_COUNT };
+       MI_DITHER, MI_SCALING, MI_RENDER, MI_FULLSCREEN, MI_QUIT, MI_COUNT };
+
+/* RENDERER (display only): ACCURATE shows the card's own 16-bit, dithered frame; 2X and 4X the
+ * ENHANCED shadow renderer's (runtime/hw/voodoo_hd.c), drawn at that many samples a pixel each
+ * way in 24-bit colour with no dither. CARNEVIL_RENDER=accurate|2x|4x sets the start (default
+ * accurate). The machine takes a change at its next frame. UI thread only. */
+static const char *const RENDER_NAMES[3] = {"ACCURATE", "2X", "4X"};
+static const int RENDER_SCALE[3] = {0, 2, 4};
+static int render_mode = -1;
+static int render(void)
+{
+    if (render_mode < 0) {
+        const char *s = getenv("CARNEVIL_RENDER");
+        render_mode = 0;
+        for (int i = 0; s && i < 3; i++)
+            if (SDL_strcasecmp(s, RENDER_NAMES[i]) == 0)
+                render_mode = i;
+        voodoo_hd_request(RENDER_SCALE[render_mode]);
+    }
+    return render_mode;
+}
 
 /* SCALING (display only): how the frame is stretched into the window's 4:3 picture.
  * SHARP = nearest neighbour; SMOOTH = bilinear (also evens out the non-whole stretch of the
@@ -483,6 +506,7 @@ static void menu_item_text(int i, char *buf, size_t n)
     case MI_CHEATS:     snprintf(buf, n, "CHEATS >"); break;
     case MI_DITHER:     snprintf(buf, n, "DITHER FILTER: %s", dither_filter_on() ? "ON" : "OFF"); break;
     case MI_SCALING:    snprintf(buf, n, "SCALING: < %s >", SCALE_NAMES[scaling()]); break;
+    case MI_RENDER:     snprintf(buf, n, "RENDERER: < %s >", RENDER_NAMES[render()]); break;
     case MI_FULLSCREEN: snprintf(buf, n, "FULLSCREEN: %s", is_fullscreen() ? "ON" : "OFF"); break;
     default:            snprintf(buf, n, "QUIT"); break;
     }
@@ -580,7 +604,8 @@ static void present(void)
     bh = w.buf_h;
     /* only a new frame (or a changed filter setting) is copied, filtered and uploaded; between
      * frames the loop just redraws the texture it has, with the overlays */
-    fresh = have && (w.frame_seq != w.shown_seq || dither_filter_on() != w.shown_dither ||
+    fresh = have && (w.frame_seq != w.shown_seq ||
+                     (dither_filter_on() && bw <= 512) != w.shown_dither ||
                      !w.tex || w.tex_w != bw || w.tex_h != bh);
     w.shown_seq = w.frame_seq;
     if (fresh && w.copy_n != bw * bh) {
@@ -598,7 +623,8 @@ static void present(void)
 
     if (fresh && w.copy_n == bw * bh) {
         const uint32_t *pix = w.copy;
-        w.shown_dither = dither_filter_on();
+        /* the ENHANCED frames (wider than any card mode) carry no dither to filter */
+        w.shown_dither = dither_filter_on() && bw <= 512;
         if (w.shown_dither) {
             dither_filter(w.copy, w.filtered, bw, bh);
             pix = w.filtered;
@@ -1085,6 +1111,10 @@ static void menu_change(int dir)
         break;
     case MI_DITHER: dither_on = !dither_filter_on(); break;
     case MI_SCALING: scale_mode = (scaling() + (fwd ? 1 : SCALE_COUNT - 1)) % SCALE_COUNT; break;
+    case MI_RENDER:
+        render_mode = (render() + (fwd ? 1 : 2)) % 3;
+        voodoo_hd_request(RENDER_SCALE[render_mode]);
+        break;
     case MI_FULLSCREEN:
         if (w.win)
             SDL_SetWindowFullscreen(w.win, is_fullscreen() ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);

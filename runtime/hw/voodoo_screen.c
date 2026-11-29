@@ -40,6 +40,7 @@ static struct {
     uint8_t rtab[32], gtab[64], btab[32];    /* the per-component pens (live) */
     uint8_t rsh[32], gsh[64], bsh[32];       /* the pens the output stage shows */
     int shown_valid;                         /* rsh/gsh/bsh hold a latched frame */
+    uint32_t clut_sh[33];                    /* the clut as latched with the shown pens */
     void (*hook)(void *);
     void *arg;
     uint64_t frame_ps; /* the card time (ps since power-on) of the last frame the hook saw */
@@ -115,6 +116,7 @@ static void latch_pens(void)
     memcpy(s.rsh, s.rtab, sizeof s.rsh);
     memcpy(s.gsh, s.gtab, sizeof s.gsh);
     memcpy(s.bsh, s.btab, sizeof s.bsh);
+    memcpy(s.clut_sh, s.clut, sizeof s.clut_sh);
     s.shown_valid = 1;
 }
 
@@ -146,6 +148,46 @@ int voodoo_screen(uint32_t *xrgb, int cap, int *w, int *h)
     return (int)vvid_frame_number();
 }
 
+/* The ENHANCED output (voodoo_hd.c's shadow): the displayed buffer's S x S samples a pixel,
+ * through 8-bit pens built from the latched clut by the card's own rule (recompute): an 8-bit
+ * channel value's top 5 bits pick two neighbouring clut entries and its low 3 bits weigh them,
+ * exactly what the 5- and 6-bit pens do with their values scaled to 8 bits. */
+int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h)
+{
+    uint32_t vw, vh, rowpix, base, n, S = (uint32_t)vhd_scale();
+    const uint32_t *sm = vhd_samples();
+    uint8_t r8[256], g8[256], b8[256];
+    if (!S || !sm || !vvid_visible(&vw, &vh))
+        return -1;
+    if (!s.shown_valid)
+        latch_pens();
+    for (uint32_t v = 0; v < 256; v++) {
+        uint32_t lo = v >> 3, f = v & 7u;
+        r8[v] = (uint8_t)((RGB_R(s.clut_sh[lo]) * (8 - f) + RGB_R(s.clut_sh[lo + 1]) * f) >> 3);
+        g8[v] = (uint8_t)((RGB_G(s.clut_sh[lo]) * (8 - f) + RGB_G(s.clut_sh[lo + 1]) * f) >> 3);
+        b8[v] = (uint8_t)((RGB_B(s.clut_sh[lo]) * (8 - f) + RGB_B(s.clut_sh[lo + 1]) * f) >> 3);
+    }
+    *w = (int)(vw * S);
+    *h = (int)(vh * S);
+    if ((uint64_t)vw * vh * S * S > (uint64_t)cap)
+        return -1;
+    base = vfb_front_base(&rowpix);
+    n = S * S;
+    for (uint32_t r = 0; r < vh; r++)
+        for (uint32_t c = 0; c < vw; c++) {
+            uint64_t idx = (uint64_t)base + (uint64_t)r * rowpix + c;
+            for (uint32_t k = 0; k < n; k++) {
+                uint32_t px = 0, sy = k / S, sx = k % S;
+                if (base != VFB_NO_BUFFER && idx < VFB_PIXELS)
+                    px = sm[idx * n + k];
+                xrgb[(size_t)(r * S + sy) * (vw * S) + c * S + sx] =
+                    (uint32_t)r8[(px >> 16) & 0xFFu] << 16 | (uint32_t)g8[(px >> 8) & 0xFFu] << 8 |
+                    b8[px & 0xFFu];
+            }
+        }
+    return (int)vvid_frame_number();
+}
+
 int voodoo_frame_dropped(void)
 {
     return vfb_front_dropped();
@@ -172,6 +214,7 @@ void vscr_vblank(uint64_t at)
     if (s.hook)
         s.hook(s.arg);
     latch_pens(); /* latch the live pens for the next frame */
+    vhd_apply();  /* a scale the window asked for takes effect between frames */
 }
 
 uint64_t voodoo_frame_time_ps(void)

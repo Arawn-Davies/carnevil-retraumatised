@@ -109,7 +109,7 @@
 #define EXIT_FILES 2
 #define MAX_SCALE 64ull /* a whole-factor window size; past this the window is larger than any screen */
 /* The window's read-out buffer: the largest a visible area can be (as frames.c's MAX_PIXELS). */
-#define WIN_MAX_PIXELS (1u << 20)
+#define WIN_MAX_PIXELS (1u << 22) /* room for the ENHANCED 4x frame (voodoo_screen_hd) */
 
 static const char USAGE[] = "usage: carnevil --disk FILE [--overlay FILE] [--nvram FILE] "
                             "[--sound-rom FILE [--wav FILE]] [--seconds N | --frames N] [--trace FILE] "
@@ -755,6 +755,33 @@ static void pause_wait(void)
     }
 }
 
+/* CARNEVIL_SNAP_DIR=DIR (diagnostic): every 270th frame the window shows, as DIR/NNNNN.ppm,
+ * exactly what it was handed (the card's frame, or the ENHANCED renderer's). */
+static void snap_frame(int number, int w, int h)
+{
+    static const char *dir;
+    static int checked;
+    char path[1024];
+    FILE *fp;
+    if (!checked) {
+        dir = getenv("CARNEVIL_SNAP_DIR");
+        checked = 1;
+    }
+    if (!dir || number % 270 != 0)
+        return;
+    snprintf(path, sizeof path, "%s/%05d.ppm", dir, number);
+    fp = fopen(path, "wb");
+    if (!fp)
+        return;
+    fprintf(fp, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++) {
+        uint8_t px[3] = {(uint8_t)(win_xrgb[i] >> 16), (uint8_t)(win_xrgb[i] >> 8),
+                         (uint8_t)win_xrgb[i]};
+        fwrite(px, 1, 3, fp);
+    }
+    fclose(fp);
+}
+
 /* The card's once-per-frame hook in --window mode (machine thread, at the retrace): end the run
  * if the user has asked to quit, freeze while Esc-paused, hand the displayed frame to the window,
  * keep the gun calibration injected, drain the DCS PCM ring to audio, dump it when --dump-frames
@@ -766,9 +793,13 @@ static void window_frame_tick(void *arg)
     if (atomic_load(&quit_requested))
         end_window();
     pause_wait(); /* if Esc-paused, block here until resumed / quit -- virtual time stops */
-    number = voodoo_screen(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
-    if (number >= 0)
+    number = vhd_scale() ? voodoo_screen_hd(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h) : -1;
+    if (number < 0) /* the card's own picture, unless the ENHANCED shadow gave one */
+        number = voodoo_screen(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
+    if (number >= 0) {
         ui_frame(win_xrgb, w, h);
+        snap_frame(number, w, h);
+    }
     inject_gun_calib();   /* keep the mouse aim landing the crosshair (game's NVRAM calib is unset) */
     apply_cheats();       /* the options menu's CHEATS page */
     gun_debug_readback(); /* CARNEVIL_GUN_DEBUG: observe the game's own gun poll */

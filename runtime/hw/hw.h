@@ -108,6 +108,22 @@ int voodoo_frame_dropped(void);
 void voodoo_set_frame_hook(void (*fn)(void *), void *arg);
 uint64_t voodoo_frame_time_ps(void);
 uint32_t voodoo_pen(uint16_t px);
+/* The ENHANCED renderer (voodoo_hd.c): a display-only shadow of the card's memory at S x S
+ * samples a pixel, 24-bit, undithered. voodoo_hd_request: ask for scale 0 (off), 2 or 4, from
+ * any thread; taken at the next retrace (vhd_apply, machine thread). voodoo_screen_hd: the
+ * displayed buffer from the shadow, S times the card's frame each way (cap pixels at most);
+ * -1 as voodoo_screen when nothing is visible or the shadow is off. */
+void voodoo_hd_request(int scale);
+int voodoo_hd_requested(void);
+int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h);
+/* Inside the model: the shadow's scale in force (0 off), its samples (pixel p's sample k at
+ * p * S*S + k), the retrace hook that takes a requested scale, and the writes that mirror an
+ * LFB raw write or a fastfill into all S x S samples of pixel p. */
+int vhd_scale(void);
+uint32_t *vhd_samples(void);
+void vhd_apply(void);
+void vhd_put_rgb(uint32_t p, const uint8_t rgb[3]);
+void vhd_put_raw(uint32_t p, uint16_t v);
 /* Inside the model: the clut and the pens (voodoo_screen.c). vscr_reset: the power-on clut.
  * vscr_clut_write: a clutData write. vscr_vblank: the card's retrace, at card time `at`. */
 void vscr_reset(void);
@@ -222,6 +238,11 @@ const char *vfb_drop_name(int reason);
  * and the pixels from its base to the end of the memory in *npix; NULL (and *npix 0) before a
  * layout gives it a base. vfb_front_dropped: whether the front buffer holds dropped drawing. */
 const uint16_t *vfb_front_pixels(uint32_t *rowpixels, uint32_t *npix);
+/* vfb_front_base: the displayed buffer's first pixel index (VFB_NO_BUFFER for none) and the
+ * row pitch; vfb_aux_range: the aux buffer's pixel indices [lo, hi), empty when there is none
+ * (for the shadow renderer, voodoo_hd.c). */
+uint32_t vfb_front_base(uint32_t *rowpixels);
+void vfb_aux_range(uint32_t *lo, uint32_t *hi);
 int vfb_front_dropped(void);
 
 /* The frame-buffer memory for the pixel pipeline (voodoo_pix.c): VFB_PIXELS is the 2 MB in
@@ -261,6 +282,10 @@ struct pix_in {
 void pix_target(uint32_t rgb_base, uint32_t aux_base, uint32_t rowpixels);
 void pix_scanline(void);
 int pix_draw(const struct pix_in *in);
+/* pix_draw_hd: the same pixel through the pipeline in the shadow renderer's mode (voodoo_hd.c):
+ * sample `sub` of pixel (in->x, in->y) in the shadow, reading and writing its 24-bit colour and
+ * 16-bit depth, with no dither and no stop; the card's memory is untouched. */
+int pix_draw_hd(const struct pix_in *in, int sub);
 const char *pix_stop(void);
 /* vfb_pix_setup points the pipeline at the current draw buffer (voodoo_fb.c), for a test that
  * drives pix_draw directly (tests/harness/hw_driver.c). */
@@ -323,6 +348,9 @@ int tmu_capability(void);
 uint32_t tmu_census(uint32_t modes[3]);
 void tmu_iter_start(struct tmu_iter *it, int32_t dx, int32_t dy);
 void tmu_iter_step(struct tmu_iter *it);
+/* tmu_iter_start_hd: S, T and W at a fractional offset dx, dy (pixels) from vertex A, stepping
+ * 1/scale pixel a sample, with the base LOD log2(scale) finer (the shadow renderer). */
+void tmu_iter_start_hd(struct tmu_iter *it, double dx, double dy, int scale);
 /* The sub-pixel adjustment (fbzColorPath bit 26) applied to the TMU's S, T and W starts, for
  * vfb_triangle; dxs and dys are 8 - (Ax & 15) and 8 - (Ay & 15). */
 void tmu_subpixel(int32_t dxs, int32_t dys);
