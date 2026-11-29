@@ -20,8 +20,18 @@
  * scissored clear of its rectangle, rows flipped about the y origin under fbzMode bit 17, of
  * the colour target under bit 9 and the aux target under bit 10; VD_CLUT is kept; VD_FRAME
  * starts the read-back; VD_TEX_WRITE goes into the texture cache's copy; VD_TRIANGLE is drawn
- * (below). LFB writes are consumed and ignored until Task 6 draws them; VD_SWAP too (the frame
- * names the displayed buffer).
+ * (below); VD_LFB_PIXEL is a raw write, staged, or a pipeline write, drawn (below). VD_SWAP is
+ * consumed and ignored (the frame names the displayed buffer). Every colour target's
+ * framebuffer has the aux target as its second attachment, so one draw writes both.
+ *
+ * Raw LFB writes (voodoo_hd.c's put_rgb, put_raw) go into a staging image at 1x per colour
+ * buffer and one for the aux buffer, each with a dirty rectangle: the colour of pixel index p
+ * into the buffer holding it (by the card's linear index, so a column past a row's end is the
+ * next row's), the depth into the aux one. Before any event that draws or reads the targets (a
+ * triangle, a fastfill, a pipeline LFB write, the frame), each dirty rectangle is uploaded to a
+ * 1x texture and drawn as one quad over the target at scale, every sample taking its pixel,
+ * nearest, the pixels never written discarded. No arithmetic: the movie's pixels are the CPU's.
+ * A pipeline LFB write is one point of the triangle program over its pixel's S x S samples.
  *
  * A triangle (gpu_draw_triangle) is one draw of shaders.c's program into its colour target.
  * The vertices are in target samples: x * S, and y * S, or under fbzMode bit 17 the y origin's
@@ -39,9 +49,27 @@
  * test, closed on the left and top, open on the right and bottom. GL's rasteriser tests the
  * same points, the fragment centres; only a sample exactly on an edge can differ, where GL's
  * tie-break is its top-left rule in window coordinates (y up: the card's top is GL's bottom
- * unless flipped). Clipping, blending and the depth test are Task 6's; a triangle whose colour
- * write is masked off (fbzMode bit 9) writes only depth or alpha, Task 6's too, and is not
- * drawn yet.
+ * unless flipped).
+ *
+ * Clipping (fbzMode bit 0) is the scissor, in target samples: columns [cl * S, cr * S) and rows
+ * [ct * S, cb * S) of clipLeftRight and clipLowYHighY, hd_triangle's own clip (its rows are
+ * target rows, after the y flip). The writes: the colour (output 0) under fbzMode bit 9, the
+ * aux value (output 1) under bit 10 when the draw's aux buffer is the aux target, each by a
+ * colour mask; a triangle with the colour write off still draws, writing only depth or alpha.
+ *
+ * The depth test and blending read the destination: the depth test compares, in the shader,
+ * against the aux target's value at the sample (the 16-bit value as voodoo_pix.c's draw reads
+ * it, depth or, under alpha planes, alpha); blending reads the colour target at the sample. No
+ * GL depth buffer or fixed-function blending is used: the depth test's source may be zaColor
+ * while the written value is the depth value, or the depth while alpha planes write alpha,
+ * which one gl_FragDepth cannot be; the card's blend is (c * s + d * d') >> 8 with its +1
+ * factors, which GL's normalised blending does not round alike; and the census's depth-tested
+ * triangles all blend, so they read the destination anyway. A draw reads its own samples only,
+ * each covered once by a triangle, so the colour and aux targets are bound as its textures while
+ * attached (units 2 and 3) under the texture barrier's rule (gl.h): a barrier before a reading
+ * draw whose rectangle meets one written since the last barrier (dirty_hits). Without a barrier
+ * in the driver (or CARNEVIL_GPU_DSTREAD=copy), the draw's rectangle of each target is copied
+ * into a texture first, one copy per reading draw.
  *
  * The read-back (design decision 4): at a VD_FRAME the displayed buffer's visible rectangle is
  * read with glReadPixels into one of two pixel buffer objects, and gpu_frame maps the other,
@@ -68,6 +96,7 @@
 #define VERTEX_FLOATS 11 /* shaders.h's attributes: pos 2, col 4, zw 2, stw 3 */
 #define TRIAL_ROWPIXELS 512u /* the targets gpu_open tries: CarnEvil's own layout */
 #define TRIAL_BUFPIXELS 131072u
+#define MAX_DIRTY 64 /* rectangles tracked between texture barriers before one is assumed due */
 
 struct target {
     GLuint tex, fbo;
@@ -99,10 +128,24 @@ static struct {
     int newest;   /* the slot the last VD_FRAME read into */
     uint32_t *stage; /* tw * th upload staging, 4 bytes a sample */
     GLuint prog, vao, vbo, fogtex; /* the triangle program (shaders.c), its vertices, fog table */
-    GLuint notex;   /* a complete 1 x 1 texture on unit 0 for a draw without one */
+    GLuint notex;   /* a complete 1 x 1 texture on units 0, 2, 3 when a draw reads none there */
     GLint loc[U_COUNT];
     uint8_t fogtab[65][2];  /* the fog table fogtex holds */
     int fog_loaded;
+    /* the destination read (see the top): through the texture barrier, or (dst_copy) through
+     * copies of the rectangle a draw covers into dcol and daux */
+    int dst_copy;
+    GLuint dcol, daux;
+    int dirty[MAX_DIRTY][4]; /* target-sample rectangles written since the last barrier */
+    int ndirty, dirty_all;   /* dirty_all: something unbounded was (a seed, a clear) */
+    /* the raw LFB pixels staged at 1x (lst: colour buffers 0 to 2, 0xFFRRGGBB written, 0 not;
+     * lsta: the aux buffer, (value, 1) written), each with its dirty rectangle [x0, x1) x
+     * [y0, y1) in card pixels (empty: x0 >= x1), and what draws them */
+    uint32_t *lst[3];
+    float *lsta;
+    int ldirty[4][4];
+    GLuint lprog, lvao, lvbo, lcol, laux;
+    GLint lloc[B_COUNT];
 } g;
 
 /* --- failure ------------------------------------------------------------------------------ */
@@ -134,19 +177,51 @@ static int gl_ok(const char *what, char *err, size_t errlen)
 
 /* --- the targets -------------------------------------------------------------------------- */
 
+static void drop_tex(GLuint *t)
+{
+    if (*t)
+        gl.DeleteTextures(1, t);
+    *t = 0;
+}
+
 static void drop_targets(void)
 {
     for (int i = 0; i < 4; i++) {
         struct target *t = i < 3 ? &g.col[i] : &g.aux;
         if (t->fbo)
             gl.DeleteFramebuffers(1, &t->fbo);
-        if (t->tex)
-            gl.DeleteTextures(1, &t->tex);
-        t->fbo = t->tex = 0;
+        drop_tex(&t->tex);
+        t->fbo = 0;
     }
+    drop_tex(&g.dcol);
+    drop_tex(&g.daux);
+    drop_tex(&g.lcol);
+    drop_tex(&g.laux);
     free(g.stage);
     g.stage = NULL;
+    for (int i = 0; i < 3; i++) {
+        free(g.lst[i]);
+        g.lst[i] = NULL;
+    }
+    free(g.lsta);
+    g.lsta = NULL;
     g.tw = g.th = 0;
+}
+
+/* A w x h texture of one level, nearest-sampled, unfilled. */
+static GLuint make_tex(int w, int h, GLint ifmt, GLenum fmt, GLenum type)
+{
+    GLuint t;
+    gl.GenTextures(1, &t);
+    gl.BindTexture(GL_TEXTURE_2D, t);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, type, NULL);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    return t;
 }
 
 static int make_target(struct target *t, GLint ifmt, GLenum fmt, GLenum type, char *err,
@@ -154,15 +229,7 @@ static int make_target(struct target *t, GLint ifmt, GLenum fmt, GLenum type, ch
 {
     static const GLenum draw0 = GL_COLOR_ATTACHMENT0;
     GLenum status;
-    gl.GenTextures(1, &t->tex);
-    gl.BindTexture(GL_TEXTURE_2D, t->tex);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-    gl.TexImage2D(GL_TEXTURE_2D, 0, ifmt, g.tw, g.th, 0, fmt, type, NULL);
-    gl.BindTexture(GL_TEXTURE_2D, 0);
+    t->tex = make_tex(g.tw, g.th, ifmt, fmt, type);
     gl.GenFramebuffers(1, &t->fbo);
     gl.BindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
@@ -174,6 +241,41 @@ static int make_target(struct target *t, GLint ifmt, GLenum fmt, GLenum type, ch
         return -1;
     }
     return gl_ok("making a render target", err, errlen);
+}
+
+/* The aux target as every colour target's second attachment, so one draw writes a colour and
+ * an aux value (shaders.h's outputs 0 and 1). */
+static int attach_aux(char *err, size_t errlen)
+{
+    static const GLenum draws[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    for (int i = 0; i < 3; i++) {
+        GLenum status;
+        gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[i].fbo);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, g.aux.tex, 0);
+        gl.DrawBuffers(2, draws);
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+        status = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            snprintf(err, errlen, "a colour target with the aux target attached is incomplete "
+                     "(status 0x%04X)", (unsigned)status);
+            return -1;
+        }
+    }
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    return gl_ok("attaching the aux target", err, errlen);
+}
+
+/* Nothing staged (the staging's memory, if any, zeroed: no pixel written). */
+static void lfb_reset(void)
+{
+    size_t n = (size_t)g.rowpixels * g.rows;
+    for (int i = 0; i < 4; i++)
+        g.ldirty[i][0] = g.ldirty[i][2] = 0;
+    for (int i = 0; i < 3; i++)
+        if (g.lst[i])
+            memset(g.lst[i], 0, n * sizeof *g.lst[i]);
+    if (g.lsta)
+        memset(g.lsta, 0, n * 2 * sizeof *g.lsta);
 }
 
 /* The targets for scale and the layout in g, all cleared to 0 (no work when they already have
@@ -208,11 +310,29 @@ static int build_targets(int scale, int clear, char *err, size_t errlen)
                 drop_targets();
                 return -1;
             }
-        if (make_target(&g.aux, GL_R32F, GL_RED, GL_FLOAT, err, errlen) != 0) {
+        if (make_target(&g.aux, GL_R32F, GL_RED, GL_FLOAT, err, errlen) != 0 ||
+            attach_aux(err, errlen) != 0) {
+            drop_targets();
+            return -1;
+        }
+        if (g.dst_copy) {
+            g.dcol = make_tex(tw, th, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+            g.daux = make_tex(tw, th, GL_R32F, GL_RED, GL_FLOAT);
+        }
+        g.lcol = make_tex((int)g.rowpixels, (int)rows, GL_RGBA8, GL_BGRA,
+                          GL_UNSIGNED_INT_8_8_8_8_REV);
+        g.laux = make_tex((int)g.rowpixels, (int)rows, GL_RG32F, GL_RG, GL_FLOAT);
+        for (int i = 0; i < 3; i++)
+            g.lst[i] = malloc((size_t)g.rowpixels * rows * sizeof *g.lst[i]);
+        g.lsta = malloc((size_t)g.rowpixels * rows * 2 * sizeof *g.lsta);
+        if (!g.lst[0] || !g.lst[1] || !g.lst[2] || !g.lsta) {
+            snprintf(err, errlen, "no memory for the LFB staging of %u x %u", g.rowpixels, rows);
             drop_targets();
             return -1;
         }
     }
+    lfb_reset();
+    g.ndirty = 0, g.dirty_all = 1; /* cleared below: the next read waits for it */
     gl.Disable(GL_SCISSOR_TEST);
     for (int i = 0; i < 4; i++) {
         gl.BindFramebuffer(GL_FRAMEBUFFER, i < 3 ? g.col[i].fbo : g.aux.fbo);
@@ -341,6 +461,33 @@ static void check_layout(uint32_t rowpixels, int has_aux, uint32_t aux_base)
 
 /* --- the draws ---------------------------------------------------------------------------- */
 
+/* A rectangle of target samples ([x0, x1) x [y0, y1)) written: kept until the next barrier. */
+static void dirty_add(int x0, int y0, int x1, int y1)
+{
+    if (g.ndirty == MAX_DIRTY) {
+        g.dirty_all = 1;
+        return;
+    }
+    g.dirty[g.ndirty][0] = x0, g.dirty[g.ndirty][1] = y0;
+    g.dirty[g.ndirty][2] = x1, g.dirty[g.ndirty][3] = y1;
+    g.ndirty++;
+}
+
+/* Whether a draw reading rectangle r must wait for a barrier: something written since the last
+ * one overlaps it (the barrier's rule: a texel written by one draw is read safely only by a later
+ * draw after a barrier; within a draw, only by the fragment that writes it, which a triangle's
+ * samples, each covered once, satisfy). */
+static int dirty_hits(const int r[4])
+{
+    if (g.dirty_all)
+        return 1;
+    for (int k = 0; k < g.ndirty; k++)
+        if (r[0] < g.dirty[k][2] && g.dirty[k][0] < r[2] && r[1] < g.dirty[k][3] &&
+            g.dirty[k][1] < r[3])
+            return 1;
+    return 0;
+}
+
 /* A scissored clear of rows [r0, r1) and columns [x0, x1) of a target, in card pixels. */
 static void clear_rect(const struct target *t, int64_t x0, int64_t x1, int64_t r0, int64_t r1,
                        const GLfloat value[4])
@@ -357,6 +504,7 @@ static void clear_rect(const struct target *t, int64_t x0, int64_t x1, int64_t r
                (GLsizei)((r1 - r0) * S));
     gl.ClearBufferfv(GL_COLOR, 0, value);
     gl.Disable(GL_SCISSOR_TEST);
+    dirty_add((int)(x0 * S), (int)(r0 * S), (int)(x1 * S), (int)(r1 * S));
 }
 
 /* A completed fastfill (voodoo_hd.c's fastfill, as a clear): rows top to bottom, or under
@@ -424,7 +572,145 @@ static int make_program(char *err, size_t errlen)
     gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
     gl.BindTexture(GL_TEXTURE_2D, 0);
     g.fog_loaded = 0;
+    gl.Enable(GL_PROGRAM_POINT_SIZE); /* a pipeline LFB pixel's point is S samples wide */
+    /* the raw LFB pixels' program and its quad (four corners, a triangle strip) */
+    g.lprog = shaders_build_lfb(g.ctx.glsl, g.lloc, err, errlen);
+    if (!g.lprog)
+        return -1;
+    gl.GenVertexArrays(1, &g.lvao);
+    gl.BindVertexArray(g.lvao);
+    gl.GenBuffers(1, &g.lvbo);
+    gl.BindBuffer(GL_ARRAY_BUFFER, g.lvbo);
+    gl.BufferData(GL_ARRAY_BUFFER, 8 * sizeof(float), NULL, GL_DYNAMIC_DRAW);
+    gl.VertexAttribPointer(SH_POS, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), NULL);
+    gl.EnableVertexAttribArray(SH_POS);
+    gl.BindVertexArray(0);
     return gl_ok("making the triangle program", err, errlen);
+}
+
+/* --- the destination read and the pipeline draw -------------------------------------------- */
+
+/* The destination of a draw into colour target i over rectangle r made readable: on units 2 and
+ * 3, the colour target and the aux target themselves (after a texture barrier, if something
+ * written since the last one overlaps r), or copies of r of them (dst_copy). A draw reading
+ * nothing gets the placeholder there. */
+static void dst_bind(int i, const int r[4], int reads)
+{
+    GLuint c = g.notex, a = g.notex;
+    if (reads && !g.dst_copy) {
+        if (dirty_hits(r)) {
+            g.ctx.barrier();
+            g.ndirty = 0, g.dirty_all = 0;
+        }
+        c = g.col[i].tex, a = g.aux.tex;
+    } else if (reads) {
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.col[i].fbo);
+        gl.ActiveTexture(GL_TEXTURE2);
+        gl.BindTexture(GL_TEXTURE_2D, g.dcol);
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+        gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, r[0], r[1], r[0], r[1], r[2] - r[0], r[3] - r[1]);
+        gl.ActiveTexture(GL_TEXTURE3);
+        gl.BindTexture(GL_TEXTURE_2D, g.daux);
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT1);
+        gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, r[0], r[1], r[0], r[1], r[2] - r[0], r[3] - r[1]);
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        c = g.dcol, a = g.daux;
+    }
+    gl.ActiveTexture(GL_TEXTURE2);
+    gl.BindTexture(GL_TEXTURE_2D, c);
+    gl.ActiveTexture(GL_TEXTURE3);
+    gl.BindTexture(GL_TEXTURE_2D, a);
+    gl.ActiveTexture(GL_TEXTURE0);
+}
+
+/* The mode uniforms of a draw and its texture (tex, 0 for none) and fog table bound; the
+ * program in use. */
+static void set_modes(const struct pix_modes *m, int textured, GLuint tex)
+{
+    gl.UseProgram(g.prog);
+    gl.Uniform2f(g.loc[U_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
+    gl.Uniform1i(g.loc[U_SCALE], g.scale);
+    gl.Uniform1ui(g.loc[U_FBZ], m->fbz);
+    gl.Uniform1ui(g.loc[U_CP], m->cp);
+    gl.Uniform1ui(g.loc[U_ALPHA], m->alpha);
+    gl.Uniform1ui(g.loc[U_FOG], m->fog);
+    gl.Uniform1ui(g.loc[U_ZACOLOR], m->zacolor);
+    gl.Uniform1ui(g.loc[U_COLOR0], m->color0);
+    gl.Uniform1ui(g.loc[U_COLOR1], m->color1);
+    gl.Uniform1ui(g.loc[U_CHROMAKEY], m->chromakey);
+    gl.Uniform1ui(g.loc[U_FOGCOLOR], m->fogcolor);
+    gl.Uniform1ui(g.loc[U_STIPPLE], m->stipple);
+    gl.Uniform1i(g.loc[U_TEXTURED], textured != 0);
+    gl.Uniform1i(g.loc[U_TEXON], tex != 0);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, tex ? tex : g.notex); /* the shader reads it only if tex */
+    gl.ActiveTexture(GL_TEXTURE1);
+    gl.BindTexture(GL_TEXTURE_2D, g.fogtex);
+    if ((m->fog & 1u) && (!g.fog_loaded || memcmp(g.fogtab, m->fogtable, sizeof g.fogtab) != 0)) {
+        memcpy(g.fogtab, m->fogtable, sizeof g.fogtab);
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 65, 1, GL_RG, GL_UNSIGNED_BYTE, g.fogtab);
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        g.fog_loaded = 1;
+    }
+    gl.ActiveTexture(GL_TEXTURE0);
+}
+
+/* The bounding rectangle r of a triangle (target samples, from its 3 vertices of `stride`
+ * floats, position first) cut to the target and, under fbzMode bit 0, to the clip rectangle
+ * (cliplr, cliptb: card pixels, target rows, left and top inclusive): hd_triangle's clip, column
+ * X kept in [cl * S, cr * S), row in [ct, cb). Whether anything is left. */
+static int draw_rect(const float *v, int stride, uint32_t fbz, uint32_t cliplr, uint32_t cliptb,
+                     int r[4])
+{
+    float x0 = v[0], x1 = v[0], y0 = v[1], y1 = v[1];
+    int S = g.scale;
+    for (int k = 1; k < 3; k++) {
+        const float *p = v + k * stride;
+        x0 = p[0] < x0 ? p[0] : x0, x1 = p[0] > x1 ? p[0] : x1;
+        y0 = p[1] < y0 ? p[1] : y0, y1 = p[1] > y1 ? p[1] : y1;
+    }
+    r[0] = x0 < 0.0f ? 0 : x0 > (float)g.tw ? g.tw : (int)x0;
+    r[1] = y0 < 0.0f ? 0 : y0 > (float)g.th ? g.th : (int)y0;
+    r[2] = x1 < 0.0f ? 0 : x1 + 1.0f > (float)g.tw ? g.tw : (int)x1 + 1;
+    r[3] = y1 < 0.0f ? 0 : y1 + 1.0f > (float)g.th ? g.th : (int)y1 + 1;
+    if (fbz & 1u) {
+        int cl = (int)((cliplr >> 16) & 0x3FFu) * S, cr = (int)(cliplr & 0x3FFu) * S;
+        int ct = (int)((cliptb >> 16) & 0x3FFu) * S, cb = (int)(cliptb & 0x3FFu) * S;
+        r[0] = r[0] > cl ? r[0] : cl, r[2] = r[2] < cr ? r[2] : cr;
+        r[1] = r[1] > ct ? r[1] : ct, r[3] = r[3] < cb ? r[3] : cb;
+    }
+    return r[0] < r[2] && r[1] < r[3];
+}
+
+/* One draw of the pipeline program (its vertices in g.vbo, its uniforms set) into colour target
+ * i, scissored to r: the destination made readable if the draw reads it (blending or the depth
+ * test), the colour written under `colour` (fbzMode bit 9), the aux value under `aux` (bit 10,
+ * the draw's aux buffer the aux target), `hasaux` saying whether its depth reads come from the
+ * aux target (else 0, as the card's with no aux buffer). */
+static void draw_pipe(int i, const struct pix_modes *m, GLenum mode, GLsizei count,
+                      const int r[4], int colour, int aux, int hasaux)
+{
+    int reads = (m->alpha & 0x10u) || (m->fbz & 0x10u);
+    GLboolean c = colour ? GL_TRUE : GL_FALSE, a = aux ? GL_TRUE : GL_FALSE;    dst_bind(i, r, reads);
+    gl.Uniform1i(g.loc[U_HASAUX], hasaux);
+    gl.Uniform1i(g.loc[U_DSTREAD], reads);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[i].fbo);
+    gl.Viewport(0, 0, g.tw, g.th);
+    gl.ColorMaski(0, c, c, c, c);
+    gl.ColorMaski(1, a, a, a, a);
+    gl.Enable(GL_SCISSOR_TEST);
+    gl.Scissor(r[0], r[1], r[2] - r[0], r[3] - r[1]);
+    gl.BindVertexArray(g.vao);
+    gl.DrawArrays(mode, 0, count);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.ColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl.ColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    dst_bind(i, r, 0); /* the targets off the texture units again */
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    dirty_add(r[0], r[1], r[2], r[3]);
 }
 
 static uint32_t field(uint32_t v, int lo, int bits)
@@ -473,13 +759,19 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
     float vb[3 * VERTEX_FLOATS];
     GLuint tex = 0;
     int levels[2] = {0, 0}; /* the bound texture's [base, max] (none: unread, u_texon 0) */
+    int colour = (m->fbz & 0x200u) != 0, hasaux, aux, r[4];
     if (!g.on || !g.prog)
         return;
     check_layout(t->rowpixels, 1, t->aux_base);
     if (!g.on || !g.tw)
         return;
-    if (!(m->fbz & 0x200u) || (i = target_of(t->rgb_base)) < 0)
-        return;
+    hasaux = t->aux_base != VFB_NO_BUFFER && t->aux_base == g.aux_base;
+    aux = (m->fbz & 0x400u) && hasaux;
+    i = target_of(t->rgb_base);
+    if ((colour && i < 0) || (!colour && !aux))
+        return; /* a colour buffer that is no target (R10), or nothing written */
+    if (i < 0)
+        i = 0; /* an aux-only draw: any target's framebuffer has the aux attached */
     S = g.scale;
     for (int v = 0; v < 3; v++) {
         float *o = vb + v * VERTEX_FLOATS;
@@ -503,46 +795,155 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
                              dx * (double)s->dwdx) / k32);
         }
     }
+    if (!draw_rect(vb, VERTEX_FLOATS, m->fbz, t->cliplr, t->cliptb, r))
+        return;
     sendcfg = (t->tmu.trexinit1 & (1u << 18)) != 0;
     gl.ActiveTexture(GL_TEXTURE0);
     if (t->textured && !sendcfg)
         tex = texcache_get(&t->tmu, t->tmu.tex_gen, levels); /* binds, unbinds unit 0 */
-    gl.UseProgram(g.prog);
-    gl.Uniform2f(g.loc[U_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
-    gl.Uniform1i(g.loc[U_SCALE], g.scale);
-    gl.Uniform1ui(g.loc[U_FBZ], m->fbz);
-    gl.Uniform1ui(g.loc[U_CP], m->cp);
-    gl.Uniform1ui(g.loc[U_ALPHA], m->alpha);
-    gl.Uniform1ui(g.loc[U_FOG], m->fog);
-    gl.Uniform1ui(g.loc[U_ZACOLOR], m->zacolor);
-    gl.Uniform1ui(g.loc[U_COLOR0], m->color0);
-    gl.Uniform1ui(g.loc[U_COLOR1], m->color1);
-    gl.Uniform1ui(g.loc[U_CHROMAKEY], m->chromakey);
-    gl.Uniform1ui(g.loc[U_FOGCOLOR], m->fogcolor);
-    gl.Uniform1ui(g.loc[U_STIPPLE], m->stipple);
-    gl.Uniform1i(g.loc[U_TEXTURED], t->textured != 0);
-    gl.Uniform1i(g.loc[U_TEXON], tex != 0);
+    set_modes(m, t->textured, tex);
     if (t->textured)
         tmu_uniforms(&t->tmu, levels);
-    gl.BindTexture(GL_TEXTURE_2D, tex ? tex : g.notex); /* the shader reads it only if tex */
-    gl.ActiveTexture(GL_TEXTURE1);
-    gl.BindTexture(GL_TEXTURE_2D, g.fogtex);
-    if ((m->fog & 1u) && (!g.fog_loaded || memcmp(g.fogtab, m->fogtable, sizeof g.fogtab) != 0)) {
-        memcpy(g.fogtab, m->fogtable, sizeof g.fogtab);
-        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 65, 1, GL_RG, GL_UNSIGNED_BYTE, g.fogtab);
-        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        g.fog_loaded = 1;
-    }
-    gl.ActiveTexture(GL_TEXTURE0);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[i].fbo);
-    gl.Viewport(0, 0, g.tw, g.th);
-    gl.BindVertexArray(g.vao);
     gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
     gl.BufferSubData(GL_ARRAY_BUFFER, 0, sizeof vb, vb);
-    gl.DrawArrays(GL_TRIANGLES, 0, 3);
-    gl.BindTexture(GL_TEXTURE_2D, 0);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    draw_pipe(i, m, GL_TRIANGLES, 3, r, colour, aux, hasaux);
+}
+
+/* A pipeline LFB pixel (voodoo_hd.c's lfb_pixel: the pixel through pix_draw_hd in each of its
+ * samples): one point over its S x S samples at column in.x, target row in.y, with the pixel's
+ * entered values as constant attributes (the colour as the clamped value it is, Z its raw / 4096,
+ * W / 2^48, no texel), through the pipeline on the event's modes. Not clipped, as the card's
+ * own LFB pipeline write is not; a pixel past the row's end is cut (ruling R10). */
+static void lfb_pipeline(const struct vdraw_lfb *l)
+{
+    const struct pix_modes *m = &l->m;
+    const struct pix_in *in = &l->in;
+    float vb[VERTEX_FLOATS];
+    int colour = (m->fbz & 0x200u) != 0, hasaux, aux, i, r[4], S;
+    if (!g.on || !g.prog)
+        return;
+    check_layout(l->rowpixels, 1, l->aux_base);
+    if (!g.on || !g.tw)
+        return;
+    hasaux = l->aux_base != VFB_NO_BUFFER && l->aux_base == g.aux_base;
+    aux = (m->fbz & 0x400u) && hasaux;
+    i = target_of(l->rgb_base);
+    if ((colour && i < 0) || (!colour && !aux) || in->x < 0 || in->y < 0 ||
+        (uint32_t)in->x >= g.rowpixels || (uint32_t)in->y >= g.rows)
+        return;
+    if (i < 0)
+        i = 0;
+    S = g.scale;
+    vb[0] = (float)(in->x * S) + 0.5f * (float)S;
+    vb[1] = (float)(in->y * S) + 0.5f * (float)S;
+    vb[2] = (float)in->r, vb[3] = (float)in->g, vb[4] = (float)in->b, vb[5] = (float)in->a;
+    vb[6] = (float)((double)in->z / 4096.0);
+    vb[7] = (float)((double)in->w / 281474976710656.0);
+    vb[8] = vb[9] = 0.0f, vb[10] = 1.0f;
+    r[0] = in->x * S, r[1] = in->y * S, r[2] = r[0] + S, r[3] = r[1] + S;
+    set_modes(m, 0, 0);
+    gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
+    gl.BufferSubData(GL_ARRAY_BUFFER, 0, sizeof vb, vb);
+    draw_pipe(i, m, GL_POINTS, 1, r, colour, aux, hasaux);
+}
+
+/* --- raw LFB pixels ------------------------------------------------------------------------ */
+
+/* A raw LFB write (voodoo_hd.c's put_rgb / put_raw: every sample of the pixel), staged at 1x: a
+ * colour at pixel index p goes to the colour buffer holding it (the last whose first pixel is at
+ * or before p, its rows of the target, so a column past the row's end lands in the next row as
+ * the card's linear index does), a depth to the aux buffer. Past a buffer's rows: cut (R10). */
+static void lfb_raw(const struct vdraw_lfb *l)
+{
+    uint64_t span = (uint64_t)g.rowpixels * g.rows, off;
+    int k = -1;    if (!g.on || !g.tw || !g.lsta)
+        return;
+    if (l->has_color) {
+        for (int i = 0; i < 3; i++)
+            if (g.rgb_base[i] != VFB_NO_BUFFER && g.rgb_base[i] <= l->p &&
+                (k < 0 || g.rgb_base[i] > g.rgb_base[k]))
+                k = i;
+        if (k < 0 || (off = l->p - g.rgb_base[k]) >= span)
+            return;
+        g.lst[k][off] = 0xFF000000u | (uint32_t)l->rgb[0] << 16 | (uint32_t)l->rgb[1] << 8 |
+                        l->rgb[2];
+    } else if (l->has_depth) {
+        if (g.aux_base == VFB_NO_BUFFER || l->p < g.aux_base || (off = l->p - g.aux_base) >= span)
+            return;
+        k = 3;
+        g.lsta[2 * off] = (float)l->depth, g.lsta[2 * off + 1] = 1.0f;
+    } else {
+        return;
+    }
+    {
+        int x = (int)(off % g.rowpixels), y = (int)(off / g.rowpixels), *d = g.ldirty[k];
+        if (d[0] >= d[2]) {
+            d[0] = x, d[1] = y, d[2] = x + 1, d[3] = y + 1;
+        } else {
+            d[0] = x < d[0] ? x : d[0], d[2] = x + 1 > d[2] ? x + 1 : d[2];
+            d[1] = y < d[1] ? y : d[1], d[3] = y + 1 > d[3] ? y + 1 : d[3];
+        }
+    }
+}
+
+/* The staged raw pixels drawn (before any other draw, and at the frame's end): for each staged
+ * image with a dirty rectangle, the rectangle uploaded to its 1x texture and drawn as one quad
+ * over the target at scale, nearest-sampled, the unwritten pixels discarded (shaders.h's LFB
+ * program); the staging then emptied there. */
+static void lfb_flush(void)
+{
+    int S = g.scale;
+    if (!g.on || !g.tw || !g.lsta)
+        return;
+    for (int k = 0; k < 4; k++) {
+        int *d = g.ldirty[k], w = d[2] - d[0], h = d[3] - d[1];
+        float q[8];
+        if (w <= 0 || h <= 0)
+            continue;
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        gl.PixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)g.rowpixels);
+        if (k < 3) {
+            gl.BindTexture(GL_TEXTURE_2D, g.lcol);
+            gl.TexSubImage2D(GL_TEXTURE_2D, 0, d[0], d[1], w, h, GL_BGRA,
+                             GL_UNSIGNED_INT_8_8_8_8_REV,
+                             g.lst[k] + (size_t)d[1] * g.rowpixels + (size_t)d[0]);
+        } else {
+            gl.BindTexture(GL_TEXTURE_2D, g.laux);
+            gl.TexSubImage2D(GL_TEXTURE_2D, 0, d[0], d[1], w, h, GL_RG, GL_FLOAT,
+                             g.lsta + 2 * ((size_t)d[1] * g.rowpixels + (size_t)d[0]));
+        }
+        gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        q[0] = (float)(d[0] * S), q[1] = (float)(d[1] * S);
+        q[2] = (float)(d[2] * S), q[3] = (float)(d[1] * S);
+        q[4] = (float)(d[0] * S), q[5] = (float)(d[3] * S);
+        q[6] = (float)(d[2] * S), q[7] = (float)(d[3] * S);
+        gl.UseProgram(g.lprog);
+        gl.Uniform2f(g.lloc[B_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
+        gl.Uniform1i(g.lloc[B_SCALE], S);
+        gl.Uniform1i(g.lloc[B_AUX], k == 3);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[k < 3 ? k : 0].fbo);
+        gl.Viewport(0, 0, g.tw, g.th);
+        gl.ColorMaski(0, k < 3, k < 3, k < 3, k < 3);
+        gl.ColorMaski(1, k == 3, k == 3, k == 3, k == 3);
+        gl.BindVertexArray(g.lvao);
+        gl.BindBuffer(GL_ARRAY_BUFFER, g.lvbo);
+        gl.BufferSubData(GL_ARRAY_BUFFER, 0, sizeof q, q);
+        gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        gl.ColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        gl.ColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        gl.BindTexture(GL_TEXTURE_2D, 0);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        dirty_add(d[0] * S, d[1] * S, d[2] * S, d[3] * S);
+        for (int y = d[1]; y < d[3]; y++) {
+            size_t at = (size_t)y * g.rowpixels + (size_t)d[0];
+            if (k < 3)
+                memset(g.lst[k] + at, 0, (size_t)w * sizeof *g.lst[k]);
+            else
+                memset(g.lsta + 2 * at, 0, (size_t)w * 2 * sizeof *g.lsta);
+        }
+        d[0] = d[2] = 0;
+    }
 }
 
 /* A retrace: the displayed buffer's visible rectangle read into the slot after the newest. */
@@ -612,6 +1013,12 @@ int gpu_open(int scale, char *err, size_t errlen)
         return -1;
     }
     gl.GetIntegerv(GL_MAX_TEXTURE_SIZE, &g.max_size);
+    {
+        /* the destination read: the texture barrier where the driver has one, else copies
+         * (CARNEVIL_GPU_DSTREAD=copy forces the copies, a test's way to cover them) */
+        const char *dr = getenv("CARNEVIL_GPU_DSTREAD");
+        g.dst_copy = !g.ctx.barrier || (dr && strcmp(dr, "copy") == 0);
+    }
     /* the trial targets, so an incomplete framebuffer is found before the run relies on it */
     g.rowpixels = TRIAL_ROWPIXELS;
     g.bufpixels = TRIAL_BUFPIXELS;
@@ -643,22 +1050,40 @@ void gpu_replay(const struct vdraw_batch *b)
         }
         g.bound = 1;
     }
-    /* each event decoded into the local: vdraw_batch_next writes only the members it stores */
+    /* each event decoded into the local: vdraw_batch_next writes only the members it stores;
+     * the staged raw LFB pixels drawn before any event that draws or reads the targets */
     while (!g.failed && vdraw_batch_next(b, &pos, &e)) {
         switch (e.kind) {
-        case VD_RESEED: reseed(&e.u.reseed); break;
-        case VD_FASTFILL: fastfill(&e.u.fill); break;
+        case VD_RESEED: reseed(&e.u.reseed); break; /* the staging emptied with the targets */
+        case VD_FASTFILL:
+            lfb_flush();
+            fastfill(&e.u.fill);
+            break;
         case VD_CLUT:
             if (g.on)
                 memcpy(g.clut, e.u.clut.clut, sizeof g.clut);
             break;
-        case VD_FRAME: frame(&e.u.frame); break;
+        case VD_FRAME:
+            lfb_flush();
+            frame(&e.u.frame);
+            break;
         case VD_TEX_WRITE:
             if (g.on) /* off: the next GPU reseed brings the whole memory */
                 texcache_write(&e.u.tex);
             break;
-        case VD_TRIANGLE: gpu_draw_triangle(&e.u.tri); break;
-        default: break; /* LFB writes: Task 6; VD_SWAP: unused */
+        case VD_TRIANGLE:
+            lfb_flush();
+            gpu_draw_triangle(&e.u.tri);
+            break;
+        case VD_LFB_PIXEL:
+            if (e.u.lfb.pipeline) {
+                lfb_flush();
+                lfb_pipeline(&e.u.lfb);
+            } else {
+                lfb_raw(&e.u.lfb);
+            }
+            break;
+        default: break; /* VD_SWAP: unused (the frame names the displayed buffer) */
         }
     }
 }
@@ -760,6 +1185,30 @@ int gpu_texture_levels(const struct tmu_snapshot *s, int out[4])
     return gl_ok("reading a cached texture's levels", err, sizeof err) != 0 ? -1 : 0;
 }
 
+int gpu_aux_probe(uint16_t *out, int cap, int *w, int *h)
+{
+    const float *v = (const float *)(void *)g.stage;
+    char err[256];
+    size_t n;
+    if (!g.opened || g.failed || !g.bound || !g.on || !g.tw)
+        return -1;
+    n = (size_t)g.tw * (size_t)g.th;
+    *w = g.tw, *h = g.th;
+    if (n > (size_t)(cap < 0 ? 0 : cap))
+        return -1;
+    lfb_flush();
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.aux.fbo);
+    gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+    gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
+    gl.ReadPixels(0, 0, g.tw, g.th, GL_RED, GL_FLOAT, g.stage); /* g.stage: tw * th floats */
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    if (gl_ok("reading the aux target back", err, sizeof err) != 0)
+        return -1;
+    for (size_t k = 0; k < n; k++)
+        out[k] = (uint16_t)v[k];
+    return 0;
+}
+
 void gpu_texture_age(uint64_t writes)
 {
     texcache_age(writes);
@@ -786,8 +1235,17 @@ void gpu_close(void)
             gl.DeleteTextures(1, &g.fogtex);
         if (g.notex)
             gl.DeleteTextures(1, &g.notex);
+        if (g.lprog)
+            gl.DeleteProgram(g.lprog);
+        if (g.lvbo)
+            gl.DeleteBuffers(1, &g.lvbo);
+        if (g.lvao)
+            gl.DeleteVertexArrays(1, &g.lvao);
     }
     gl_destroy(&g.ctx);
     free(g.stage);
+    for (int i = 0; i < 3; i++)
+        free(g.lst[i]);
+    free(g.lsta);
     memset(&g, 0, sizeof g);
 }

@@ -48,6 +48,14 @@
  *         cell, sample by sample (tris_report)
  *   texdraw  ruling R13: a textured triangle, every texel of its texture written again in the
  *         same batch, then the same triangle one cell right; compared as tris, with `stale`
+ *   blend  every alphaMode RGB factor pair (codes 0 to 7 and 15 each side), a blended triangle
+ *         over an opaque one per cell, with alpha factors, alpha planes and fog, and the
+ *         census's blended words; compared per cell against the cell's stack (build_blend)
+ *   depth  the depth test (every function, depth value or zaColor source, Z, W, Z pseudo-float,
+ *         bias), the depth and alpha writes, clipping and the colour write off, as stacks of
+ *         two or three triangles a cell (build_depth)
+ *   lfb   raw LFB colour and depth writes, pipeline LFB writes over them (depth-tested,
+ *         blended), a fastfill between; compared pixel for pixel, as fill and seed are
  *
  * The triangle comparison classifies each sample of a cell (in target samples, after the
  * flip): within EDGE_EPS of an edge (not compared: the rasterisers' tie-break); or where the
@@ -174,12 +182,16 @@ static void frame(uint32_t number)
     emit(&e);
 }
 
+static void scene_lfb(void);
+
 /* The scenario's frame (number 1), for the CPU renderer (gpu 0) or the GPU backend. */
 static void scene(int gpu)
 {
     reseed(gpu);
     if (strcmp(scenario, "fill") == 0) {
         fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x600u, 0, 0x336699);
+    } else if (strcmp(scenario, "lfb") == 0) {
+        scene_lfb();
     } else {
         fill(10, 50, 20, 60, 0x200u, 0, 0xC08040);
         fill(100, 180, 5, 40, 0x20200u, 255, 0x20E0A0); /* rows 216..250 */
@@ -224,8 +236,9 @@ static uint32_t tlod_range(int lo, int hi)
 
 /* --- the triangle scenarios ---------------------------------------------------------------- */
 
-#define CELL_W 50 /* an 8 x 8 grid of cells over the 400 x 256 visible area, one triangle each */
-#define CELL_H 32
+/* the cells: an 8 x 8 grid over the 400 x 256 visible area, one triangle each (tris, texdraw),
+ * or the stacked scenarios' grid (blend: 10 x 9) */
+static int CELL_W = 50, CELL_H = 32;
 #define TRIS 64
 #define EDGE_EPS 0.01 /* samples nearer an edge than this (in samples) are on its boundary */
 #define DISC_EPS 0.02 /* the CPU pipeline is probed this far (samples) around a sample */
@@ -573,11 +586,317 @@ static void build_texdraw(void)
     }
 }
 
+/* --- the stacked scenarios: blending, the depth test and writes, clipping, the masks -------- */
+
+#define MAXCELLS 96
+#define MAXSTACK 3
+#define FILL_ZA 0x1234u /* fill()'s aux value: the stacked scenes' background depth or alpha */
+static int ncells, cell_first[MAXCELLS], cell_n[MAXCELLS];
+static const int CODES[9] = {0, 1, 2, 3, 4, 5, 6, 7, 15}; /* the blend factor codes */
+/* the census's fbzMode words of its blended, depth-tested, clipped, flipped triangles */
+static const uint32_t CENSUS_FBZ[4] = {0x000B4779u, 0x000342F9u, 0x000B43F9u, 0x00034679u};
+/* what the stacked scenes cover (the test reads them) */
+static int n_pairs, n_census, n_planes, n_fogdst, n_funcs[8], n_zfloat, n_wbufd, n_zbuf, n_bias,
+    n_zasrc, n_coloroff, n_clip, n_equal, n_auxoff;
+
+static int stacked(void)
+{
+    return strcmp(scenario, "blend") == 0 || strcmp(scenario, "depth") == 0;
+}
+
+/* A new case in the cell being built. */
+static struct tri_case *stack_push(void)
+{
+    struct tri_case *c = &tc[ntc++];
+    memset(c, 0, sizeof *c);
+    cell_n[ncells]++;
+    return c;
+}
+
+/* A triangle over most of cell (col, row): its top-left corner region to the right and bottom
+ * edges, so the cell's lower right is left on the background. */
+static void place_big(struct tri_case *c, int col, int row, int flip)
+{
+    int32_t x0 = col * CELL_W, y0 = row * CELL_H;
+    int32_t p[3][2] = {
+        {16 * (x0 + 1) + (int32_t)pick(24), 16 * (y0 + 1) + (int32_t)pick(24)},
+        {16 * (x0 + CELL_W - 1) - (int32_t)pick(24), 16 * (y0 + 2) + (int32_t)pick(40)},
+        {16 * (x0 + 2) + (int32_t)pick(40), 16 * (y0 + CELL_H - 1) - (int32_t)pick(24)}};
+    place(c, col, row, flip, p);
+}
+
+/* Iterated colour and alpha in range across a cell (no pseudo-clamp wrap), gradients g and ga
+ * colour units a pixel; flat when g and ga are 0 */
+static void shade(struct vdraw_tri *t, double g, double ga)
+{
+    t->sr = (int32_t)(frand(90, 165) * 4096), t->drdx = (int32_t)(frand(-g, g) * 4096);
+    t->drdy = (int32_t)(frand(-g, g) * 4096);
+    t->sg = (int32_t)(frand(90, 165) * 4096), t->dgdx = (int32_t)(frand(-g, g) * 4096);
+    t->dgdy = (int32_t)(frand(-g, g) * 4096);
+    t->sb = (int32_t)(frand(90, 165) * 4096), t->dbdx = (int32_t)(frand(-g, g) * 4096);
+    t->dbdy = (int32_t)(frand(-g, g) * 4096);
+    t->sa = (int32_t)(frand(95, 160) * 4096), t->dadx = (int32_t)(frand(-ga, ga) * 4096);
+    t->dady = (int32_t)(frand(-ga, ga) * 4096);
+}
+
+/* Z (raw 20.12) and W (16.32) across the cell, sloped (both ways within a cell) or flat */
+static void depths(struct vdraw_tri *t, int flat)
+{
+    t->sz = (int32_t)(frand(0x5000, 0xB000) * 4096);
+    t->sw = (int64_t)(frand(0.36, 0.44) * 4294967296.0);
+    if (flat) {
+        t->sz &= ~0xFFF; /* a whole depth, the same at every sample */
+        return;
+    }
+    t->dzdx = (int32_t)(frand(-150, 150) * 4096), t->dzdy = (int32_t)(frand(-150, 150) * 4096);
+    t->dwdx = (int64_t)(frand(-0.003, 0.003) * 4294967296.0);
+    t->dwdy = (int64_t)(frand(-0.003, 0.003) * 4294967296.0);
+}
+
+/* A census textured top: the census's textureMode and colour path (texel scaled by color0), the
+ * format 13 texture (its alpha 70 to 250, so the census alpha test at 0x40 cuts some), tLOD
+ * [0, 8] */
+static void texture_census(struct vdraw_tri *t)
+{
+    double k = 4294967296.0;
+    t->m.cp = 0x0C002435u;
+    t->textured = 1;
+    tmu_reg_write(REG_TEXMODE, 0x0C261D0Fu);
+    tmu_reg_write(REG_TLOD, 0x800u);
+    tmu_reg_write(REG_TEXBASE, TEX13 >> 3);
+    tmu_snapshot(&t->tmu);
+    t->tmu.starts = (int64_t)(frand(0, 256) * k), t->tmu.startt = (int64_t)(frand(0, 256) * k);
+    t->tmu.startw = (int64_t)1 << 32;
+    t->tmu.dsdx = (int64_t)(frand(0.8, 2.0) * k), t->tmu.dtdy = (int64_t)(frand(0.8, 2.0) * k);
+    t->tmu.dsdy = (int64_t)(frand(-0.3, 0.3) * k), t->tmu.dtdx = (int64_t)(frand(-0.3, 0.3) * k);
+    t->tmu.dwdx = (int64_t)(frand(-0.002, 0.002) * k);
+}
+
+/* A clip rectangle (cliplr, cliptb: left and top inclusive, right and bottom exclusive, in card
+ * pixels and target rows) inside cell (col, row), as drawn */
+static void clip_in_cell(struct vdraw_tri *t, int col, int row)
+{
+    uint32_t l = (uint32_t)(col * CELL_W) + 3 + pick(10), r = l + 15 + pick((uint32_t)CELL_W - 30);
+    uint32_t tp = (uint32_t)(row * CELL_H) + 2 + pick(6), b = tp + 10 + pick((uint32_t)CELL_H - 20);
+    t->cliplr = l << 16 | r;
+    t->cliptb = tp << 16 | b;
+    n_clip++;
+}
+
+static void end_cell(void)
+{
+    cell_first[ncells + 1] = cell_first[ncells] + cell_n[ncells];
+    ncells++;
+}
+
+/* blend: every source and destination RGB factor code (0 to 7 and 15) as a pair, one a cell of
+ * a 10 x 9 grid (40 x 28), each a blended triangle over an opaque one and the background; the
+ * alpha factors, alpha planes (fbzMode bit 18: the destination alpha from the aux buffer, the
+ * blended alpha written there), fog (so destination 15, the colour before fog, differs from the
+ * fogged colour), and the census's blended words verbatim in the last nine cells (textured,
+ * alpha-tested, W-depth-tested, clipped and flipped). */
+static void build_blend(void)
+{
+    const uint8_t *k, *m;
+    tmu_reset();
+    upload_smooth(13, TEX13, 0);
+    m = tmu_memory(&k);
+    memcpy(tex, m, sizeof tex);
+    memcpy(known, k, sizeof known);
+    lcg = 4242;
+    CELL_W = 40, CELL_H = 28;
+    for (int i = 0; i < 90; i++) {
+        int col = i % 10, row = i / 10, census = i >= 81, planes = !census && i % 3 == 0;
+        struct tri_case *a = stack_push(), *b;
+        a->t.yorigin = census ? 255u : 0u;
+        place_big(a, col, row, census);
+        common_target(&a->t);
+        shade(&a->t, 1.3, 1.3);
+        depths(&a->t, 0);
+        a->t.m.fbz = 0x600u | (planes ? 0x40000u : 0) | (census ? 0x30008u : 0);
+        a->t.m.zacolor = (uint32_t)pick(64);
+        a->mem = tex, a->known = known;
+        push_tri(a);
+        b = stack_push();
+        b->t.yorigin = a->t.yorigin;
+        place(b, col, row, census, NULL);
+        common_target(&b->t);
+        shade(&b->t, 1.3, 1.3);
+        depths(&b->t, 0);
+        b->mem = tex, b->known = known;
+        b->t.m.zacolor = a->t.m.zacolor;
+        b->t.m.color0 = rnd(), b->t.m.color1 = rnd(), b->t.m.fogcolor = rnd();
+        for (int e = 0; e < 65; e++) {
+            b->t.m.fogtable[e][0] = (uint8_t)(e < 64 ? e * 4 : 252);
+            b->t.m.fogtable[e][1] = (uint8_t)pick(64);
+        }
+        if (census) {
+            b->t.m.fbz = CENSUS_FBZ[i % 4];
+            b->t.m.alpha = i % 2 ? 0x40045119u : 0x00045119u;
+            texture_census(&b->t);
+            clip_in_cell(&b->t, col, row);
+            n_census++;
+        } else {
+            int src = CODES[i / 9], dst = CODES[i % 9];
+            uint32_t sa = i % 4 == 0 ? pick(16) : pick(2) ? 4u : 0u;
+            uint32_t da = i % 4 == 1 ? pick(16) : pick(2) ? 4u : 0u;
+            b->t.m.fbz = 0x200u | (planes ? 0x40000u : 0) | (pick(2) ? 0x400u : 0);
+            b->t.m.alpha = 0x10u | (uint32_t)src << 8 | (uint32_t)dst << 12 | sa << 16 | da << 20;
+            if (dst == 15 || i % 5 == 0) {
+                b->t.m.fog = FOGS[3 + pick(sizeof FOGS / sizeof FOGS[0] - 3)];
+                n_fogdst += dst == 15;
+            }
+            n_pairs++;
+            n_planes += planes;
+        }
+        push_tri(b);
+        end_cell();
+    }
+}
+
+/* depth: 64 cells (8 x 8 of 50 x 32), each a triangle writing depth (or, under alpha planes,
+ * alpha) into the aux buffer, then one depth-tested against it (each depth function, the
+ * depth value or zaColor as the source, Z, W, the Z pseudo-float of fbzMode bit 21, the depth
+ * bias, the aux write on or off, the colour write off in some, clipped in some), then in some
+ * cells a third tested against what the second wrote (the second's colour write off: it is seen
+ * only through the third). Equal and not-equal tests also on flat depths, equal everywhere. */
+static void build_depth(void)
+{
+    lcg = 777;
+    for (int i = 0; i < 64; i++) {
+        int col = i % 8, row = i / 8, flip = i % 5 == 0, mode = i % 4, func = i % 8;
+        int coloroff = i % 4 == 1 && i % 8 != 1, planes = i % 7 == 0, zasrc = i % 6 == 0;
+        int flat = (func == 2 || func == 5) && i % 3 != 0, third = coloroff || i % 3 == 0;
+        uint32_t dbits = mode == 0 ? 0 : mode == 1 ? 0x8u : mode == 2 ? 0x200008u : 0x10008u;
+        uint32_t za = (uint32_t)(uint16_t)(int16_t)((int)pick(4001) - 2000);
+        struct tri_case *a = stack_push(), *b;
+        if (zasrc)
+            za = mode == 0 ? 0x7000u + pick(0x2000) : 0x1800u + pick(0x400);
+        if (pick(3) == 0)
+            dbits |= 0x10000u;
+        a->t.yorigin = flip ? 255u : 0u;
+        place_big(a, col, row, flip);
+        common_target(&a->t);
+        shade(&a->t, 1.0, 1.0);
+        depths(&a->t, flat);
+        a->t.m.fbz = 0x600u | dbits | (flip ? 0x20000u : 0) | (planes ? 0x40000u : 0);
+        a->t.m.zacolor = za;
+        push_tri(a);
+        b = stack_push();
+        b->t.yorigin = a->t.yorigin;
+        place(b, col, row, flip, NULL);
+        common_target(&b->t);
+        shade(&b->t, 1.0, 1.0);
+        depths(&b->t, flat);
+        if (flat)
+            b->t.sz = a->t.sz, b->t.sw = a->t.sw, n_equal++;
+        b->t.m.zacolor = za;
+        b->t.m.fbz = (coloroff ? 0 : 0x200u) | 0x10u | (uint32_t)func << 5 | dbits |
+                     (flip ? 0x20000u : 0) | (zasrc ? 0x100000u : 0) |
+                     (coloroff || pick(2) ? 0x400u : 0);
+        if (i % 4 == 3)
+            b->t.m.fbz |= 0x1u, clip_in_cell(&b->t, col, row);
+        n_funcs[func]++;
+        n_zfloat += mode == 2, n_wbufd += mode == 1 || mode == 3, n_zbuf += mode == 0;
+        n_bias += (dbits & 0x10000u) != 0, n_zasrc += zasrc, n_coloroff += coloroff;
+        n_planes += planes, n_auxoff += !(b->t.m.fbz & 0x400u);
+        push_tri(b);
+        if (third) {
+            struct tri_case *c = stack_push();
+            c->t.yorigin = a->t.yorigin;
+            place(c, col, row, flip, NULL);
+            common_target(&c->t);
+            shade(&c->t, 1.0, 1.0);
+            depths(&c->t, 0);
+            c->t.m.zacolor = za;
+            c->t.m.fbz = 0x200u | 0x10u | (i % 2 ? 1u : 4u) << 5 | dbits | (flip ? 0x20000u : 0);
+            push_tri(c);
+        }
+        end_cell();
+    }
+}
+
+/* --- the LFB scenario --------------------------------------------------------------------- */
+
+static void lfb_raw(uint32_t p, int depth, uint32_t v)
+{
+    struct vdraw_event e;
+    memset(&e, 0, sizeof e);
+    e.kind = VD_LFB_PIXEL;
+    e.u.lfb.p = p;
+    if (depth) {
+        e.u.lfb.has_depth = 1;
+        e.u.lfb.depth = (uint16_t)v;
+    } else {
+        e.u.lfb.has_color = 1;
+        e.u.lfb.rgb[0] = (uint8_t)(v >> 16), e.u.lfb.rgb[1] = (uint8_t)(v >> 8);
+        e.u.lfb.rgb[2] = (uint8_t)v;
+    }
+    emit(&e);
+}
+
+/* A pipeline LFB pixel as vfb_lfb_write emits it: the colour and alpha as entered, the constant
+ * Z of zaColor's low 16 bits, with the modes given */
+static void lfb_pipe(int32_t x, int32_t y, uint32_t rgba, uint32_t fbz, uint32_t alpha,
+                     uint32_t zacolor, uint32_t fog)
+{
+    struct vdraw_event e;
+    struct vdraw_lfb *l = &e.u.lfb;
+    memset(&e, 0, sizeof e);
+    e.kind = VD_LFB_PIXEL;
+    l->pipeline = 1;
+    l->in.x = x, l->in.y = y;
+    l->in.r = (int32_t)(rgba >> 24), l->in.g = (int32_t)(rgba >> 16 & 0xFFu);
+    l->in.b = (int32_t)(rgba >> 8 & 0xFFu), l->in.a = (int32_t)(rgba & 0xFFu);
+    l->in.z = (int32_t)(zacolor & 0xFFFFu) << 12;
+    l->m.fbz = fbz, l->m.alpha = alpha, l->m.zacolor = zacolor, l->m.fog = fog;
+    l->m.fogcolor = 0x00406080u;
+    l->rgb_base = 0, l->aux_base = 2 * BUFPIX, l->rowpixels = ROWPIX;
+    emit(&e);
+}
+
+/* lfb: raw colour and depth writes, pipeline writes depth-tested against them, blended, some
+ * with alpha planes and fog, raw writes over those, a fastfill over part of it and raw writes
+ * over the fill, in that order; one raw run past the row's end (it lands in the next row, as
+ * the card's linear pixel index does). */
+static void scene_lfb(void)
+{
+    fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x600u, 0, 0x203040u);
+    for (uint32_t y = 10; y < 70; y++)
+        for (uint32_t x = 20; x < 220; x++)
+            lfb_raw(y * ROWPIX + x, 0, (x * 5u) << 16 | (y * 3u) << 8 | ((x + y) & 0xFFu));
+    for (uint32_t y = 30; y < 90; y++)
+        for (uint32_t x = 100; x < 300; x++)
+            lfb_raw(2 * BUFPIX + y * ROWPIX + x, 1, (x * 131u + y * 977u) & 0xFFFFu);
+    for (int32_t y = 40; y < 70; y++)
+        for (int32_t x = 60; x < 180; x++) {
+            uint32_t za = (uint32_t)(x * 523 + y * 301) & 0xFFFFu, fbz = 0x200u | 0x400u | 0x10u;
+            uint32_t alpha = 0x10u | 1u << 8 | 5u << 12 | 4u << 16;
+            fbz |= (uint32_t)(x % 3 ? 1 : 6) << 5;
+            if ((x + y) % 5 == 0)
+                fbz |= 0x40000u;
+            if (y % 4 == 0)
+                alpha |= 1u | 4u << 1 | 0x40u << 24;
+            lfb_pipe(x, y, (uint32_t)(x * 2) << 24 | (uint32_t)(y * 4) << 16 | 0x8000u |
+                               (uint32_t)((x * 7 + y * 3) & 0xFF),
+                     fbz, alpha, za, x % 7 == 0 ? 0x21u : 0u);
+        }
+    for (uint32_t y = 50; y < 55; y++)
+        for (uint32_t x = 0; x < 300; x++)
+            lfb_raw(y * ROWPIX + x, 0, 0xF0F000u | x);
+    fill(150, 250, 60, 80, 0x200u, 0, 0x808080u);
+    for (uint32_t y = 65; y < 76; y++)
+        for (uint32_t x = 140; x < 260; x++)
+            lfb_raw(y * ROWPIX + x, 0, 0x10E0E0u ^ (x * y));
+    for (uint32_t x = 480; x < 560; x++) /* past the row's end: row 101, then row 102 */
+        lfb_raw(101 * ROWPIX + x, 0, 0xFF00FFu);
+}
+
 /* The tris scenarios' frame for the CPU renderer (gpu 0) or the GPU backend. */
 static void scene_tris(int gpu)
 {
     reseed(gpu);
-    fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x200u, 0, BG);
+    fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), stacked() ? 0x600u : 0x200u, 0, BG);
     for (size_t i = 0; i < nsev; i++)
         emit(&sev[i]);
     frame(1);
@@ -585,7 +904,7 @@ static void scene_tris(int gpu)
 
 static int tris_scenario(void)
 {
-    return strcmp(scenario, "tris") == 0 || strcmp(scenario, "texdraw") == 0;
+    return strcmp(scenario, "tris") == 0 || strcmp(scenario, "texdraw") == 0 || stacked();
 }
 
 /* voodoo_screen_hd's pen of a 0x00RRGGBB sample under the driver's clut */
@@ -612,22 +931,33 @@ static int64_t d2l(double v)
     return v < -9.2e18 ? INT64_MIN : v > 9.2e18 ? INT64_MAX : (int64_t)v;
 }
 
+/* The pixel and target row of sample (X, Y) of a triangle (screen fine coordinates). */
+static int64_t sample_pixel(const struct vdraw_tri *t, int32_t X, int32_t Y, uint32_t base,
+                            int32_t *x, int32_t *row)
+{
+    int32_t y = (int32_t)floor((double)Y / scale);
+    *x = (int32_t)floor((double)X / scale);
+    *row = (t->m.fbz & 0x20000u) ? (int32_t)t->yorigin - y : y;
+    return (int64_t)base + (int64_t)*row * t->rowpixels + *x;
+}
+
 /* hd_triangle's sample, by its own rules, at fine screen position (xs, ys) of sample (X, Y)
- * (screen fine coordinates, before the flip), through pix_draw_hd into the scratch samples:
- * 1 with its pen in *out, or 0 if the pipeline drew nothing. */
-static int replica(const struct tri_case *c, double xs, double ys, int32_t X, int32_t Y,
-                   uint32_t *out)
+ * (screen fine coordinates, before the flip), through pix_draw_hd on the scratch samples (one a
+ * pixel) with the triangle's aux buffer (aux 1) or none: pix_draw_hd's result, 0 also for an
+ * unwritten texel or a pixel outside the memory. */
+static int pipe_sample(const struct tri_case *c, double xs, double ys, int32_t X, int32_t Y,
+                       int aux)
 {
     const struct vdraw_tri *t = &c->t;
     int S = scale;
     double ox = (double)(t->ax >> 4), oy = (double)(t->ay >> 4);
     double dx = xs / S - 0.5 - ox, dy = ys / S - 0.5 - oy;
-    int32_t x = (int32_t)floor((double)X / S), y = (int32_t)floor((double)Y / S);
-    int32_t row = (t->m.fbz & 0x20000u) ? (int32_t)t->yorigin - y : y;
+    int32_t x, row;
     uint32_t cp = t->m.cp;
     struct pix_in in = {0};
-    struct pix_hd target = {&t->m, t->rgb_base, VFB_NO_BUFFER, t->rowpixels, scratch, 1};
-    int64_t o = (int64_t)t->rgb_base + (int64_t)row * t->rowpixels + x;
+    struct pix_hd target = {&t->m, t->rgb_base, aux ? t->aux_base : VFB_NO_BUFFER, t->rowpixels,
+                            scratch, 1};
+    int64_t o = sample_pixel(t, X, Y, t->rgb_base, &x, &row);
     in.x = x, in.y = row;
     in.r = vfb_iter_clamp((int32_t)((uint32_t)d2i(t->sr + dy * t->drdy + dx * t->drdx) << 8), cp);
     in.g = vfb_iter_clamp((int32_t)((uint32_t)d2i(t->sg + dy * t->dgdy + dx * t->dgdx) << 8), cp);
@@ -647,8 +977,20 @@ static int replica(const struct tri_case *c, double xs, double ys, int32_t X, in
     }
     if (o < 0 || o >= (int64_t)VFB_PIXELS)
         return 0;
+    return pix_draw_hd(&target, &in, 0);
+}
+
+/* One triangle's sample alone (tris, texdraw): 1 with its pen in *out, or 0 if the pipeline
+ * drew nothing. */
+static int replica(const struct tri_case *c, double xs, double ys, int32_t X, int32_t Y,
+                   uint32_t *out)
+{
+    int32_t x, row;
+    int64_t o = sample_pixel(&c->t, X, Y, c->t.rgb_base, &x, &row);
+    if (o < 0 || o >= (int64_t)VFB_PIXELS)
+        return 0;
     scratch[o] = 0xFFFFFFFFu;
-    if (!pix_draw_hd(&target, &in, 0) || scratch[o] == 0xFFFFFFFFu)
+    if (!pipe_sample(c, xs, ys, X, Y, 0) || scratch[o] == 0xFFFFFFFFu)
         return 0;
     *out = pen_of(scratch[o]);
     return 1;
@@ -689,7 +1031,15 @@ struct tri_stats {
     long cover, edge, disc, covbad, interior, bad, exact, replica_bad;
     int maxdiff;
     char first[160];
+    /* the stacked scenarios' aux comparison: samples compared, discontinuous, exact, and the
+     * largest difference */
+    long auxcmp, auxdisc, auxexact;
+    int auxmax;
 };
+
+/* the GPU's aux target as read back (stacked scenarios) */
+static uint16_t *gpu_aux;
+static int aux_w, aux_h, aux_ok = -1;
 
 /* One triangle's cell, CPU frame against GPU frame (drawn coordinates: target samples). */
 static void compare_tri(const struct tri_case *c, struct tri_stats *st)
@@ -757,6 +1107,143 @@ static void compare_tri(const struct tri_case *c, struct tri_stats *st)
         }
 }
 
+/* The stack of cell k at fine screen position (xs, ys) of sample (X, Y): the scratch pixel and
+ * its aux reset to the background fill's, then each of the cell's triangles in order that
+ * covers the position (strictly inside its edges, and inside its clip rectangle) through the
+ * pipeline with the aux buffer; the pen of what is left, and in *aux (unless NULL) the aux
+ * value left. */
+static uint32_t stack_sample(int k, double xs, double ys, int32_t X, int32_t Y, uint32_t *aux)
+{
+    const struct tri_case *c0 = &tc[cell_first[k]];
+    int S = scale;
+    int32_t x, row;
+    int64_t o = sample_pixel(&c0->t, X, Y, c0->t.rgb_base, &x, &row);
+    int64_t ao = sample_pixel(&c0->t, X, Y, c0->t.aux_base, &x, &row);
+    scratch[o] = BG;
+    scratch[ao] = FILL_ZA;
+    for (int j = 0; j < cell_n[k]; j++) {
+        const struct tri_case *c = &tc[cell_first[k] + j];
+        const struct vdraw_tri *t = &c->t;
+        double e[3];
+        for (int v = 0; v < 3; v++) {
+            const float *a = t->v[v], *b = t->v[(v + 1) % 3];
+            e[v] = ((double)b[0] - a[0]) * (ys - (double)a[1] * S) -
+                   ((double)b[1] - a[1]) * (xs - (double)a[0] * S);
+        }
+        if (!((e[0] > 0 && e[1] > 0 && e[2] > 0) || (e[0] < 0 && e[1] < 0 && e[2] < 0)))
+            continue;
+        if (t->m.fbz & 1u) {
+            int32_t cl = (int32_t)(t->cliplr >> 16) & 0x3FF, cr = (int32_t)t->cliplr & 0x3FF;
+            int32_t ct = (int32_t)(t->cliptb >> 16) & 0x3FF, cb = (int32_t)t->cliptb & 0x3FF;
+            if (X < cl * S || X >= cr * S || row < ct || row >= cb)
+                continue;
+        }
+        (void)pipe_sample(c, xs, ys, X, Y, 1);
+    }
+    if (aux)
+        *aux = scratch[ao] & 0xFFFFu;
+    return pen_of(scratch[o]);
+}
+
+/* The aux value of sample (X, Yd) (drawn: target samples) against the stack's: compared where
+ * the stack's own aux is the same at every probe (a depth's integer step, or a depth test's
+ * crossing, inside DISC_EPS is a discontinuity), dmin > 1 from every edge. */
+static void compare_aux(int k, int32_t X, int32_t Yd, int32_t Y, uint32_t want,
+                        struct tri_stats *st)
+{
+    static const double P[4][2] = {{DISC_EPS, 0}, {-DISC_EPS, 0}, {0, DISC_EPS}, {0, -DISC_EPS}};
+    uint32_t got = gpu_aux[(size_t)Yd * (size_t)aux_w + (size_t)X], q;
+    int d = abs((int)got - (int)want);
+    if (d) {
+        for (int i = 0; i < 4; i++) {
+            (void)stack_sample(k, X + 0.5 + P[i][0], Y + 0.5 + P[i][1], X, Y, &q);
+            if (q != want) {
+                st->auxdisc++;
+                return;
+            }
+        }
+    }
+    st->auxcmp++;
+    st->auxexact += d == 0;
+    st->auxmax = d > st->auxmax ? d : st->auxmax;
+    if (d && !st->first[0])
+        snprintf(st->first, sizeof st->first, "aux %d %d cpu=0x%04X gpu=0x%04X", X, Yd,
+                 (unsigned)want, (unsigned)got);
+}
+
+/* Cell k, CPU frame against GPU frame (drawn coordinates: target samples), as compare_tri, with
+ * the stack's replica as the reference and every triangle's edges excluded. */
+static void compare_stack(int k, struct tri_stats *st)
+{
+    static const double P[4][2] = {{DISC_EPS, 0}, {-DISC_EPS, 0}, {0, DISC_EPS}, {0, -DISC_EPS}};
+    const struct tri_case *c0 = &tc[cell_first[k]];
+    int S = scale, flip = (c0->t.m.fbz & 0x20000u) != 0;
+    uint32_t bg = pen_of(BG);
+    double E[MAXSTACK][3][2];
+    for (int j = 0; j < cell_n[k]; j++) {
+        const struct vdraw_tri *t = &tc[cell_first[k] + j].t;
+        for (int i = 0; i < 3; i++) {
+            E[j][i][0] = (double)t->v[i][0] * S;
+            E[j][i][1] = flip ? ((double)t->yorigin + 1 - t->v[i][1]) * S : (double)t->v[i][1] * S;
+        }
+    }
+    for (int32_t Yd = c0->row * CELL_H * S; Yd < (c0->row + 1) * CELL_H * S; Yd++)
+        for (int32_t X = c0->col * CELL_W * S; X < (c0->col + 1) * CELL_W * S; X++) {
+            double cx = X + 0.5, cy = Yd + 0.5, dmin = 1e30;
+            int32_t Y = flip ? ((int32_t)c0->t.yorigin + 1) * S - 1 - Yd : Yd;
+            uint32_t cpx = cpu_px[(size_t)Yd * (size_t)cpu_w + (size_t)X];
+            uint32_t gpx = gpu_px[(size_t)Yd * (size_t)cpu_w + (size_t)X], rp, raux;
+            int disc = 0, diff;
+            for (int j = 0; j < cell_n[k]; j++)
+                for (int e = 0; e < 3; e++) {
+                    const double *a = E[j][e], *b = E[j][(e + 1) % 3];
+                    double ex = b[0] - a[0], ey = b[1] - a[1], len = sqrt(ex * ex + ey * ey);
+                    double d = fabs((ex * (cy - a[1]) - ey * (cx - a[0])) / len);
+                    dmin = d < dmin ? d : dmin;
+                }
+            if (dmin < EDGE_EPS) {
+                st->edge++;
+                continue;
+            }
+            rp = stack_sample(k, X + 0.5, Y + 0.5, X, Y, &raux);
+            st->replica_bad += rp != cpx;
+            if (dmin > 1.0 && aux_ok == 0)
+                compare_aux(k, X, Yd, Y, raux, st);
+            diff = chan_diff(cpx, gpx);
+            if ((cpx == bg) != (gpx == bg) || diff > 2)
+                for (int i = 0; i < 4 && !disc; i++) {
+                    uint32_t q = stack_sample(k, X + 0.5 + P[i][0], Y + 0.5 + P[i][1], X, Y,
+                                              NULL);
+                    disc = (q == bg) != (rp == bg) || chan_diff(q, rp) > 2;
+                }
+            if (disc) {
+                st->disc++;
+                continue;
+            }
+            if ((cpx == bg) != (gpx == bg)) {
+                if (!st->first[0])
+                    snprintf(st->first, sizeof st->first, "cover %d %d cpu=0x%06X gpu=0x%06X",
+                             X, Yd, (unsigned)cpx, (unsigned)gpx);
+                st->covbad++;
+                continue;
+            }
+            if (cpx == bg)
+                continue;
+            st->cover++;
+            if (dmin <= 1.0)
+                continue;
+            st->interior++;
+            st->exact += diff == 0;
+            st->maxdiff = diff > st->maxdiff ? diff : st->maxdiff;
+            if (diff > 2) {
+                st->bad++;
+                if (!st->first[0])
+                    snprintf(st->first, sizeof st->first, "colour %d %d cpu=0x%06X gpu=0x%06X",
+                             X, Yd, (unsigned)cpx, (unsigned)gpx);
+            }
+        }
+}
+
 static void print_stats(const char *name, const struct tri_stats *s)
 {
     printf("%s %ld %ld %ld %ld %ld %ld %d %ld %ld\n", name, s->cover, s->edge, s->disc, s->covbad,
@@ -774,7 +1261,16 @@ static void print_stats(const char *name, const struct tri_stats *s)
  *     replica of hd_triangle disagrees with the CPU frame (expected 0: the classifier's check)
  *   first K what            the first mismatch of triangle K
  *   stale N                 (texdraw) cell 1's interior samples where the CPU's second draw
- *                           differs from its first (the rewrite showed) */
+ *                           differs from its first (the rewrite showed)
+ * The stacked scenarios (blend, depth) report a line per cell (triK: cell K) and compare
+ * against the cell's whole stack (compare_stack), and say what they cover:
+ *   blendcover PAIRS CENSUS PLANES FOGDST   cells of a factor-code pair, of a census word, with
+ *                                           alpha planes, of destination 15 under fog
+ *   depthcover F0..F7 Z W ZFLOAT BIAS ZASRC COLOROFF CLIP EQUAL PLANES AUXOFF   cells of each
+ *       depth function, depth source and form, and of each mask and clip form
+ *   aux R CMP DISC EXACT MAX   the GPU's aux target (gpu_aux_probe, R its result) against the
+ *       stack's aux value, at samples more than one sample from every edge: compared, left
+ *       out as discontinuous (compare_aux), exactly equal, the largest difference */
 static int tris_report(void)
 {
     struct tri_stats all;
@@ -786,11 +1282,21 @@ static int tris_report(void)
     if (strcmp(scenario, "tris") == 0)
         printf("features %d %d %d %d %d %d %d %d\n", n_bilinear, n_point, n_persp, n_fog, n_flip,
                n_wbuf, n_flat, n_gouraud);
-    for (int i = 0; i < ntc; i++) {
+    if (strcmp(scenario, "blend") == 0)
+        printf("blendcover %d %d %d %d\n", n_pairs, n_census, n_planes, n_fogdst);
+    if (strcmp(scenario, "depth") == 0)
+        printf("depthcover %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", n_funcs[0],
+               n_funcs[1], n_funcs[2], n_funcs[3], n_funcs[4], n_funcs[5], n_funcs[6],
+               n_funcs[7], n_zbuf, n_wbufd, n_zfloat, n_bias, n_zasrc, n_coloroff, n_clip,
+               n_equal, n_planes, n_auxoff);
+    for (int i = 0; i < (stacked() ? ncells : ntc); i++) {
         struct tri_stats s;
         char name[16];
         memset(&s, 0, sizeof s);
-        compare_tri(&tc[i], &s);
+        if (stacked())
+            compare_stack(i, &s);
+        else
+            compare_tri(&tc[i], &s);
         snprintf(name, sizeof name, "tri%d", i);
         print_stats(name, &s);
         if (s.first[0])
@@ -799,8 +1305,13 @@ static int tris_report(void)
         all.interior += s.interior, all.bad += s.bad, all.exact += s.exact;
         all.replica_bad += s.replica_bad;
         all.maxdiff = s.maxdiff > all.maxdiff ? s.maxdiff : all.maxdiff;
+        all.auxcmp += s.auxcmp, all.auxdisc += s.auxdisc, all.auxexact += s.auxexact;
+        all.auxmax = s.auxmax > all.auxmax ? s.auxmax : all.auxmax;
     }
     print_stats("all", &all);
+    if (stacked())
+        printf("aux %d %ld %ld %ld %d\n", aux_ok, all.auxcmp, all.auxdisc, all.auxexact,
+               all.auxmax);
     if (strcmp(scenario, "texdraw") == 0) {
         long stale = 0;
         int S = scale;
@@ -823,6 +1334,8 @@ static void *render_thread(void *arg)
         frame(2);
         replay_all(gpu_replay);
         gpu_n = gpu_frame(gpu_px, CAP, &gpu_w, &gpu_h);
+        if (stacked())
+            aux_ok = gpu_aux_probe(gpu_aux, CAP, &aux_w, &aux_h);
         return NULL;
     }
     if (strcmp(scenario, "cpuswitch") == 0) {
@@ -1108,9 +1621,10 @@ int main(int argc, char **argv)
     size_t mismatch = 0, first = 0;
     if (argc != 3 || (strcmp(argv[1], "fill") != 0 && strcmp(argv[1], "seed") != 0 &&
                       strcmp(argv[1], "cpuswitch") != 0 && strncmp(argv[1], "tex", 3) != 0 &&
-                      strcmp(argv[1], "tris") != 0)) {
-        fprintf(stderr, "usage: gpu_driver fill|seed|cpuswitch|tris|texdraw|texdecodeF|"
-                        "texrewrite|texage|texlru|texlevels SCALE\n");
+                      strcmp(argv[1], "tris") != 0 && strcmp(argv[1], "blend") != 0 &&
+                      strcmp(argv[1], "depth") != 0 && strcmp(argv[1], "lfb") != 0)) {
+        fprintf(stderr, "usage: gpu_driver fill|seed|lfb|cpuswitch|tris|texdraw|blend|depth|"
+                        "texdecodeF|texrewrite|texage|texlru|texlevels SCALE\n");
         return 2;
     }
     scenario = argv[1];
@@ -1126,14 +1640,19 @@ int main(int argc, char **argv)
         }
     }
     if (tris_scenario()) {
-        tc = calloc(TRIS, sizeof *tc);
+        tc = calloc(MAXCELLS * MAXSTACK, sizeof *tc);
+        gpu_aux = calloc(CAP, sizeof *gpu_aux);
         scratch = malloc((size_t)VFB_PIXELS * sizeof *scratch);
         tex2 = malloc(TMU_TEX_BYTES);
         known2 = malloc(TMU_TEX_BYTES / 8);
-        if (!tc || !scratch || !tex2 || !known2)
+        if (!tc || !gpu_aux || !scratch || !tex2 || !known2)
             return 2;
         if (strcmp(scenario, "tris") == 0)
             build_tris();
+        else if (strcmp(scenario, "blend") == 0)
+            build_blend();
+        else if (strcmp(scenario, "depth") == 0)
+            build_depth();
         else
             build_texdraw();
     }

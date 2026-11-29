@@ -39,6 +39,30 @@ static int load(char *err, size_t errlen)
     return 0;
 }
 
+/* The texture barrier, if the context offers one (GL 4.5 core, GL_ARB_texture_barrier or
+ * GL_NV_texture_barrier, which the macOS 4.1 context lists): an extension named in the
+ * context's list and an entry point the driver gives. */
+static void find_barrier(struct gl_ctx *c)
+{
+    GLint n = 0;
+    int arb = c->major > 4 || (c->major == 4 && c->minor >= 5), nv = 0;
+    void *p = NULL;
+    gl.GetIntegerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n; i++) {
+        const char *e = (const char *)gl.GetStringi(GL_EXTENSIONS, (GLuint)i);
+        if (!e)
+            continue;
+        arb |= strcmp(e, "GL_ARB_texture_barrier") == 0;
+        nv |= strcmp(e, "GL_NV_texture_barrier") == 0;
+    }
+    if (arb)
+        p = SDL_GL_GetProcAddress("glTextureBarrier");
+    if (!p && nv)
+        p = SDL_GL_GetProcAddress("glTextureBarrierNV");
+    (void)gl.GetError();
+    memcpy(&c->barrier, &p, sizeof p);
+}
+
 static void set_attributes(int major, int minor, int forward)
 {
     SDL_GL_ResetAttributes();
@@ -109,6 +133,7 @@ int gl_create(struct gl_ctx *c, char *err, size_t errlen)
     }
     c->glsl = c->major > 4 || (c->major == 4 && c->minor >= 1) ? "#version 410 core"
                                                                 : "#version 330 core";
+    find_barrier(c);
     /* released here, on the main thread, for the render thread to take (ruling R2) */
     if (SDL_GL_MakeCurrent(c->win, NULL) != 0) {
         snprintf(err, errlen, "cannot release the GL context (%s)", SDL_GetError());

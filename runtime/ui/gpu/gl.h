@@ -11,6 +11,7 @@
  * core, else (macOS) 4.1 core, forward-compatible; the table loaded with it current, then the
  * context released on that thread (SDL_GL_MakeCurrent(win, NULL)), so the render thread can
  * take it (gl_bind). glsl is the shading language's #version line for the context (330 or 410).
+ * The texture barrier is looked for among the context's extensions (gl_ctx.barrier).
  */
 #ifndef CARNEVIL_GPU_GL_H
 #define CARNEVIL_GPU_GL_H
@@ -91,7 +92,11 @@
                                   GLsizei stride, const void *pointer))                       \
     X(void, EnableVertexAttribArray, (GLuint index))                                          \
     X(void, DrawArrays, (GLenum mode, GLint first, GLsizei count))                            \
-    X(void, ActiveTexture, (GLenum texture))
+    X(void, ActiveTexture, (GLenum texture))                                                  \
+    X(void, ColorMaski, (GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a))     \
+    X(void, CopyTexSubImage2D, (GLenum target, GLint level, GLint xoffset, GLint yoffset,     \
+                                GLint x, GLint y, GLsizei width, GLsizei height))             \
+    X(const GLubyte *, GetStringi, (GLenum name, GLuint index))
 
 #define GL_MEMBER(ret, name, args) ret(APIENTRY *name) args;
 struct gl_table {
@@ -107,6 +112,10 @@ struct gl_ctx {
     int major, minor;  /* the version the context reports */
     const char *glsl;  /* "#version 330 core" or "#version 410 core" */
     int video;         /* gl_create started SDL's video (SDL counts the starts) */
+    /* the texture barrier (GL_NV_texture_barrier's glTextureBarrierNV, or GL 4.5 /
+     * GL_ARB_texture_barrier's glTextureBarrier), NULL when the driver offers neither: the one
+     * optional entry point, so a shader may read the very target texel it writes (gpu.c) */
+    void(APIENTRY *barrier)(void);
 };
 
 /* gl_create (main thread, SDL video started or startable): the hidden window, the context and

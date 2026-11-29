@@ -1,16 +1,27 @@
 /* shaders.c: the GPU backend's uber-shader (shaders.h): the Voodoo's pixel pipeline for one
- * triangle sample, as GLSL, transcribed from the CPU ENHANCED renderer's (voodoo_hd.c's
- * hd_triangle, voodoo_pix.c's draw, voodoo_tmu.c's texel), and the build of the program.
+ * triangle sample (or pipeline LFB sample), as GLSL, transcribed from the CPU ENHANCED
+ * renderer's (voodoo_hd.c's hd_triangle, voodoo_pix.c's draw, voodoo_tmu.c's texel), and the
+ * build of the program; and the raw LFB pixels' program.
  *
  * One program draws every mode: the stages branch on uniforms set from the event's mode words.
- * The fragment shader runs voodoo_pix.c's draw in its order, as far as fog:
+ * The fragment shader runs voodoo_pix.c's draw in its order:
  *   1. stipple, the pattern form only (the shadow renderers never move the rotating one);
- *   2. the depth value (compute_wfloat, compute_depthval) into gl_FragDepth as depthval / 65535;
+ *   2. the depth value (compute_wfloat, compute_depthval) and the depth test (fbzMode bits 4 to
+ *      7, the source the depth value or, under bit 20, zaColor's low 16 bits) against the
+ *      destination's aux value, read from the aux target at this sample (u_dstaux);
  *   3. combine_color: every fbzColorPath and alphaMode combine field, chroma key, alpha mask;
  *   4. the alpha test;
  *   5. fog (apply_fogging): the table (a 65 x 1 GL_RG8 texture, entry e = {blend, delta}; 65
  *      because the W pseudo-float reaches 0x10000), iterated alpha, Z and W, constant, add and
- *      mult.
+ *      mult;
+ *   6. alpha blending (alpha_blend, blend_factor): every source and destination factor code,
+ *      source saturate (15) and destination colour-before-fog (15), the destination colour
+ *      read at this sample (u_dst), its alpha 0xFF or, under alpha planes (fbzMode bit 18), the
+ *      aux value; the card's (c * s + d * d') >> 8 with its +1 factors, clamped, all integer;
+ *   7. the writes: the colour to output 0, and to output 1 the aux value, the blended alpha
+ *      under alpha planes or else the depth value; gpu.c masks each (fbzMode bits 9 and 10).
+ * The shadow never dithers, so the alpha-blend dither subtraction (bit 19) does nothing here,
+ * as in pix_draw_hd. gpu.c makes the destination readable, by a texture barrier or a copy.
  * The texel is voodoo_tmu.c's texel (texel_setup's perspective divide and LOD, point or
  * bilinear fetch with clamp and wrap, combine_texture) on the cache's decoded levels
  * (texcache.h), fetched texel by texel with texelFetch so the card's own addressing, its 4-bit
@@ -19,8 +30,7 @@
  * Integer arithmetic throughout, as the card's: only the iterated values are floats (their
  * floor is the card's integer), and the S/T/W divide, which the CPU renderer does in double.
  *
- * Blending, the depth test, clipping and the writes' masks beyond the colour one are Task 6's;
- * this program writes the combined, fogged colour.
+ * Clipping is gpu.c's scissor; the masks its colour masks.
  */
 #include "shaders.h"
 
@@ -32,6 +42,7 @@ static const char VS[] =
     "layout(location = 2) in vec2 a_zw;\n"
     "layout(location = 3) in vec3 a_stw;\n"
     "uniform vec2 u_size;\n"
+    "uniform int u_scale;\n"
     "noperspective out vec4 v_col;\n"
     "noperspective out vec2 v_zw;\n"
     "noperspective out vec3 v_stw;\n"
@@ -39,6 +50,7 @@ static const char VS[] =
     "    v_col = a_col;\n"
     "    v_zw = a_zw;\n"
     "    v_stw = a_stw;\n"
+    "    gl_PointSize = float(u_scale);\n" /* a pipeline LFB pixel: its S x S samples */
     "    gl_Position = vec4(a_pos / u_size * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
@@ -46,8 +58,11 @@ static const char FS[] =
     "noperspective in vec4 v_col;\n"
     "noperspective in vec2 v_zw;\n"
     "noperspective in vec3 v_stw;\n"
-    "out vec4 o_color;\n"
+    "layout(location = 0) out vec4 o_color;\n"
+    "layout(location = 1) out vec4 o_aux;\n"
     "uniform int u_scale;\n"
+    "uniform int u_hasaux, u_dstread;\n"
+    "uniform sampler2D u_dst, u_dstaux;\n"
     "uniform uint u_fbz, u_cp, u_alpha, u_fog, u_zacolor, u_color0, u_color1, u_chromakey;\n"
     "uniform uint u_fogcolor, u_stipple;\n"
     "uniform int u_textured, u_texon, u_sendcfg;\n"
@@ -283,6 +298,32 @@ static const char FS[] =
     "    outc = bl;\n"
     "    return true;\n"
     "}\n"
+    /* depth_test: source against the destination's value, fbzMode bits 5 to 7 */
+    "bool depth_test(int dest, int src) {\n"
+    "    int fn = fld(u_fbz, 5, 3);\n"
+    "    return fn == 1 ? src < dest : fn == 2 ? src == dest : fn == 3 ? src <= dest\n"
+    "         : fn == 4 ? src > dest : fn == 5 ? src != dest : fn == 6 ? src >= dest : fn == 7;\n"
+    "}\n"
+    /* blend_factor: a factor code's four-lane scale; other is the destination (a source
+     * factor) or the source (a destination factor); 15 is the source saturate */
+    "ivec4 blend_factor(int code, ivec4 other, int sa, int da) {\n"
+    "    return code == 1 ? ivec4(sa + 1) : code == 2 ? other + 1 : code == 3 ? ivec4(da + 1)\n"
+    "         : code == 4 ? ivec4(256) : code == 5 ? ivec4(256 - sa) : code == 6 ? 256 - other\n"
+    "         : code == 7 ? ivec4(256 - da) : code == 15 ? ivec4(min(sa, 256 - da) + 1)\n"
+    "         : ivec4(0);\n"
+    "}\n"
+    /* alpha_blend (the shadow's: an undithered destination, so no dither subtraction) */
+    "ivec4 alpha_blend(ivec4 color, ivec4 dst, int destdepth, ivec4 prefog) {\n"
+    "    int sa = color.a, da = 0xFF;\n"
+    "    dst.a = 0xFF;\n"
+    "    if (bit(u_fbz, 18)) { da = destdepth; dst.a = destdepth; }\n"
+    "    ivec4 ss = blend_factor(fld(u_alpha, 8, 4), dst, sa, da), ds;\n"
+    "    ss.a = fld(u_alpha, 16, 4) == 4 ? 256 : 0;\n"
+    "    int dc = fld(u_alpha, 12, 4);\n"
+    "    ds = dc == 15 ? prefog + 1 : blend_factor(dc, color, sa, da);\n"
+    "    ds.a = fld(u_alpha, 20, 4) == 4 ? 256 : 0;\n"
+    "    return clamp((color * ss + dst * ds) >> 8, 0, 255);\n"
+    "}\n"
     "bool alpha_test(int a, int ref) {\n"
     "    int fn = fld(u_alpha, 1, 3);\n"
     "    return fn == 1 ? a < ref : fn == 2 ? a == ref : fn == 3 ? a <= ref : fn == 4 ? a > ref\n"
@@ -329,13 +370,46 @@ static const char FS[] =
     "    int z12 = int(floor(clamp(v_zw.x, -524288.0, 524287.0)));\n"
     "    float wf = v_zw.y;\n"
     "    int wfl = wfloat(wf);\n"
-    "    gl_FragDepth = float(depthval(wfl, z12, v_zw.x)) / 65535.0;\n"
+    "    int dv = depthval(wfl, z12, v_zw.x);\n"
+    "    ivec2 sp = ivec2(gl_FragCoord.xy);\n"
+    "    int destdepth = 0;\n"
+    "    if (u_dstread != 0 && u_hasaux != 0)\n"
+    "        destdepth = int(texelFetch(u_dstaux, sp, 0).r) & 0xFFFF;\n"
+    "    if (bit(u_fbz, 4)) {\n"
+    "        int src = bit(u_fbz, 20) ? int(u_zacolor & 0xFFFFu) : dv;\n"
+    "        if (!depth_test(destdepth, src)) discard;\n"
+    "    }\n"
     "    ivec4 tx = u_textured != 0 ? texel() : ivec4(0);\n"
     "    ivec4 color;\n"
     "    if (!combine_color(iter, tx, z12, wf, color)) discard;\n"
     "    if (bit(u_alpha, 0) && !alpha_test(color.a, fld(u_alpha, 24, 8))) discard;\n"
+    "    ivec4 prefog = color;\n"
     "    if (bit(u_fog, 0)) color = apply_fog(color, wfl, z12, wf, iter.a);\n"
+    "    if (bit(u_alpha, 4)) {\n"
+    "        ivec4 dst = ivec4(round(texelFetch(u_dst, sp, 0) * 255.0));\n"
+    "        color = alpha_blend(color, dst, destdepth, prefog);\n"
+    "    }\n"
     "    o_color = vec4(vec3(color.rgb) / 255.0, 0.0);\n"
+    "    o_aux = vec4(float(bit(u_fbz, 18) ? color.a : dv), 0.0, 0.0, 0.0);\n"
+    "}\n";
+
+static const char LFB_VS[] =
+    "layout(location = 0) in vec2 a_pos;\n"
+    "uniform vec2 u_size;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(a_pos / u_size * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char LFB_FS[] =
+    "layout(location = 0) out vec4 o_color;\n"
+    "layout(location = 1) out vec4 o_aux;\n"
+    "uniform int u_scale, u_aux;\n"
+    "uniform sampler2D u_src;\n"
+    "void main() {\n"
+    "    vec4 t = texelFetch(u_src, ivec2(gl_FragCoord.xy) / u_scale, 0);\n"
+    "    if ((u_aux == 0 ? t.a : t.g) == 0.0) discard;\n"
+    "    o_color = vec4(t.rgb, 0.0);\n"
+    "    o_aux = vec4(t.r, 0.0, 0.0, 0.0);\n"
     "}\n";
 
 static const char *const NAMES[U_COUNT] = {
@@ -344,7 +418,10 @@ static const char *const NAMES[U_COUNT] = {
     "u_textured",  "u_texon",      "u_sendcfg",   "u_texmode",    "u_lodbase",  "u_lodmin",
     "u_lodmax",    "u_lodbias",    "u_lodmask",   "u_wmask",      "u_hmask",    "u_detailmax",
     "u_detailbias", "u_detailscale", "u_level0",  "u_level1",     "u_tex",      "u_fogtab",
+    "u_hasaux",    "u_dstread",    "u_dst",       "u_dstaux",
 };
+
+static const char *const LFB_NAMES[B_COUNT] = {"u_size", "u_scale", "u_aux", "u_src"};
 
 static GLuint compile(GLenum kind, const char *glsl, const char *body, char *err, size_t errlen)
 {
@@ -369,15 +446,18 @@ static GLuint compile(GLenum kind, const char *glsl, const char *body, char *err
     return sh;
 }
 
-GLuint shaders_build(const char *glsl, GLint loc[U_COUNT], char *err, size_t errlen)
+/* A program of vertex source vsrc and fragment source fsrc, with the n uniform locations of
+ * names in loc; 0 with the reason. */
+static GLuint link(const char *glsl, const char *vsrc, const char *fsrc, const char *const *names,
+                   int n, GLint *loc, char *err, size_t errlen)
 {
     GLuint vs, fs, prog;
     GLint ok = 0;
     char log[512] = "";
-    vs = compile(GL_VERTEX_SHADER, glsl, VS, err, errlen);
+    vs = compile(GL_VERTEX_SHADER, glsl, vsrc, err, errlen);
     if (!vs)
         return 0;
-    fs = compile(GL_FRAGMENT_SHADER, glsl, FS, err, errlen);
+    fs = compile(GL_FRAGMENT_SHADER, glsl, fsrc, err, errlen);
     if (!fs) {
         gl.DeleteShader(vs);
         return 0;
@@ -395,10 +475,29 @@ GLuint shaders_build(const char *glsl, GLint loc[U_COUNT], char *err, size_t err
         gl.DeleteProgram(prog);
         return 0;
     }
-    for (int i = 0; i < U_COUNT; i++)
-        loc[i] = gl.GetUniformLocation(prog, NAMES[i]);
+    for (int i = 0; i < n; i++)
+        loc[i] = gl.GetUniformLocation(prog, names[i]);
     gl.UseProgram(prog);
+    return prog;
+}
+
+GLuint shaders_build(const char *glsl, GLint loc[U_COUNT], char *err, size_t errlen)
+{
+    GLuint prog = link(glsl, VS, FS, NAMES, U_COUNT, loc, err, errlen);
+    if (!prog)
+        return 0;
     gl.Uniform1i(loc[U_TEX], 0);
     gl.Uniform1i(loc[U_FOGTAB], 1);
+    gl.Uniform1i(loc[U_DST], 2);
+    gl.Uniform1i(loc[U_DSTAUX], 3);
+    return prog;
+}
+
+GLuint shaders_build_lfb(const char *glsl, GLint loc[B_COUNT], char *err, size_t errlen)
+{
+    GLuint prog = link(glsl, LFB_VS, LFB_FS, LFB_NAMES, B_COUNT, loc, err, errlen);
+    if (!prog)
+        return 0;
+    gl.Uniform1i(loc[B_SRC], 0);
     return prog;
 }

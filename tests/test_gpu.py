@@ -14,6 +14,12 @@ The checks:
 - GpuTriangleTest (the same driver, its tris and texdraw scenarios): triangles through the
   uber-shader (shaders.c) against the CPU renderer's, sample by sample, and a texture rewritten
   between two draws of one batch.
+- GpuBlendDepthTest (the same driver, its blend, depth and lfb scenarios): blending, the depth
+  test, the depth and alpha writes (the aux target read back), clipping and the write masks as
+  stacks of triangles against the CPU renderer's, and the LFB writes pixel for pixel, with the
+  destination read both ways the backend has (texture barrier, copy).
+- GpuLfbMovieTest (game data): the attract movie's raw LFB frame at 30 s, GPU 2x against CPU
+  2x, byte for byte above the coin line.
 - GpuFallbackTest (game data, the WINDOW=1 program of tests/test_window.py): a GPU renderer
   that cannot start (CARNEVIL_GPU_FORCE_FAIL=1) says so in one line and the run carries on with
   the accurate picture, writing the same trace as CARNEVIL_RENDER=accurate (design decision 6).
@@ -87,14 +93,15 @@ def build_gpu_driver():
     return exe
 
 
-def run_driver(test, scenario, scale):
-    """The driver's output lines as a dict (first word: the rest), or skip with no GL."""
+def run_driver(test, scenario, scale, env=None):
+    """The driver's output lines as a dict (first word: the rest), or skip with no GL. env:
+    variables added to the GL tests' environment."""
     exe = build_gpu_driver()
     try:
         res = subprocess.run([exe, scenario, str(scale)], capture_output=True, text=True,
-                             timeout=60, env=GL_ENV)
+                             timeout=120, env=dict(GL_ENV, **(env or {})))
     except subprocess.TimeoutExpired:
-        test.skipTest("no GL context: gpu_driver did not answer in 60 s")
+        test.skipTest("no GL context: gpu_driver did not answer in 120 s")
     if res.returncode == 3:
         test.skipTest(res.stdout.strip())
     test.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -308,6 +315,148 @@ class GpuTriangleTest(unittest.TestCase):
             self.assert_equivalent(lines[k], first)
         self.assertGreater(lines["tri1"]["interior"], 1000)
         self.assertGreater(int(out["stale"]), lines["tri1"]["interior"] // 2)
+
+
+def dst_reads():
+    """The destination-read modes to run a scenario under: the backend's default (the texture
+    barrier where the driver offers it) and the copy forced (CARNEVIL_GPU_DSTREAD=copy)."""
+    return (("default", {}), ("copy", {"CARNEVIL_GPU_DSTREAD": "copy"}))
+
+
+class GpuBlendDepthTest(unittest.TestCase):
+    """Blending, the depth test, the depth and alpha writes, clipping and the colour write mask
+    (runtime/ui/gpu/shaders.c's last stages, gpu.c's draw state) against the CPU ENHANCED
+    renderer, at scale 2, through gpu_driver's stacked scenarios: each cell is two or three
+    triangles drawn in order, compared sample by sample against the CPU frame with every
+    triangle's edges excluded and the cell's whole stack (the driver's replica of
+    pix_draw_hd on it) probed for discontinuities, the tolerance of GpuTriangleTest. Each runs
+    with the destination read both ways the backend has (dst_reads)."""
+
+    def run_stacked(self, scenario, min_interior):
+        outs = []
+        for name, env in dst_reads():
+            with self.subTest(dst_read=name):
+                out = run_driver(self, scenario, 2, env)
+                self.assertEqual(out["cpu"], "800 512 1")
+                self.assertEqual(out["gpu"], out["cpu"])
+                s = tri_stats(out["all"])
+                firsts = [ln for ln in out["stdout"].splitlines() if ln.startswith("first ")]
+                first = firsts[0] if firsts else ""
+                self.assertEqual(s["replica"], 0, "the driver's stack replica disagrees")
+                self.assertEqual(s["covbad"], 0, f"coverage differs: {first}")
+                self.assertEqual(s["bad"], 0, f"an interior sample differs by more than 2: {first}")
+                self.assertLessEqual(s["maxdiff"], 2)
+                self.assertGreater(s["interior"], min_interior)
+                self.assertLess(s["disc"], s["interior"] // 10)
+                self.assertGreater(s["exact"], s["interior"] * 9 // 10)
+                # the stored depth and alpha, read back from the aux target, against the stack's
+                r, cmp, disc, exact, worst = map(int, out["aux"].split())
+                self.assertEqual(r, 0, "the aux target could not be read back")
+                self.assertGreater(cmp, min_interior)
+                self.assertLess(disc, cmp // 100)
+                self.assertLessEqual(worst, 1, f"an aux value differs by more than 1: {first}")
+                self.assertGreaterEqual(exact, cmp * 99 // 100, f"aux values differ: {first}")
+                outs.append(out)
+        return outs
+
+    def test_gpu_blend_modes_match_cpu(self):
+        """Every alphaMode RGB factor pair, source and destination each of codes 0 to 7 and 15
+        (source saturate; destination colour before fog, with fog on so it differs), one a
+        cell, a Gouraud-alpha triangle blended over an opaque one and the background; random
+        alpha factors (one, zero, the codes the card ignores); alpha planes in a third of the
+        cells (the destination alpha read from the aux buffer, the blended alpha written to
+        it); and the census's blended words (alphaMode 0x40045119 and 0x00045119, its four
+        fbzMode words: W depth test, bias, clip, y flip) on textured triangles. Every pair's
+        cell has compared samples."""
+        for out in self.run_stacked("blend", 25000):
+            pairs, census, planes, fogdst = map(int, out["blendcover"].split())
+            self.assertEqual((pairs, census), (81, 9))
+            self.assertGreater(planes, 0)
+            self.assertGreater(fogdst, 0)
+            for k in range(90):
+                self.assertGreater(tri_stats(out[f"tri{k}"])["interior"], 30, f"cell {k}")
+
+    def test_gpu_depth_clip_masks_match_cpu(self):
+        """Stacks of a depth (or alpha-plane) writing triangle and one or two depth-tested
+        over it: every depth function, the depth value or zaColor as the source (fbzMode bit
+        20), Z, W and the Z pseudo-float (bit 21) depth, the depth bias, flat equal depths
+        (equal and not-equal tests), the aux write on and off, the colour write off (bit 9
+        clear: the triangle writes only depth, seen through the one after), clipping (bit 0,
+        a rectangle inside the cell), the y flip."""
+        for out in self.run_stacked("depth", 40000):
+            cover = list(map(int, out["depthcover"].split()))
+            names = ["func0", "func1", "func2", "func3", "func4", "func5", "func6", "func7",
+                     "z", "w", "zfloat", "bias", "zasrc", "coloroff", "clip", "equal",
+                     "planes", "auxoff"]
+            for name, n in zip(names, cover):
+                self.assertGreater(n, 0, f"no cell covers {name}")
+
+    def test_gpu_lfb_writes_exact(self):
+        """Raw LFB colour and depth writes (staged at 1x, drawn as a quad), pipeline LFB writes
+        depth-tested against them and blended (some alpha-tested, with alpha planes, fogged),
+        raw writes over those, a fastfill between and raw writes over it, and a raw run past a
+        row's end: at 2x and 4x, both destination reads, the GPU frame equals the CPU's
+        exactly (no arithmetic on raw pixels; the pipeline's is integer)."""
+        for scale in (2, 4):
+            for name, env in dst_reads():
+                with self.subTest(scale=scale, dst_read=name):
+                    out = run_driver(self, "lfb", scale, env)
+                    self.assertEqual(out["cpu"], f"{400 * scale} {256 * scale} 1")
+                    self.assertEqual(out["gpu"], out["cpu"])
+                    self.assertEqual(out["mismatch"], "0")
+
+
+MOVIE_FRAME = "01620.ppm"  # the 30 s attract snapshot (every 270th frame): the attract movie
+MOVIE_ROWS = 448  # its rows (at 2x) above the coin line, which triangles draw
+
+
+class GpuLfbMovieTest(unittest.TestCase):
+    @requires_file("carnevil.raw")
+    @requires_file("sound102.u95")
+    def test_gpu_lfb_movie_frame(self):
+        """The attract movie is raw LFB writes: in the 30 s attract frame (snapshot 01620),
+        drawn by the GPU backend at 2x and read back, the movie picture (every row above the
+        coin line) equals the CPU ENHANCED renderer's at 2x byte for byte (31 s --window
+        --unpaced runs on the platform's own video driver, the same frame number from each).
+        The coin line under it ("INSERT 2 COINS") is textured, blended triangles, whose
+        float32 iteration parts from the CPU's double at the few samples sitting exactly on a
+        bilinear weight step (Task 5's discontinuities): there fewer than 1% of the pixels may
+        differ. Skips with "no GL context" when the backend cannot start."""
+        exe = window_program()
+        raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        frames = {}
+        for mode in ("2x", "gpu2x"):
+            w = os.path.join(d, mode)
+            snap = os.path.join(w, "snap")
+            os.makedirs(snap)
+            try:
+                res = subprocess.run(
+                    [exe, "--disk", raw, "--sound-rom", rom, "--seconds", "31", "--quiet",
+                     "--window", "--unpaced", "--overlay", w + "/ov", "--nvram", w + "/nv"],
+                    capture_output=True, text=True, timeout=900,
+                    env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1", CARNEVIL_RENDER=mode,
+                             CARNEVIL_SNAP_DIR=snap))
+            except subprocess.TimeoutExpired:
+                self.skipTest(f"no GL context: the windowed {mode} run did not finish in 900 s")
+            self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+            if "GPU renderer unavailable" in res.stderr:
+                self.skipTest("no GL context: " + res.stderr.strip().splitlines()[-1])
+            path = os.path.join(snap, MOVIE_FRAME)
+            self.assertTrue(os.path.exists(path), f"{mode}: no {MOVIE_FRAME}")
+            with open(path, "rb") as f:
+                frames[mode] = f.read()
+        head = b"P6\n798 512\n255\n"
+        self.assertTrue(frames["2x"].startswith(head))
+        self.assertTrue(frames["gpu2x"].startswith(head))
+        cpu, gpu = frames["2x"][len(head):], frames["gpu2x"][len(head):]
+        cut = MOVIE_ROWS * 798 * 3
+        self.assertGreater(sum(1 for v in cpu[:cut:3] if v), MOVIE_ROWS * 798 // 2,
+                           "the movie picture is not on screen at 30 s")
+        self.assertEqual(gpu[:cut], cpu[:cut], "the movie's raw LFB pixels differ")
+        differ = sum(1 for i in range(cut, len(cpu), 3) if cpu[i:i + 3] != gpu[i:i + 3])
+        self.assertLess(differ, (512 - MOVIE_ROWS) * 798 // 100, "the coin line differs")
 
 
 class GpuLiveTraceTest(unittest.TestCase):

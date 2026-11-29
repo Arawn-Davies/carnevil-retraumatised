@@ -17,14 +17,16 @@
  *     function table (gl.h), and trial render targets at scale (the brief's three RGBA8 colour
  *     targets and the GL_R32F aux target), so an incomplete framebuffer is found here. 0, or -1
  *     with the reason in err. CARNEVIL_GPU_FORCE_FAIL=1 makes it fail (a test's stand-in for a
- *     host without GL).
+ *     host without GL). CARNEVIL_GPU_DSTREAD=copy makes a draw read its destination through a
+ *     copy even where the driver has a texture barrier (gpu.c; a test's way to cover both).
  *   gpu_replay: a batch's events in order. A VD_RESEED for the GPU (gpu 1, scale > 0) turns the
  *     backend on at that scale and seeds its targets from the reseed's copy of the card's memory
  *     and the texture cache (texcache.h) from its copy of the texture memory; any other
  *     VD_RESEED turns it off. While on: VD_FASTFILL is a scissored clear, VD_CLUT and VD_FRAME
  *     are kept, at each VD_FRAME the displayed buffer is read into a pixel buffer object, and
  *     VD_TEX_WRITE goes into the texture cache's copy, VD_TRIANGLE is drawn
- *     (gpu_draw_triangle); LFB writes (Task 6) are consumed and ignored.
+ *     (gpu_draw_triangle); a raw LFB write is staged and drawn before the next event that draws
+ *     or reads the targets, a pipeline LFB write is drawn through the pipeline (gpu.c).
  *   gpu_frame: the frame read at the VD_FRAME before the last one (one frame behind, so the
  *     read-back never waits on the GPU), through that frame's clut as 8-bit pens (the rule of
  *     voodoo_screen_hd), as 0x00RRGGBB, w by h (scale times the visible size each way). Returns
@@ -45,8 +47,9 @@ struct tmu_snapshot;
 int gpu_open(int scale, char *err, size_t errlen);
 void gpu_replay(const struct vdraw_batch *b);
 /* gpu_draw_triangle (render thread, from gpu_replay): one VD_TRIANGLE drawn into its colour
- * target through the Voodoo pixel pipeline as one shader (shaders.c), with blending, the depth
- * test and clipping off (Task 6). Nothing while the backend is off. */
+ * target and the aux target through the Voodoo pixel pipeline as one shader (shaders.c): the
+ * depth test, blending, clipping and the colour and aux write masks included. Nothing while the
+ * backend is off. */
 struct vdraw_tri;
 void gpu_draw_triangle(const struct vdraw_tri *t);
 int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h);
@@ -64,6 +67,10 @@ int gpu_texture_probe(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int 
  * out[1]), and that texture's own GL_TEXTURE_BASE_LEVEL and GL_TEXTURE_MAX_LEVEL (out[2],
  * out[3]); the shader's texelFetch is right only while the two agree. 0, or -1 (no texture). */
 int gpu_texture_levels(const struct tmu_snapshot *s, int out[4]);
+/* A test hook (render thread, after gpu_replay): the aux target read back, w by h samples (the
+ * target's whole size, row 0 first, as the colour read-back), each the 16-bit depth or alpha it
+ * holds. 0, or -1 when the backend is off or failed or the target is more than cap samples. */
+int gpu_aux_probe(uint16_t *out, int cap, int *w, int *h);
 /* A test hook (render thread): the texture cache's generation moved on by `writes`, as if that
  * many texture writes had landed outside every cached texture (texcache_age). */
 void gpu_texture_age(uint64_t writes);
