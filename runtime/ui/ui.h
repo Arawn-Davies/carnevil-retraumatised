@@ -41,6 +41,15 @@ void ui_quit_request(void (*fn)(void));
  * boundary (a real pause: enemies stop). 0 in a no-window build. */
 int ui_paused(void);
 
+/* ui_cheats: the cheats switched on in the options menu's CHEATS page, as UI_CHEAT_* bits. The
+ * UI thread is the only writer (an atomic); the machine thread reads it once per frame and applies
+ * them to guest RAM (carnevil.c, apply_cheats). CARNEVIL_CHEATS="health,ammo,reload" sets the
+ * starting value. 0 in a no-window build. */
+#define UI_CHEAT_HEALTH 0x1u /* health held at its maximum */
+#define UI_CHEAT_AMMO   0x2u /* the clip held full */
+#define UI_CHEAT_RELOAD 0x4u /* an empty clip refills at once */
+unsigned ui_cheats(void);
+
 /* The DCS sound board's output stage (audio.c with SDL2; window_none.c's no-ops without). Audio is
  * optional: every call fails soft, so a caller that cannot open a device runs silent.
  *

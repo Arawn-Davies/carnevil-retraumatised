@@ -75,6 +75,10 @@ static int fire_rate = 4;      /* FIRE RATE 1..10 -> ~4..10 shots/s; 4 = 6/s, a 
 static int xhair_style;        /* CROSSHAIR: 0 white, 1 green, 2 red, 3 off */
 static int pad_speed = 5;      /* PAD AIM SPEED 1..10 (5 = the original 0.011/tick) */
 static int menu_open, menu_sel;
+static int menu_page;          /* 0 = the options, 1 = the CHEATS page */
+/* The cheats (UI_CHEAT_* bits, ui.h): written here on the UI thread, read by the machine thread
+ * through ui_cheats() once per frame, so atomic. */
+static _Atomic unsigned cheats;
 static int fire_held;          /* fire is held (mouse left, R2 or Cross): crosshair shows firing */
 static int mouse_fire, pad_fire; /* the two sources of fire_held */
 
@@ -99,6 +103,28 @@ int ui_paused(void)
     return atomic_load_explicit(&paused, memory_order_acquire);
 }
 
+unsigned ui_cheats(void)
+{
+    return atomic_load_explicit(&cheats, memory_order_relaxed);
+}
+
+/* CARNEVIL_CHEATS="health,ammo,reload" (any of them, comma-separated): the cheats a session starts
+ * with. Read once, in ui_open, before the machine thread runs. */
+static void cheats_from_env(void)
+{
+    const char *s = getenv("CARNEVIL_CHEATS");
+    unsigned c = 0;
+    if (s) {
+        if (strstr(s, "health"))
+            c |= UI_CHEAT_HEALTH;
+        if (strstr(s, "ammo"))
+            c |= UI_CHEAT_AMMO;
+        if (strstr(s, "reload"))
+            c |= UI_CHEAT_RELOAD;
+    }
+    atomic_store_explicit(&cheats, c, memory_order_relaxed);
+}
+
 /* Grab/confine the mouse to the window and hide the OS cursor. The light gun needs the true
  * pointer position, so this is ABSOLUTE mode -- never SDL_SetRelativeMouseMode (that is mouselook).
  * Releasing (on pause) ungrabs and shows the cursor so the user can reach other apps. UI thread
@@ -120,6 +146,7 @@ int ui_open(int scale, int fullscreen, char *err, size_t errlen)
     Uint32 flags;
     /* carnevil.c owns the signals (its handlers end the run cleanly); the window's own quit is the
      * close button / Cmd-Q (SDL_QUIT). Escape is a pause toggle, not a quit. Nearest-neighbour. */
+    cheats_from_env();
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
@@ -379,8 +406,16 @@ static int text_w(const char *str, int s)
 }
 
 /* --- the Esc options menu ------------------------------------------------------------------ */
-enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_FULLSCREEN, MI_QUIT,
-       MI_COUNT };
+enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_CHEATS,
+       MI_FULLSCREEN, MI_QUIT, MI_COUNT };
+/* The CHEATS page: BACK returns to the options; each other item toggles one UI_CHEAT_* bit. */
+enum { CI_BACK, CI_HEALTH, CI_AMMO, CI_RELOAD, CI_COUNT };
+static const unsigned CHEAT_BIT[CI_COUNT] = {0, UI_CHEAT_HEALTH, UI_CHEAT_AMMO, UI_CHEAT_RELOAD};
+
+static int menu_count(void)
+{
+    return menu_page ? CI_COUNT : MI_COUNT;
+}
 static const char *const XHAIR_NAMES[4] = {"WHITE", "GREEN", "RED", "OFF"};
 
 static int is_fullscreen(void)
@@ -390,6 +425,15 @@ static int is_fullscreen(void)
 
 static void menu_item_text(int i, char *buf, size_t n)
 {
+    if (menu_page) {
+        static const char *const names[CI_COUNT] = {"", "MAX HEALTH", "INFINITE AMMO",
+                                                    "AUTO-RELOAD"};
+        if (i == CI_BACK)
+            snprintf(buf, n, "< BACK");
+        else
+            snprintf(buf, n, "%s: %s", names[i], (ui_cheats() & CHEAT_BIT[i]) ? "ON" : "OFF");
+        return;
+    }
     switch (i) {
     case MI_RESUME:     snprintf(buf, n, "RESUME"); break;
     case MI_FREEPLAY:   snprintf(buf, n, "FREE PLAY: %s", freeplay_on() ? "ON" : "OFF"); break;
@@ -397,6 +441,7 @@ static void menu_item_text(int i, char *buf, size_t n)
     case MI_RATE:       snprintf(buf, n, "FIRE RATE: < %d >", fire_rate); break;
     case MI_XHAIR:      snprintf(buf, n, "CROSSHAIR: < %s >", XHAIR_NAMES[xhair_style]); break;
     case MI_PADSPEED:   snprintf(buf, n, "PAD AIM SPEED: < %d >", pad_speed); break;
+    case MI_CHEATS:     snprintf(buf, n, "CHEATS >"); break;
     case MI_FULLSCREEN: snprintf(buf, n, "FULLSCREEN: %s", is_fullscreen() ? "ON" : "OFF"); break;
     default:            snprintf(buf, n, "QUIT"); break;
     }
@@ -414,7 +459,7 @@ static void draw_menu(void)
         s = 2;
     lh = 11 * s;
     pw = 30 * 6 * s;
-    ph = lh * (MI_COUNT + 5);
+    ph = lh * (MI_COUNT + 5); /* the options page is the taller; the CHEATS page uses the same box */
     px = (ow - pw) / 2;
     py = (oh - ph) / 2;
     SDL_SetRenderDrawBlendMode(w.ren, SDL_BLENDMODE_BLEND);
@@ -428,9 +473,12 @@ static void draw_menu(void)
     SDL_RenderDrawRect(w.ren, &panel);
     /* title */
     SDL_SetRenderDrawColor(w.ren, 255, 90, 40, 255);
-    draw_text(px + (pw - text_w("CARNEVIL", 2 * s)) / 2, py + lh / 2, 2 * s, "CARNEVIL");
+    {
+        const char *title = menu_page ? "CHEATS" : "CARNEVIL";
+        draw_text(px + (pw - text_w(title, 2 * s)) / 2, py + lh / 2, 2 * s, title);
+    }
     y = py + lh * 3;
-    for (i = 0; i < MI_COUNT; i++, y += lh) {
+    for (i = 0; i < menu_count(); i++, y += lh) {
         menu_item_text(i, buf, sizeof buf);
         if (i == menu_sel) {
             bar.x = px + s * 3; bar.y = y - s * 2; bar.w = pw - s * 6; bar.h = lh - s;
@@ -706,8 +754,23 @@ static void gun_sweep_step(void)
  * spans several frames). All on the UI thread; ioasic_live_clear_port1 publishes it atomically. */
 #define KB_COIN_TICKS 30  /* ~120 ms at the 4 ms loop delay */
 #define KB_START_TICKS 62 /* ~250 ms */
+/* The cabinet takes two coins per credit, so one press of '5' (or Share) queues COINS_PER_PRESS
+ * coin pulses -- a whole credit -- each followed by KB_COIN_GAP ticks released, so the game sees
+ * separate coin edges. Presses made while coins are still going in add to the queue instead of
+ * merging into the pulse already in progress. */
+#define COINS_PER_PRESS 2
+#define KB_COIN_GAP 30    /* ~120 ms released between queued coins */
+#define KB_COIN_QUEUE_MAX 40
 static uint16_t kb_clear;
 static unsigned kb_loop, kb_coin_until, kb_start_until;
+static unsigned kb_coins_pending, kb_coin_gap_until;
+
+static void kb_queue_credit(void)
+{
+    kb_coins_pending += COINS_PER_PRESS;
+    if (kb_coins_pending > KB_COIN_QUEUE_MAX)
+        kb_coins_pending = KB_COIN_QUEUE_MAX;
+}
 
 static void kb_pulse(uint16_t bit, unsigned *until, unsigned ticks)
 {
@@ -723,6 +786,13 @@ static void kb_tick(void)
     if (kb_coin_until && kb_loop >= kb_coin_until) {
         kb_clear &= (uint16_t)~KB_COIN1;
         kb_coin_until = 0;
+        kb_coin_gap_until = kb_loop + KB_COIN_GAP;
+    }
+    if (kb_coins_pending && !kb_coin_until && kb_loop >= kb_coin_gap_until &&
+        !atomic_load_explicit(&paused, memory_order_relaxed)) {
+        kb_coins_pending--;
+        kb_clear |= KB_COIN1; /* published by the kb_clear != before check below */
+        kb_coin_until = kb_loop + KB_COIN_TICKS;
     }
     if (kb_start_until && kb_loop >= kb_start_until) {
         kb_clear &= (uint16_t)~KB_START1;
@@ -738,7 +808,7 @@ static void kb_tick(void)
     {
         static unsigned fp_next;
         if (freeplay_on() && !atomic_load_explicit(&paused, memory_order_relaxed) &&
-            !kb_coin_until && kb_loop >= fp_next) {
+            !kb_coin_until && !kb_coins_pending && kb_loop >= fp_next) {
             kb_pulse(KB_COIN1, &kb_coin_until, KB_COIN_TICKS);
             fp_next = kb_loop + 500; /* ~2 s at the ~4 ms loop */
         }
@@ -877,6 +947,7 @@ static int menu_set_open(int open)
     gun_reload = 0;
     fire_step(); /* sends trigger 0 if it was on */
     menu_open = open;
+    menu_page = 0;
     if (open) {
         menu_sel = MI_RESUME;
         if (!p)
@@ -891,6 +962,11 @@ static int menu_set_open(int open)
 static void menu_change(int dir)
 {
     int fwd = dir >= 0;
+    if (menu_page) {
+        if (menu_sel != CI_BACK)
+            atomic_fetch_xor_explicit(&cheats, CHEAT_BIT[menu_sel], memory_order_relaxed);
+        return;
+    }
     switch (menu_sel) {
     case MI_FREEPLAY: free_play = !freeplay_on(); break;
     case MI_AUTOFIRE: autofire = !autofire_on(); break;
@@ -940,16 +1016,33 @@ static int menu_input(const SDL_Event *e)
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  ch = -1; break;
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: ch = 1;  break;
         case SDL_CONTROLLER_BUTTON_A:          act = 1; break;
-        case SDL_CONTROLLER_BUTTON_B:          menu_set_open(0); return 0;
+        case SDL_CONTROLLER_BUTTON_B: /* Circle: back out of the CHEATS page, else close */
+            if (menu_page) {
+                menu_page = 0;
+                menu_sel = MI_CHEATS;
+            } else {
+                menu_set_open(0);
+            }
+            return 0;
         default: break;
         }
     }
     if (mv)
-        menu_sel = (menu_sel + mv + MI_COUNT) % MI_COUNT;
-    if (ch && menu_sel != MI_RESUME && menu_sel != MI_QUIT)
+        menu_sel = (menu_sel + mv + menu_count()) % menu_count();
+    if (menu_page) {
+        if ((ch || act) && menu_sel != CI_BACK)
+            menu_change(ch);
+        else if (act) { /* BACK */
+            menu_page = 0;
+            menu_sel = MI_CHEATS;
+        }
+    } else if (ch && menu_sel != MI_RESUME && menu_sel != MI_QUIT && menu_sel != MI_CHEATS) {
         menu_change(ch);
-    if (act) {
-        if (menu_sel == MI_RESUME)
+    } else if (act) {
+        if (menu_sel == MI_CHEATS) {
+            menu_page = 1;
+            menu_sel = CI_HEALTH;
+        } else if (menu_sel == MI_RESUME)
             menu_set_open(0);
         else if (menu_sel == MI_QUIT)
             return 1;
@@ -1012,7 +1105,7 @@ int ui_loop(void)
                 /* while paused the pointer is the OS cursor; swallow game input until resume */
             } else if (e.type == SDL_KEYDOWN && e.key.repeat == 0 &&
                      (e.key.keysym.sym == SDLK_5 || e.key.keysym.sym == SDLK_KP_5)) {
-                kb_pulse(KB_COIN1, &kb_coin_until, KB_COIN_TICKS); /* insert coin */
+                kb_queue_credit(); /* insert a credit: two coins */
                 if (getenv("CARNEVIL_KB_TEST"))
                     fprintf(stderr, "carnevil: KB coin: key 0x%X -> PORT1 COIN1 0x%04X\n",
                             (unsigned)e.key.keysym.sym, (unsigned)KB_COIN1);
@@ -1025,7 +1118,7 @@ int ui_loop(void)
                             (unsigned)e.key.keysym.sym, (unsigned)KB_START1);
             } else if (e.type == SDL_CONTROLLERBUTTONDOWN &&
                        e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) {
-                kb_pulse(KB_COIN1, &kb_coin_until, KB_COIN_TICKS); /* Share = insert coin */
+                kb_queue_credit(); /* Share = insert a credit */
             } else if (e.type == SDL_CONTROLLERBUTTONDOWN &&
                        e.cbutton.button == SDL_CONTROLLER_BUTTON_START) {
                 kb_pulse(KB_START1, &kb_start_until, KB_START_TICKS); /* Options = 1-player Start */

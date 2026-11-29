@@ -41,6 +41,11 @@ int ui_paused(void)
     return 0; /* no window, so never paused */
 }
 
+unsigned ui_cheats(void)
+{
+    return 0; /* no window, so no options menu and no cheats */
+}
+
 /* audio is optional: without SDL there is no device, so the caller runs silent */
 int audio_open(int rate, int channels, char *err, size_t errlen)
 {
