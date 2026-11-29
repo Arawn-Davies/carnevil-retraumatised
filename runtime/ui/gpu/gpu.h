@@ -23,8 +23,8 @@
  *     and the texture cache (texcache.h) from its copy of the texture memory; any other
  *     VD_RESEED turns it off. While on: VD_FASTFILL is a scissored clear, VD_CLUT and VD_FRAME
  *     are kept, at each VD_FRAME the displayed buffer is read into a pixel buffer object, and
- *     VD_TEX_WRITE goes into the texture cache's copy; the event kinds not yet drawn
- *     (triangles, LFB writes; Tasks 5 and 6) are consumed and ignored.
+ *     VD_TEX_WRITE goes into the texture cache's copy, VD_TRIANGLE is drawn
+ *     (gpu_draw_triangle); LFB writes (Task 6) are consumed and ignored.
  *   gpu_frame: the frame read at the VD_FRAME before the last one (one frame behind, so the
  *     read-back never waits on the GPU), through that frame's clut as 8-bit pens (the rule of
  *     voodoo_screen_hd), as 0x00RRGGBB, w by h (scale times the visible size each way). Returns
@@ -44,6 +44,11 @@ struct tmu_snapshot;
 
 int gpu_open(int scale, char *err, size_t errlen);
 void gpu_replay(const struct vdraw_batch *b);
+/* gpu_draw_triangle (render thread, from gpu_replay): one VD_TRIANGLE drawn into its colour
+ * target through the Voodoo pixel pipeline as one shader (shaders.c), with blending, the depth
+ * test and clipping off (Task 6). Nothing while the backend is off. */
+struct vdraw_tri;
+void gpu_draw_triangle(const struct vdraw_tri *t);
 int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h);
 void gpu_close(void);
 

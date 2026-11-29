@@ -1,0 +1,404 @@
+/* shaders.c: the GPU backend's uber-shader (shaders.h): the Voodoo's pixel pipeline for one
+ * triangle sample, as GLSL, transcribed from the CPU ENHANCED renderer's (voodoo_hd.c's
+ * hd_triangle, voodoo_pix.c's draw, voodoo_tmu.c's texel), and the build of the program.
+ *
+ * One program draws every mode: the stages branch on uniforms set from the event's mode words.
+ * The fragment shader runs voodoo_pix.c's draw in its order, as far as fog:
+ *   1. stipple, the pattern form only (the shadow renderers never move the rotating one);
+ *   2. the depth value (compute_wfloat, compute_depthval) into gl_FragDepth as depthval / 65535;
+ *   3. combine_color: every fbzColorPath and alphaMode combine field, chroma key, alpha mask;
+ *   4. the alpha test;
+ *   5. fog (apply_fogging): the table (a 65 x 1 GL_RG8 texture, entry e = {blend, delta}; 65
+ *      because the W pseudo-float reaches 0x10000), iterated alpha, Z and W, constant, add and
+ *      mult.
+ * The texel is voodoo_tmu.c's texel (texel_setup's perspective divide and LOD, point or
+ * bilinear fetch with clamp and wrap, combine_texture) on the cache's decoded levels
+ * (texcache.h), fetched texel by texel with texelFetch so the card's own addressing, its 4-bit
+ * bilinear weights and its rounding are reproduced exactly. The LOD dither is not applied (a
+ * display-only renderer, as the brief rules); the base LOD is the scale's (tmu_iter_start_hd).
+ * Integer arithmetic throughout, as the card's: only the iterated values are floats (their
+ * floor is the card's integer), and the S/T/W divide, which the CPU renderer does in double.
+ *
+ * Blending, the depth test, clipping and the writes' masks beyond the colour one are Task 6's;
+ * this program writes the combined, fogged colour.
+ */
+#include "shaders.h"
+
+#include <stdio.h>
+
+static const char VS[] =
+    "layout(location = 0) in vec2 a_pos;\n"
+    "layout(location = 1) in vec4 a_col;\n"
+    "layout(location = 2) in vec2 a_zw;\n"
+    "layout(location = 3) in vec3 a_stw;\n"
+    "uniform vec2 u_size;\n"
+    "noperspective out vec4 v_col;\n"
+    "noperspective out vec2 v_zw;\n"
+    "noperspective out vec3 v_stw;\n"
+    "void main() {\n"
+    "    v_col = a_col;\n"
+    "    v_zw = a_zw;\n"
+    "    v_stw = a_stw;\n"
+    "    gl_Position = vec4(a_pos / u_size * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char FS[] =
+    "noperspective in vec4 v_col;\n"
+    "noperspective in vec2 v_zw;\n"
+    "noperspective in vec3 v_stw;\n"
+    "out vec4 o_color;\n"
+    "uniform int u_scale;\n"
+    "uniform uint u_fbz, u_cp, u_alpha, u_fog, u_zacolor, u_color0, u_color1, u_chromakey;\n"
+    "uniform uint u_fogcolor, u_stipple;\n"
+    "uniform int u_textured, u_texon, u_sendcfg;\n"
+    "uniform uint u_texmode;\n"
+    "uniform int u_lodbase, u_lodmin, u_lodmax, u_lodbias;\n"
+    "uniform uint u_lodmask;\n"
+    "uniform int u_wmask, u_hmask, u_detailmax, u_detailbias, u_detailscale;\n"
+    "uniform int u_level0, u_level1;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform sampler2D u_fogtab;\n"
+    /* MAME's s_log2_table (voodoo_tmu.c's LOG2_TABLE): log2's fraction, 0.8, top 7 bits */
+    "const int LOG2[128] = int[128](\n"
+    "    0, 2, 5, 8, 11, 14, 16, 19, 22, 25, 27, 30, 33, 35, 38, 40,\n"
+    "    43, 46, 48, 51, 53, 56, 58, 61, 63, 65, 68, 70, 73, 75, 77, 80,\n"
+    "    82, 84, 87, 89, 91, 93, 96, 98, 100, 102, 104, 106, 109, 111, 113, 115,\n"
+    "    117, 119, 121, 123, 125, 127, 129, 132, 134, 136, 138, 140, 141, 143, 145, 147,\n"
+    "    149, 151, 153, 155, 157, 159, 161, 162, 164, 166, 168, 170, 172, 173, 175, 177,\n"
+    "    179, 181, 182, 184, 186, 188, 189, 191, 193, 194, 196, 198, 200, 201, 203, 205,\n"
+    "    206, 208, 209, 211, 213, 214, 216, 218, 219, 221, 222, 224, 225, 227, 229, 230,\n"
+    "    232, 233, 235, 236, 238, 239, 241, 242, 244, 245, 247, 248, 250, 251, 253, 254);\n"
+    "int fld(uint v, int lo, int n) { return int((v >> uint(lo)) & ((1u << uint(n)) - 1u)); }\n"
+    "bool bit(uint v, int b) { return ((v >> uint(b)) & 1u) != 0u; }\n"
+    /* a mode word's 0xAARRGGBB as (r, g, b, a) */
+    "ivec4 argb(uint c) {\n"
+    "    return ivec4(int((c >> 16) & 0xFFu), int((c >> 8) & 0xFFu), int(c & 0xFFu),\n"
+    "                 int(c >> 24));\n"
+    "}\n"
+    "int sext16(uint v) { int r = int(v & 0xFFFFu); return r >= 0x8000 ? r - 0x10000 : r; }\n"
+    /* clamped_argb of one iterated component, v its raw 12.12 value / 4096: the 12-bit integer
+     * (raw >> 12 & 0xFFF, voodoo_fb.c's iter_clamp after the event's << 8), clamped under
+     * fbzColorPath bit 28, else pseudo-clamped */
+    "int iter_clamp(float v) {\n"
+    "    int u = int(floor(clamp(v, -524288.0, 524287.0))) & 0xFFF;\n"
+    "    if (bit(u_cp, 28)) return u > 255 ? 255 : u;\n"
+    "    if (u == 0xFFF) return 0;\n"
+    "    if (u == 0x100) return 0xFF;\n"
+    "    return u & 0xFF;\n"
+    "}\n"
+    /* clamped_z on iterz >> 12 (z12) */
+    "int clamped_z(int z12) {\n"
+    "    if (bit(u_cp, 28)) return clamp(z12, 0, 0xFFFF);\n"
+    "    int r = z12 & 0xFFFFF;\n"
+    "    if (r == 0xFFFFF) return 0;\n"
+    "    if (r == 0x10000) return 0xFFFF;\n"
+    "    return r & 0xFFFF;\n"
+    "}\n"
+    /* clamped_w on the colour path's W (16.32 / 2^32): its integer part is iterw >> 48 */
+    "int clamped_w(float wf) {\n"
+    "    int w = int(floor(clamp(wf, -32768.0, 32767.0)));\n"
+    "    if (bit(u_cp, 28)) return clamp(w, 0, 0xFF);\n"
+    "    int r = w & 0xFFFF;\n"
+    "    if (r == 0xFFFF) return 0;\n"
+    "    if (r == 0x100) return 0xFF;\n"
+    "    return r & 0xFF;\n"
+    "}\n"
+    /* compute_wfloat on iterw = W << 16: W in [2^-(1+exp), 2^-exp) gives exp (clz64 - 16), and
+     * the 13 bits below the leading one of iterw >> (35 - exp) are the float's top 12 fraction
+     * bits under the implicit one */
+    "int wfloat(float wf) {\n"
+    "    if (wf < 0.0 || wf >= 1.0) return 0;\n"
+    "    if (wf == 0.0) return 0xFFFF;\n"
+    "    uint b = floatBitsToUint(wf);\n"
+    "    int e = -1 - (int((b >> 23) & 0xFFu) - 127);\n"
+    "    if (e >= 16) return 0xFFFF;\n"
+    "    int mant = int(0x1000u | ((b >> 11) & 0xFFFu));\n"
+    "    return ((e << 12) | (mant ^ 0x1FFF)) + 1;\n"
+    "}\n"
+    "int clz32(uint v) {\n"
+    "    for (int i = 31; i >= 0; i--)\n"
+    "        if (((v >> uint(i)) & 1u) != 0u) return 31 - i;\n"
+    "    return 32;\n"
+    "}\n"
+    /* compute_depthval: Z, or the W pseudo-float, or (fbzMode bit 21) the Z pseudo-float of the
+     * raw 20.12 Z, with the depth bias of bit 16 (not on the Z pseudo-float, as the card) */
+    "int depthval(int wfl, int z12, float zf) {\n"
+    "    int r;\n"
+    "    if (bit(u_fbz, 3)) {\n"
+    "        if (!bit(u_fbz, 21)) r = wfl;\n"
+    "        else {\n"
+    "            int iz = int(clamp(floor(zf * 4096.0), -2147483648.0, 2147483520.0));\n"
+    "            if ((iz & int(0xF0000000u)) != 0) r = 0;\n"
+    "            else if ((iz & 0x0FFFF000) == 0) r = 0xFFFF;\n"
+    "            else {\n"
+    "                int e = clz32(uint(iz)) - 4;\n"
+    "                return ((e << 12) | ((iz >> (15 - e)) ^ 0x1FFF)) + 1;\n"
+    "            }\n"
+    "        }\n"
+    "    } else {\n"
+    "        r = clamped_z(z12);\n"
+    "    }\n"
+    "    if (bit(u_fbz, 16)) r = clamp(r + sext16(u_zacolor), 0, 0xFFFF);\n"
+    "    return r;\n"
+    "}\n"
+    /* fast_log2 (24.8) of the TMU's W: the exponent and the top 7 fraction bits */
+    "int fast_log2(float x) {\n"
+    "    if (x < 0.0) return 0;\n"
+    "    if (x == 0.0) return -1055 * 256;\n"
+    "    uint b = floatBitsToUint(x);\n"
+    "    return (int((b >> 23) & 0xFFu) - 127) * 256 + LOG2[int((b >> 16) & 0x7Fu)];\n"
+    "}\n"
+    /* a double to s32 as x86-64 MAME converts it: truncation, INT_MIN out of range */
+    "int to_s32(float v) {\n"
+    "    if (!(v > -2147483648.0 && v < 2147483648.0)) return int(0x80000000u);\n"
+    "    return int(v);\n"
+    "}\n"
+    "ivec4 fetch(int s, int t, int ilod) {\n"
+    "    if (u_texon == 0) return ivec4(0);\n"
+    "    return ivec4(round(texelFetch(u_tex, ivec2(s, t), ilod - u_level0) * 255.0));\n"
+    "}\n"
+    /* bilinear_filter_rgbaint (MAME's x86-64 path): X full precision, one rounding in Y */
+    "ivec4 bilinear(ivec4 c00, ivec4 c01, ivec4 c10, ivec4 c11, int u, int v) {\n"
+    "    ivec4 a = c01 * u + c00 * (256 - u);\n"
+    "    ivec4 b = c11 * u + c10 * (256 - u);\n"
+    "    return (((b >> 1) * v + (a >> 1) * (256 - v)) >> 15) & 0xFF;\n"
+    "}\n"
+    "int detail_factor(int lod) {\n"
+    "    if (u_detailbias <= lod) return 0;\n"
+    "    int v = ((u_detailbias - lod) << u_detailscale) >> 8;\n"
+    "    return v > u_detailmax ? u_detailmax : v;\n"
+    "}\n"
+    /* combine_texture with c_other zero (one TMU) */
+    "ivec4 combine_texture(ivec4 lc, int lod) {\n"
+    "    uint m = u_texmode;\n"
+    "    ivec4 bl = ivec4(0), bf, ad;\n"
+    "    if (bit(m, 13)) bl.rgb -= lc.rgb;\n"
+    "    if (bit(m, 22)) bl.a -= lc.a;\n"
+    "    int rs = fld(m, 14, 3), as = fld(m, 23, 3), ra = fld(m, 18, 2);\n"
+    "    bf.rgb = rs == 1 ? lc.rgb : rs == 3 ? ivec3(lc.a) : rs == 4 ? ivec3(detail_factor(lod))\n"
+    "           : rs == 5 ? ivec3(lod & 0xFF) : ivec3(0);\n"
+    "    bf.a = (as == 1 || as == 3) ? lc.a : as == 4 ? detail_factor(lod)\n"
+    "         : as == 5 ? (lod & 0xFF) : 0;\n"
+    "    if (!bit(m, 17)) bf.rgb ^= ivec3(0xFF);\n"
+    "    if (!bit(m, 26)) bf.a ^= 0xFF;\n"
+    "    bf += 1;\n"
+    "    ad.rgb = ra == 1 ? lc.rgb : ra == 2 ? ivec3(lc.a) : ivec3(0);\n"
+    "    ad.a = fld(m, 27, 2) != 0 ? lc.a : 0;\n"
+    "    bl = clamp(((bl * bf) >> 8) + ad, 0, 255);\n"
+    "    if (bit(m, 20)) bl.rgb ^= ivec3(0xFF);\n"
+    "    if (bit(m, 29)) bl.a ^= 0xFF;\n"
+    "    return bl;\n"
+    "}\n"
+    /* the TMU's texel (voodoo_tmu.c's texel, texel_setup without the LOD dither) */
+    "ivec4 texel() {\n"
+    "    if (u_sendcfg != 0) return ivec4(0, 0, 0x11, 0);\n"
+    "    uint m = u_texmode;\n"
+    "    float ts = v_stw.x, tt = v_stw.y, tw = v_stw.z;\n"
+    "    int s, t, lod = u_lodbase;\n"
+    "    if (bit(m, 0)) {\n"
+    "        float recip = 256.0 / tw;\n"
+    "        s = to_s32(ts * recip);\n"
+    "        t = to_s32(tt * recip);\n"
+    "        lod -= fast_log2(tw);\n"
+    "    } else {\n"
+    "        s = to_s32(ts * 256.0);\n"
+    "        t = to_s32(tt * 256.0);\n"
+    "    }\n"
+    "    if (bit(m, 3) && tw < 0.0) { s = 0; t = 0; }\n"
+    "    lod += u_lodbias;\n"
+    "    lod = lod < u_lodmin ? u_lodmin : lod > u_lodmax ? u_lodmax : lod;\n"
+    "    int ilod = lod >> 8;\n"
+    "    ilod += int((~u_lodmask >> uint(ilod)) & 1u);\n"
+    "    bool point = (lod == u_lodmin && !bit(m, 2)) || (lod != u_lodmin && !bit(m, 1));\n"
+    /* the cached levels are the card's LOD range; a level past it (an lodmax field past 8) the
+     * card's own model does not define */
+    "    ilod = clamp(ilod, u_level0, u_level1);\n"
+    "    int smax = u_wmask >> ilod, tmax = u_hmask >> ilod;\n"
+    "    ivec4 raw;\n"
+    "    if (point) {\n"
+    "        s >>= ilod + 8;\n"
+    "        t >>= ilod + 8;\n"
+    "        if (bit(m, 6)) s = clamp(s, 0, smax);\n"
+    "        if (bit(m, 7)) t = clamp(t, 0, tmax);\n"
+    "        raw = fetch(s & smax, t & tmax, ilod);\n"
+    "    } else {\n"
+    "        s >>= ilod;\n"
+    "        t >>= ilod;\n"
+    "        s -= 0x80;\n"
+    "        t -= 0x80;\n"
+    "        int sf = s & 0xF0, tf = t & 0xF0;\n"
+    "        s >>= 8;\n"
+    "        t >>= 8;\n"
+    "        int s1 = s + 1, t1 = t + 1;\n"
+    "        if (bit(m, 6)) {\n"
+    "            if (s < 0) { s = 0; s1 = 0; }\n"
+    "            else if (s >= smax) { s = smax; s1 = smax; }\n"
+    "        }\n"
+    "        s &= smax;\n"
+    "        s1 &= smax;\n"
+    "        if (bit(m, 7)) {\n"
+    "            if (t < 0) { t = 0; t1 = 0; }\n"
+    "            else if (t >= tmax) { t = tmax; t1 = tmax; }\n"
+    "        }\n"
+    "        t &= tmax;\n"
+    "        t1 &= tmax;\n"
+    "        raw = bilinear(fetch(s, t, ilod), fetch(s1, t, ilod), fetch(s, t1, ilod),\n"
+    "                       fetch(s1, t1, ilod), sf, tf);\n"
+    "    }\n"
+    "    return combine_texture(raw, lod);\n"
+    "}\n"
+    /* combine_color: false where chroma key or the alpha mask discards the pixel */
+    "bool combine_color(ivec4 iter, ivec4 tx, int z12, float wf, out ivec4 outc) {\n"
+    "    uint cp = u_cp;\n"
+    "    ivec4 c0 = argb(u_color0), c1 = argb(u_color1), co, cl, bl, f, ad;\n"
+    "    int rs = fld(cp, 0, 2), as = fld(cp, 2, 2), ls = fld(cp, 5, 2);\n"
+    "    int ms = fld(cp, 10, 3), ams = fld(cp, 19, 3), adds = fld(cp, 14, 2);\n"
+    "    outc = ivec4(0);\n"
+    "    co = rs == 0 ? iter : rs == 1 ? tx : rs == 2 ? c1 : ivec4(0);\n"
+    "    if (bit(u_fbz, 1) && co.rgb == argb(u_chromakey).rgb) return false;\n"
+    "    co.a = as == 0 ? iter.a : as == 1 ? tx.a : as == 2 ? c1.a : 0;\n"
+    "    if (bit(u_fbz, 13) && (co.a & 1) == 0) return false;\n"
+    "    if (!bit(cp, 7)) cl = bit(cp, 4) ? c0 : iter;\n"
+    "    else cl = (tx.a & 0x80) != 0 ? c0 : iter;\n"
+    "    cl.a = ls == 1 ? c0.a : ls == 2 ? (clamped_z(z12) >> 8) : ls == 3 ? clamped_w(wf)\n"
+    "         : iter.a;\n"
+    "    bl = bit(cp, 8) ? ivec4(0) : co;\n"
+    "    bl.a = bit(cp, 17) ? 0 : co.a;\n"
+    "    if (bit(cp, 9) || bit(cp, 18)) {\n"
+    "        ivec4 sub = bit(cp, 9) ? cl : ivec4(0);\n"
+    "        sub.a = bit(cp, 18) ? cl.a : 0;\n"
+    "        bl -= sub;\n"
+    "    }\n"
+    "    f = ms == 1 ? cl : ms == 2 ? ivec4(co.a) : ms == 3 ? ivec4(cl.a) : ms == 4 ? ivec4(tx.a)\n"
+    "      : ms == 5 ? tx : ivec4(0);\n"
+    "    f.a = (ams == 1 || ams == 3) ? cl.a : ams == 2 ? co.a : ams == 4 ? tx.a : 0;\n"
+    "    if (!bit(cp, 13)) f.rgb ^= ivec3(0xFF);\n"
+    "    if (!bit(cp, 22)) f.a ^= 0xFF;\n"
+    "    ad = adds == 1 ? cl : adds == 2 ? ivec4(cl.a) : ivec4(0);\n"
+    "    ad.a = fld(cp, 23, 2) != 0 ? cl.a : 0;\n"
+    "    f += 1;\n"
+    "    bl = clamp(((bl * f) >> 8) + ad, 0, 255);\n"
+    "    if (bit(cp, 25)) bl.a ^= 0xFF;\n"
+    "    if (bit(cp, 16)) bl.rgb ^= ivec3(0xFF);\n"
+    "    outc = bl;\n"
+    "    return true;\n"
+    "}\n"
+    "bool alpha_test(int a, int ref) {\n"
+    "    int fn = fld(u_alpha, 1, 3);\n"
+    "    return fn == 1 ? a < ref : fn == 2 ? a == ref : fn == 3 ? a <= ref : fn == 4 ? a > ref\n"
+    "         : fn == 5 ? a != ref : fn == 6 ? a >= ref : fn == 7;\n"
+    "}\n"
+    /* apply_fogging (the Voodoo 1's: no fog dither, no zones) */
+    "ivec4 apply_fog(ivec4 color, int wfl, int z12, float wf, int itera) {\n"
+    "    uint fog = u_fog;\n"
+    "    ivec4 fc = argb(u_fogcolor);\n"
+    "    if (bit(fog, 5)) {\n"
+    "        if (!bit(fog, 2)) fc = clamp(fc + color, 0, 255);\n"
+    "    } else {\n"
+    "        int fogblend;\n"
+    "        if (bit(fog, 1)) fc = ivec4(0);\n"
+    "        if (!bit(fog, 2)) fc -= color;\n"
+    "        int za = fld(fog, 3, 2);\n"
+    "        if (za == 0) {\n"
+    "            int d = wfl;\n"
+    "            if (bit(u_fbz, 16)) d = clamp(d + sext16(u_zacolor), 0, 0xFFFF);\n"
+    "            ivec2 e = ivec2(round(texelFetch(u_fogtab, ivec2(d >> 10, 0), 0).rg * 255.0));\n"
+    "            fogblend = e.x + ((e.y * ((d >> 2) & 0xFF)) >> 10);\n"
+    "        } else if (za == 1) {\n"
+    "            fogblend = itera;\n"
+    "        } else if (za == 2) {\n"
+    "            fogblend = clamped_z(z12) >> 8;\n"
+    "        } else {\n"
+    "            fogblend = clamped_w(wf);\n"
+    "        }\n"
+    "        fogblend++;\n"
+    "        fc = clamp((fc * fogblend) >> 8, 0, 255);\n"
+    "        if (!bit(fog, 2)) fc = clamp(fc + color, 0, 255);\n"
+    "    }\n"
+    "    fc.a = color.a;\n"
+    "    return fc;\n"
+    "}\n"
+    "void main() {\n"
+    "    int x = int(gl_FragCoord.x) / u_scale, row = int(gl_FragCoord.y) / u_scale;\n"
+    "    if (bit(u_fbz, 2) && bit(u_fbz, 12)) {\n"
+    "        int i = ((row & 3) << 3) | (~x & 7);\n"
+    "        if (((u_stipple >> uint(i)) & 1u) == 0u) discard;\n"
+    "    }\n"
+    "    ivec4 iter = ivec4(iter_clamp(v_col.r), iter_clamp(v_col.g), iter_clamp(v_col.b),\n"
+    "                       iter_clamp(v_col.a));\n"
+    "    int z12 = int(floor(clamp(v_zw.x, -524288.0, 524287.0)));\n"
+    "    float wf = v_zw.y;\n"
+    "    int wfl = wfloat(wf);\n"
+    "    gl_FragDepth = float(depthval(wfl, z12, v_zw.x)) / 65535.0;\n"
+    "    ivec4 tx = u_textured != 0 ? texel() : ivec4(0);\n"
+    "    ivec4 color;\n"
+    "    if (!combine_color(iter, tx, z12, wf, color)) discard;\n"
+    "    if (bit(u_alpha, 0) && !alpha_test(color.a, fld(u_alpha, 24, 8))) discard;\n"
+    "    if (bit(u_fog, 0)) color = apply_fog(color, wfl, z12, wf, iter.a);\n"
+    "    o_color = vec4(vec3(color.rgb) / 255.0, 0.0);\n"
+    "}\n";
+
+static const char *const NAMES[U_COUNT] = {
+    "u_size",      "u_scale",      "u_fbz",       "u_cp",         "u_alpha",    "u_fog",
+    "u_zacolor",   "u_color0",     "u_color1",    "u_chromakey",  "u_fogcolor", "u_stipple",
+    "u_textured",  "u_texon",      "u_sendcfg",   "u_texmode",    "u_lodbase",  "u_lodmin",
+    "u_lodmax",    "u_lodbias",    "u_lodmask",   "u_wmask",      "u_hmask",    "u_detailmax",
+    "u_detailbias", "u_detailscale", "u_level0",  "u_level1",     "u_tex",      "u_fogtab",
+};
+
+static GLuint compile(GLenum kind, const char *glsl, const char *body, char *err, size_t errlen)
+{
+    const GLchar *src[3] = {glsl, "\n", body};
+    GLuint sh = gl.CreateShader(kind);
+    GLint ok = 0;
+    char log[512] = "";
+    if (!sh) {
+        snprintf(err, errlen, "cannot create a shader");
+        return 0;
+    }
+    gl.ShaderSource(sh, 3, src, NULL);
+    gl.CompileShader(sh);
+    gl.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        gl.GetShaderInfoLog(sh, (GLsizei)sizeof log, NULL, log);
+        snprintf(err, errlen, "the %s shader does not compile: %s",
+                 kind == GL_VERTEX_SHADER ? "vertex" : "fragment", log);
+        gl.DeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+GLuint shaders_build(const char *glsl, GLint loc[U_COUNT], char *err, size_t errlen)
+{
+    GLuint vs, fs, prog;
+    GLint ok = 0;
+    char log[512] = "";
+    vs = compile(GL_VERTEX_SHADER, glsl, VS, err, errlen);
+    if (!vs)
+        return 0;
+    fs = compile(GL_FRAGMENT_SHADER, glsl, FS, err, errlen);
+    if (!fs) {
+        gl.DeleteShader(vs);
+        return 0;
+    }
+    prog = gl.CreateProgram();
+    gl.AttachShader(prog, vs);
+    gl.AttachShader(prog, fs);
+    gl.LinkProgram(prog);
+    gl.DeleteShader(vs); /* freed with the program */
+    gl.DeleteShader(fs);
+    gl.GetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        gl.GetProgramInfoLog(prog, (GLsizei)sizeof log, NULL, log);
+        snprintf(err, errlen, "the shader program does not link: %s", log);
+        gl.DeleteProgram(prog);
+        return 0;
+    }
+    for (int i = 0; i < U_COUNT; i++)
+        loc[i] = gl.GetUniformLocation(prog, NAMES[i]);
+    gl.UseProgram(prog);
+    gl.Uniform1i(loc[U_TEX], 0);
+    gl.Uniform1i(loc[U_FOGTAB], 1);
+    return prog;
+}

@@ -4,7 +4,7 @@
  * The types and constants come from SDL's own copy of the GL headers (SDL_opengl.h, with
  * SDL_opengl_glext.h); no GL function is called by its name, only through `gl`, so the program
  * links against no GL library symbol and a host whose driver lacks an entry point is told so
- * by gl_load, not by the dynamic linker. This header, like every SDL and GL header, is included
+ * by gl_load, not by the dynamic linker. The shader entry points serve shaders.c's program. This header, like every SDL and GL header, is included
  * only under runtime/ui/ (tests/test_window.py, test_no_sdl_outside_ui).
  *
  * The context (gl_create, main thread): a hidden SDL window with an OpenGL context, GL 3.3
@@ -63,7 +63,34 @@
     X(void, BufferData, (GLenum target, GLsizeiptr size, const void *data, GLenum usage))     \
     X(void *, MapBufferRange, (GLenum target, GLintptr offset, GLsizeiptr length,             \
                                GLbitfield access))                                            \
-    X(GLboolean, UnmapBuffer, (GLenum target))
+    X(GLboolean, UnmapBuffer, (GLenum target))                                                \
+    X(void, BufferSubData, (GLenum target, GLintptr offset, GLsizeiptr size, const void *data)) \
+    X(GLuint, CreateShader, (GLenum type))                                                    \
+    X(void, ShaderSource, (GLuint shader, GLsizei count, const GLchar *const *string,         \
+                           const GLint *length))                                              \
+    X(void, CompileShader, (GLuint shader))                                                   \
+    X(void, GetShaderiv, (GLuint shader, GLenum pname, GLint *params))                        \
+    X(void, GetShaderInfoLog, (GLuint shader, GLsizei size, GLsizei *length, GLchar *log))    \
+    X(void, DeleteShader, (GLuint shader))                                                    \
+    X(GLuint, CreateProgram, (void))                                                          \
+    X(void, AttachShader, (GLuint program, GLuint shader))                                    \
+    X(void, LinkProgram, (GLuint program))                                                    \
+    X(void, GetProgramiv, (GLuint program, GLenum pname, GLint *params))                      \
+    X(void, GetProgramInfoLog, (GLuint program, GLsizei size, GLsizei *length, GLchar *log))  \
+    X(void, DeleteProgram, (GLuint program))                                                  \
+    X(void, UseProgram, (GLuint program))                                                     \
+    X(GLint, GetUniformLocation, (GLuint program, const GLchar *name))                        \
+    X(void, Uniform1i, (GLint location, GLint v0))                                            \
+    X(void, Uniform1ui, (GLint location, GLuint v0))                                          \
+    X(void, Uniform2f, (GLint location, GLfloat v0, GLfloat v1))                              \
+    X(void, GenVertexArrays, (GLsizei n, GLuint *arrays))                                     \
+    X(void, BindVertexArray, (GLuint array))                                                  \
+    X(void, DeleteVertexArrays, (GLsizei n, const GLuint *arrays))                            \
+    X(void, VertexAttribPointer, (GLuint index, GLint size, GLenum type, GLboolean normalized, \
+                                  GLsizei stride, const void *pointer))                       \
+    X(void, EnableVertexAttribArray, (GLuint index))                                          \
+    X(void, DrawArrays, (GLenum mode, GLint first, GLsizei count))                            \
+    X(void, ActiveTexture, (GLenum texture))
 
 #define GL_MEMBER(ret, name, args) ret(APIENTRY *name) args;
 struct gl_table {

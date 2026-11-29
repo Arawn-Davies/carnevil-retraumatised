@@ -19,9 +19,29 @@
  * texture cache's copy of the texture memory (texcache.h, ruling R11); a VD_FASTFILL is a
  * scissored clear of its rectangle, rows flipped about the y origin under fbzMode bit 17, of
  * the colour target under bit 9 and the aux target under bit 10; VD_CLUT is kept; VD_FRAME
- * starts the read-back; VD_TEX_WRITE goes into the texture cache's copy. Triangles and LFB
- * writes are consumed and ignored until Tasks 5 and 6 draw them; VD_SWAP too (the frame names
- * the displayed buffer).
+ * starts the read-back; VD_TEX_WRITE goes into the texture cache's copy; VD_TRIANGLE is drawn
+ * (below). LFB writes are consumed and ignored until Task 6 draws them; VD_SWAP too (the frame
+ * names the displayed buffer).
+ *
+ * A triangle (gpu_draw_triangle) is one draw of shaders.c's program into its colour target.
+ * The vertices are in target samples: x * S, and y * S, or under fbzMode bit 17 the y origin's
+ * mirror ((yorigin + 1) - y) * S, which carries screen sample row Y to target row
+ * (yorigin + 1) * S - 1 - Y, exactly hd_triangle's flipped row and reversed sub-row. Each
+ * vertex carries the card's iterated values evaluated there in double, as hd_triangle
+ * evaluates them at a sample: start + (vx - 0.5 - (ax >> 4)) * d/dx + (vy - 0.5 - (ay >> 4)) *
+ * d/dy (the TMU's S, T, W with the triangle's sub-pixel shift); GL interpolates them linearly
+ * in the screen (noperspective), so a fragment centre (X + 0.5, Y + 0.5) in samples gets them
+ * at pixel ((X + 0.5) / S, (Y + 0.5) / S), hd_triangle's sample position.
+ *
+ * Coverage: hd_triangle draws sample (X, Y) when S * xl <= X + 0.5 < S * xr on scanline
+ * Y + 0.5, xl and xr the span's edges, and S * y1 <= Y + 0.5 < S * y3 (round_coord rounds a
+ * half down, so a span [round(S * xl), round(S * xr)) holds exactly those): the sample point
+ * test, closed on the left and top, open on the right and bottom. GL's rasteriser tests the
+ * same points, the fragment centres; only a sample exactly on an edge can differ, where GL's
+ * tie-break is its top-left rule in window coordinates (y up: the card's top is GL's bottom
+ * unless flipped). Clipping, blending and the depth test are Task 6's; a triangle whose colour
+ * write is masked off (fbzMode bit 9) writes only depth or alpha, Task 6's too, and is not
+ * drawn yet.
  *
  * The read-back (design decision 4): at a VD_FRAME the displayed buffer's visible rectangle is
  * read with glReadPixels into one of two pixel buffer objects, and gpu_frame maps the other,
@@ -41,9 +61,11 @@
 #include "../../hw/hw.h"
 #include "../../hw/vdraw.h"
 #include "gl.h"
+#include "shaders.h"
 #include "texcache.h"
 
 #define MAX_SCALE 8
+#define VERTEX_FLOATS 11 /* shaders.h's attributes: pos 2, col 4, zw 2, stw 3 */
 #define TRIAL_ROWPIXELS 512u /* the targets gpu_open tries: CarnEvil's own layout */
 #define TRIAL_BUFPIXELS 131072u
 
@@ -76,6 +98,11 @@ static struct {
     struct slot slot[2];
     int newest;   /* the slot the last VD_FRAME read into */
     uint32_t *stage; /* tw * th upload staging, 4 bytes a sample */
+    GLuint prog, vao, vbo, fogtex; /* the triangle program (shaders.c), its vertices, fog table */
+    GLuint notex;   /* a complete 1 x 1 texture on unit 0 for a draw without one */
+    GLint loc[U_COUNT];
+    uint8_t fogtab[65][2];  /* the fog table fogtex holds */
+    int fog_loaded;
 } g;
 
 /* --- failure ------------------------------------------------------------------------------ */
@@ -358,6 +385,170 @@ static void fastfill(const struct vdraw_fill *fl)
     }
 }
 
+/* --- triangles ---------------------------------------------------------------------------- */
+
+/* The program, its vertex buffer and the fog table's texture (gpu_open, context current). */
+static int make_program(char *err, size_t errlen)
+{
+    static const uint8_t zero[65 * 2];
+    static const struct {
+        GLint size;
+        size_t at;
+    } ATTR[SH_ATTRIBS] = {{2, 0}, {4, 2}, {2, 6}, {3, 8}};
+    g.prog = shaders_build(g.ctx.glsl, g.loc, err, errlen);
+    if (!g.prog)
+        return -1;
+    gl.GenVertexArrays(1, &g.vao);
+    gl.BindVertexArray(g.vao);
+    gl.GenBuffers(1, &g.vbo);
+    gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
+    gl.BufferData(GL_ARRAY_BUFFER, 3 * VERTEX_FLOATS * sizeof(float), NULL, GL_DYNAMIC_DRAW);
+    for (GLuint a = 0; a < SH_ATTRIBS; a++) {
+        gl.VertexAttribPointer(a, ATTR[a].size, GL_FLOAT, GL_FALSE, VERTEX_FLOATS * sizeof(float),
+                               (const void *)(ATTR[a].at * sizeof(float)));
+        gl.EnableVertexAttribArray(a);
+    }
+    gl.GenTextures(1, &g.fogtex);
+    gl.BindTexture(GL_TEXTURE_2D, g.fogtex);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RG8, 65, 1, 0, GL_RG, GL_UNSIGNED_BYTE, zero);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl.GenTextures(1, &g.notex);
+    gl.BindTexture(GL_TEXTURE_2D, g.notex);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    g.fog_loaded = 0;
+    return gl_ok("making the triangle program", err, errlen);
+}
+
+static uint32_t field(uint32_t v, int lo, int bits)
+{
+    return (v >> lo) & ((1u << bits) - 1u);
+}
+
+/* The TMU's texel-path uniforms: voodoo_tmu.c's layout (the LOD fields), the scale's base LOD
+ * (tmu_iter_start_hd's), and the cached texture's level range (texcache.c's key: [lodmin,
+ * lodmax] in whole levels, one more under the odd/even split, capped at 8). */
+static void tmu_uniforms(const struct tmu_snapshot *s)
+{
+    uint32_t lod = s->tlod, det = s->tdetail, lodmask = 0x1FFu, lo, hi;
+    int32_t wmask = 0xFF, hmask = 0xFF;
+    struct tmu_iter it;
+    if (field(lod, 19, 1))
+        lodmask = field(lod, 18, 1) ? 0x0AAu : 0x155u;
+    if (field(lod, 20, 1))
+        hmask >>= field(lod, 21, 2);
+    else
+        wmask >>= field(lod, 21, 2);
+    lo = field(lod, 0, 6) >> 2, hi = field(lod, 6, 6) >> 2;
+    if (lo > hi) {
+        uint32_t x = lo;
+        lo = hi, hi = x;
+    }
+    hi += field(lod, 19, 1);
+    tmu_iter_start_hd(&it, s, 0, 0, g.scale);
+    gl.Uniform1ui(g.loc[U_TEXMODE], s->texmode);
+    gl.Uniform1i(g.loc[U_SENDCFG], (s->trexinit1 & (1u << 18)) != 0);
+    gl.Uniform1i(g.loc[U_LODBASE], it.lodbase);
+    gl.Uniform1i(g.loc[U_LODMIN], (GLint)(field(lod, 0, 6) << 6));
+    gl.Uniform1i(g.loc[U_LODMAX], (GLint)(field(lod, 6, 6) << 6));
+    gl.Uniform1i(g.loc[U_LODBIAS], (GLint)(int8_t)(uint8_t)(field(lod, 12, 6) << 2) * 16);
+    gl.Uniform1ui(g.loc[U_LODMASK], lodmask);
+    gl.Uniform1i(g.loc[U_WMASK], wmask);
+    gl.Uniform1i(g.loc[U_HMASK], hmask);
+    gl.Uniform1i(g.loc[U_DETAILMAX], (GLint)field(det, 0, 8));
+    gl.Uniform1i(g.loc[U_DETAILBIAS], (GLint)(int8_t)(uint8_t)(field(det, 8, 6) << 2) * 64);
+    gl.Uniform1i(g.loc[U_DETAILSCALE], (GLint)field(det, 14, 3));
+    gl.Uniform1i(g.loc[U_LEVEL0], (GLint)(lo > 8 ? 8 : lo));
+    gl.Uniform1i(g.loc[U_LEVEL1], (GLint)(hi > 8 ? 8 : hi));
+}
+
+void gpu_draw_triangle(const struct vdraw_tri *t)
+{
+    const double k32 = 4294967296.0;
+    double ox = (double)(t->ax >> 4), oy = (double)(t->ay >> 4), S;
+    const struct pix_modes *m = &t->m;
+    int flip = (m->fbz & 0x20000u) != 0, i, sendcfg;
+    float vb[3 * VERTEX_FLOATS];
+    GLuint tex = 0;
+    if (!g.on || !g.prog)
+        return;
+    check_layout(t->rowpixels, 1, t->aux_base);
+    if (!g.on || !g.tw)
+        return;
+    if (!(m->fbz & 0x200u) || (i = target_of(t->rgb_base)) < 0)
+        return;
+    S = g.scale;
+    for (int v = 0; v < 3; v++) {
+        float *o = vb + v * VERTEX_FLOATS;
+        double vx = t->v[v][0], vy = t->v[v][1], dx = vx - 0.5 - ox, dy = vy - 0.5 - oy;
+        o[0] = (float)(vx * S);
+        o[1] = (float)(flip ? ((double)(int32_t)t->yorigin + 1.0 - vy) * S : vy * S);
+        o[2] = (float)((t->sr + dy * t->drdy + dx * t->drdx) / 4096.0);
+        o[3] = (float)((t->sg + dy * t->dgdy + dx * t->dgdx) / 4096.0);
+        o[4] = (float)((t->sb + dy * t->dbdy + dx * t->dbdx) / 4096.0);
+        o[5] = (float)((t->sa + dy * t->dady + dx * t->dadx) / 4096.0);
+        o[6] = (float)((t->sz + dy * t->dzdy + dx * t->dzdx) / 4096.0);
+        o[7] = (float)(((double)t->sw + dy * (double)t->dwdy + dx * (double)t->dwdx) / k32);
+        o[8] = o[9] = 0.0f, o[10] = 1.0f;
+        if (t->textured) {
+            const struct tmu_snapshot *s = &t->tmu;
+            o[8] = (float)(((double)(s->starts + s->subs) + dy * (double)s->dsdy +
+                            dx * (double)s->dsdx) / k32);
+            o[9] = (float)(((double)(s->startt + s->subt) + dy * (double)s->dtdy +
+                            dx * (double)s->dtdx) / k32);
+            o[10] = (float)(((double)(s->startw + s->subw) + dy * (double)s->dwdy +
+                             dx * (double)s->dwdx) / k32);
+        }
+    }
+    sendcfg = (t->tmu.trexinit1 & (1u << 18)) != 0;
+    gl.ActiveTexture(GL_TEXTURE0);
+    if (t->textured && !sendcfg)
+        tex = texcache_get(&t->tmu, t->tmu.tex_gen); /* binds and unbinds on unit 0 */
+    gl.UseProgram(g.prog);
+    gl.Uniform2f(g.loc[U_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
+    gl.Uniform1i(g.loc[U_SCALE], g.scale);
+    gl.Uniform1ui(g.loc[U_FBZ], m->fbz);
+    gl.Uniform1ui(g.loc[U_CP], m->cp);
+    gl.Uniform1ui(g.loc[U_ALPHA], m->alpha);
+    gl.Uniform1ui(g.loc[U_FOG], m->fog);
+    gl.Uniform1ui(g.loc[U_ZACOLOR], m->zacolor);
+    gl.Uniform1ui(g.loc[U_COLOR0], m->color0);
+    gl.Uniform1ui(g.loc[U_COLOR1], m->color1);
+    gl.Uniform1ui(g.loc[U_CHROMAKEY], m->chromakey);
+    gl.Uniform1ui(g.loc[U_FOGCOLOR], m->fogcolor);
+    gl.Uniform1ui(g.loc[U_STIPPLE], m->stipple);
+    gl.Uniform1i(g.loc[U_TEXTURED], t->textured != 0);
+    gl.Uniform1i(g.loc[U_TEXON], tex != 0);
+    if (t->textured)
+        tmu_uniforms(&t->tmu);
+    gl.BindTexture(GL_TEXTURE_2D, tex ? tex : g.notex); /* the shader reads it only if tex */
+    gl.ActiveTexture(GL_TEXTURE1);
+    gl.BindTexture(GL_TEXTURE_2D, g.fogtex);
+    if ((m->fog & 1u) && (!g.fog_loaded || memcmp(g.fogtab, m->fogtable, sizeof g.fogtab) != 0)) {
+        memcpy(g.fogtab, m->fogtable, sizeof g.fogtab);
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 65, 1, GL_RG, GL_UNSIGNED_BYTE, g.fogtab);
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        g.fog_loaded = 1;
+    }
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[i].fbo);
+    gl.Viewport(0, 0, g.tw, g.th);
+    gl.BindVertexArray(g.vao);
+    gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
+    gl.BufferSubData(GL_ARRAY_BUFFER, 0, sizeof vb, vb);
+    gl.DrawArrays(GL_TRIANGLES, 0, 3);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
 /* A retrace: the displayed buffer's visible rectangle read into the slot after the newest. */
 static void frame(const struct vdraw_frame *fr)
 {
@@ -429,9 +620,10 @@ int gpu_open(int scale, char *err, size_t errlen)
     g.rowpixels = TRIAL_ROWPIXELS;
     g.bufpixels = TRIAL_BUFPIXELS;
     g.scale = scale;
-    if (build_targets(scale, 1, err, errlen) != 0) {
+    if (build_targets(scale, 1, err, errlen) != 0 || make_program(err, errlen) != 0) {
         drop_targets();
-        gl_destroy(&g.ctx);
+        gl_destroy(&g.ctx); /* the program and its objects go with the context */
+        memset(&g, 0, sizeof g);
         return -1;
     }
     gl.Finish();
@@ -469,7 +661,8 @@ void gpu_replay(const struct vdraw_batch *b)
             if (g.on) /* off: the next GPU reseed brings the whole memory */
                 texcache_write(&e.u.tex);
             break;
-        default: break; /* triangles and LFB writes: Tasks 5 and 6; VD_SWAP: unused */
+        case VD_TRIANGLE: gpu_draw_triangle(&e.u.tri); break;
+        default: break; /* LFB writes: Task 6; VD_SWAP: unused */
         }
     }
 }
@@ -567,6 +760,16 @@ void gpu_close(void)
         for (int i = 0; i < 2; i++)
             if (g.slot[i].pbo)
                 gl.DeleteBuffers(1, &g.slot[i].pbo);
+        if (g.prog)
+            gl.DeleteProgram(g.prog);
+        if (g.vbo)
+            gl.DeleteBuffers(1, &g.vbo);
+        if (g.vao)
+            gl.DeleteVertexArrays(1, &g.vao);
+        if (g.fogtex)
+            gl.DeleteTextures(1, &g.fogtex);
+        if (g.notex)
+            gl.DeleteTextures(1, &g.notex);
     }
     gl_destroy(&g.ctx);
     free(g.stage);

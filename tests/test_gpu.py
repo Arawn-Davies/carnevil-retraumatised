@@ -11,6 +11,9 @@ The checks:
   "no GL context" where none can be made, or where the driver does not answer in time.
 - GpuTextureTest (the same driver, its tex* scenarios): the texture cache's GL textures, read
   back, against the card's own texel samples (tmu_texel), and its invalidation and LRU bound.
+- GpuTriangleTest (the same driver, its tris and texdraw scenarios): triangles through the
+  uber-shader (shaders.c) against the CPU renderer's, sample by sample, and a texture rewritten
+  between two draws of one batch.
 - GpuFallbackTest (game data, the WINDOW=1 program of tests/test_window.py): a GPU renderer
   that cannot start (CARNEVIL_GPU_FORCE_FAIL=1) says so in one line and the run carries on with
   the accurate picture, writing the same trace as CARNEVIL_RENDER=accurate (design decision 6).
@@ -31,8 +34,8 @@ from tests.test_window import DUMMY, ensure_sdl, window_program
 
 REPO = charness.REPO
 GPU_DIR = os.path.join(REPO, "runtime", "ui", "gpu")
-GPU_SOURCES = [os.path.join(GPU_DIR, f) for f in ("gl.c", "gpu.c", "texcache.c")]
-GPU_HEADERS = [os.path.join(GPU_DIR, f) for f in ("gl.h", "gpu.h", "texcache.h")]
+GPU_SOURCES = [os.path.join(GPU_DIR, f) for f in ("gl.c", "gpu.c", "texcache.c", "shaders.c")]
+GPU_HEADERS = [os.path.join(GPU_DIR, f) for f in ("gl.h", "gpu.h", "texcache.h", "shaders.h")]
 DRIVER = os.path.join(REPO, "tests", "harness", "gpu_driver.c")
 CACHE = os.path.join(tempfile.gettempdir(), "carnevil-gpu-driver")
 FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accurate picture$")
@@ -221,6 +224,68 @@ class GpuTextureTest(unittest.TestCase):
         self.assertEqual(out["filled"], "600 512")
         self.assertEqual(out["first"], "601 512")
         self.assertEqual(out["last"], "601 512")
+
+
+TRI_FIELDS = ("cover", "edge", "disc", "covbad", "interior", "bad", "maxdiff", "exact",
+              "replica")
+
+
+def tri_stats(line):
+    """A driver `all` / `triK` line as a dict of TRI_FIELDS."""
+    return dict(zip(TRI_FIELDS, (int(v) for v in line.split())))
+
+
+class GpuTriangleTest(unittest.TestCase):
+    """Triangles through the uber-shader (runtime/ui/gpu/shaders.c) against the CPU ENHANCED
+    renderer's hd_triangle and pix_draw_hd, at scale 2, sample by sample (gpu_driver's tris and
+    texdraw scenarios). A sample is compared unless it lies on a discontinuity the float32 GPU
+    and the double CPU may legitimately resolve apart: within 0.01 sample of an edge (the
+    coverage rule there is the rasteriser's tie-break), or where the CPU pipeline itself jumps
+    within 0.02 sample (a texel or mip boundary under point sampling, a bilinear weight step,
+    an alpha-test or alpha-mask threshold); the driver finds those by probing the CPU's own
+    pipeline around the sample."""
+
+    def assert_equivalent(self, s, first):
+        self.assertEqual(s["replica"], 0, "the driver's replica of hd_triangle disagrees")
+        self.assertEqual(s["covbad"], 0, f"coverage differs: {first}")
+        self.assertEqual(s["bad"], 0, f"an interior sample differs by more than 2: {first}")
+        self.assertLessEqual(s["maxdiff"], 2)
+
+    def test_gpu_matches_cpu_synthetic(self):
+        """64 synthetic triangles, one an 8 x 8 grid cell: every fbzColorPath combine form of
+        the attract census and seven more, Gouraud and flat, textured (formats 10 and 13, the
+        census textureModes with their filter, perspective and clamps re-drawn) bilinear and
+        point, fog off and in each of its modes, Z and W depth, the y-origin flip, stipple,
+        chroma key, the alpha mask and the alpha test. Coverage is identical away from edges;
+        interior samples differ by at most 2 per channel, and nearly all are exact."""
+        out = run_driver(self, "tris", 2)
+        self.assertEqual(out["cpu"], "800 512 1")
+        self.assertEqual(out["gpu"], out["cpu"])
+        feats = dict(zip(("bilinear", "point", "persp", "fog", "flip", "wbuf", "flat",
+                          "gouraud"), (int(v) for v in out["features"].split())))
+        for name, n in feats.items():
+            self.assertGreater(n, 0, f"no triangle covers {name}")
+        s = tri_stats(out["all"])
+        firsts = [v for k, v in out.items() if k == "first"]
+        self.assert_equivalent(s, firsts[0] if firsts else "")
+        self.assertGreater(s["interior"], 40000)
+        self.assertLess(s["disc"], s["interior"] // 10)
+        self.assertGreater(s["exact"], s["interior"] * 9 // 10)
+
+    def test_texture_rewrite_invalidates(self):
+        """Ruling R13, at the draw: a textured triangle, then every texel of its texture
+        written again (VD_TEX_WRITE events between the two draws of one batch), then the same
+        triangle one cell to the right with the same S and T from its vertex A. The second
+        draw's GPU samples match the CPU renderer's second draw, which differs from its first
+        (the GPU did not sample the texture cached for the first)."""
+        out = run_driver(self, "texdraw", 2)
+        self.assertEqual(out["gpu"], out["cpu"])
+        lines = {k: tri_stats(v) for k, v in out.items() if k.startswith("tri")}
+        first = out.get("first", "")
+        for k in ("tri0", "tri1"):
+            self.assert_equivalent(lines[k], first)
+        self.assertGreater(lines["tri1"]["interior"], 1000)
+        self.assertGreater(int(out["stale"]), lines["tri1"]["interior"] // 2)
 
 
 class GpuLiveTraceTest(unittest.TestCase):
