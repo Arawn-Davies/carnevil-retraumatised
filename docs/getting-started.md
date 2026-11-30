@@ -169,11 +169,12 @@ A controller is optional and picked up when it is plugged in; the mouse keeps wo
   |---|---|---|
   | *Accurate* | 6.5 ms | 3 |
   | *2X* | 7.3 to 7.5 ms | 3 |
-  | *4X* | 37 ms | 180 to 195 |
+  | *4X* | 30 to 37 ms | 179 to 195 |
   | *GPU 2X* | 7.3 to 8.0 ms | 3 |
-  | *GPU 4X* | 17 ms | 28 |
+  | *GPU 4X* | 7.0 ms | 3 |
+  | *GPU NATIVE* | 7.0 ms | 3 |
 
-  Each figure is from one to three runs on the branch that added the GPU renderer (the CPU renderers' partly under SDL's dummy video driver, the GPU renderers' with a real window, hidden). The unpaced *4X* figure is the CPU renderer's own limit (about 6 ms of CPU a frame on its thread, which the machine waits for when it runs ahead); at the board's speed, as you play, *4X* measured 7.4 ms at the 99th percentile with 3 frames over. *GPU NATIVE*'s cost depends on the window's size and has not been measured.
+  Each figure is from one to three runs on the branch that added the GPU renderer (the CPU renderers' partly under SDL's dummy video driver, the GPU renderers' with a real window, hidden). The unpaced *4X* figure is the CPU renderer's own limit (about 6 ms of CPU a frame on its thread, which the machine waits for when it runs ahead); at the board's speed, as you play, *4X* measured 7.4 ms at the 99th percentile with 3 frames over. *GPU NATIVE*'s cost depends on the window's size and was measured only at a hidden window's. The full set of figures, the method and the machine thread's share are in [the GPU renderer's measured costs](analysis/gpu-renderer.md).
 - *Full screen* and *quit*.
 
 Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011), `CARNEVIL_CHEATS` (any of `health`, `ammo`, `reload`, comma-separated: those cheats on), `CARNEVIL_DITHER_FILTER=0` (filter off), `CARNEVIL_SCALING=sharp|smooth|crt`, `CARNEVIL_RENDER=accurate|2x|4x|gpu2x|gpu4x|gpunative`. `CARNEVIL_SNAP_DIR=DIR` saves every 270th frame the window shows, as `DIR/NNNNN.ppm`. `CARNEVIL_FRAME_STATS=1` prints the frame-time summary above on stderr at the end of a run.
