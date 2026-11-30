@@ -142,6 +142,10 @@ int gl_create(struct gl_ctx *c, char *err, size_t errlen)
     }
     c->glsl = c->major > 4 || (c->major == 4 && c->minor >= 1) ? "#version 410 core"
                                                                 : "#version 330 core";
+    {
+        const GLubyte *r = gl.GetString(GL_RENDERER);
+        snprintf(c->renderer, sizeof c->renderer, "%s", r ? (const char *)r : "?");
+    }
     find_barrier(c);
     /* released here, on the main thread, for the render thread to take (ruling R2) */
     if (SDL_GL_MakeCurrent(c->win, NULL) != 0) {

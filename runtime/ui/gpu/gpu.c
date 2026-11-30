@@ -1386,6 +1386,11 @@ int gpu_failed(void)
     return atomic_load_explicit(&gave_up, memory_order_relaxed);
 }
 
+const char *gpu_renderer(void)
+{
+    return is_open() ? g.ctx.renderer : "";
+}
+
 void gpu_draw_paths(unsigned long out[2])
 {
     out[0] = g.paths[0], out[1] = g.paths[1];

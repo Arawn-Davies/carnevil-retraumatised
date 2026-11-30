@@ -1302,18 +1302,34 @@ static void print_stats(const char *name, const struct tri_stats *s)
  *                              the scene's triangles that blend or depth-test
  *   aux R CMP DISC EXACT MAX   the GPU's aux target (gpu_aux_probe, R its result) against the
  *       stack's aux value, at samples more than one sample from every edge: compared, left
- *       out as discontinuous (compare_aux), exactly equal, the largest difference */
+ *       out as discontinuous (compare_aux), exactly equal, the largest difference
+ *   renderer NAME              the GL context's GL_RENDERER (gpu_renderer)
+ *   lodvar K...                (tris) the triangles whose texelFetch level can differ from
+ *                              fragment to fragment: textured with perspective (the LOD follows
+ *                              W) and tLOD's lodmin and lodmax in different whole levels */
+static char renderer_name[128]; /* gpu_renderer's, kept past gpu_close */
+
 static int tris_report(void)
 {
     struct tri_stats all;
     memset(&all, 0, sizeof all);
+    printf("renderer %s\n", renderer_name);
     printf("cpu %d %d %d\n", cpu_w, cpu_h, cpu_n);
     printf("gpu %d %d %d\n", gpu_w, gpu_h, gpu_n);
     if (cpu_n < 0 || gpu_n < 0 || cpu_w != gpu_w || cpu_h != gpu_h)
         return 0;
-    if (strcmp(scenario, "tris") == 0)
+    if (strcmp(scenario, "tris") == 0) {
         printf("features %d %d %d %d %d %d %d %d\n", n_bilinear, n_point, n_persp, n_fog, n_flip,
                n_wbuf, n_flat, n_gouraud);
+        printf("lodvar");
+        for (int i = 0; i < ntc; i++) {
+            const struct tmu_snapshot *s = &tc[i].t.tmu;
+            if (tc[i].t.textured && (s->texmode & 1u) &&
+                ((s->tlod & 0x3Fu) >> 2) != (((s->tlod >> 6) & 0x3Fu) >> 2))
+                printf(" %d", i);
+        }
+        printf("\n");
+    }
     if (stacked()) {
         int reading = 0;
         for (int i = 0; i < ntc; i++)
@@ -1717,6 +1733,7 @@ int main(int argc, char **argv)
         printf("no GL context: %s\n", err);
         return 3;
     }
+    snprintf(renderer_name, sizeof renderer_name, "%s", gpu_renderer());
     if (strcmp(scenario, "cpuswitch") == 0)
         voodoo_render_request(0, 2); /* the user's choice: the CPU ENHANCED renderer at 2x */
     if (pthread_create(&th, NULL, render_thread, NULL) != 0)

@@ -70,6 +70,9 @@ int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h);
 int gpu_drawing(void);
 int gpu_failed(void);
 void gpu_close(void);
+/* gpu_renderer (after gpu_open, before gpu_close): the context's GL_RENDERER string, "" while
+ * the backend is not open. For a test to name the GL implementation it ran on. */
+const char *gpu_renderer(void);
 
 /* A test hook (tests/harness/gpu_driver.c; render thread, after gpu_replay): the texture cache's
  * (texcache.h) texture for snapshot s, as a draw seeing s would get it, with its mip level lod
