@@ -61,9 +61,11 @@ FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accur
 # and the program's window made hidden (CARNEVIL_WINDOW_HIDDEN=1, window.c), so no test run
 # shows a window on the user's screen
 # (CARNEVIL_TEXTURE_FILTER=authentic: the equivalence tests compare the renderers on the card's
-# own sampling; GpuTextureFilterTest sets smooth where it means to)
+# own sampling; GpuTextureFilterTest sets smooth where it means to; the texture and backdrop
+# upscales off likewise, GpuTextureUpscaleTest turning the texture one on)
 GL_ENV = dict({k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"},
-              CARNEVIL_WINDOW_HIDDEN="1", CARNEVIL_TEXTURE_FILTER="authentic")
+              CARNEVIL_WINDOW_HIDDEN="1", CARNEVIL_TEXTURE_FILTER="authentic",
+              CARNEVIL_TEXTURE_UPSCALE="off", CARNEVIL_BACKDROP_UPSCALE="off")
 SMOOTH = {"CARNEVIL_TEXTURE_FILTER": "smooth"}
 SHOWN = "CARNEVIL_WINDOW_HIDDEN: the window was shown"  # window.c's line if hidden ever broke
 _GL_NAMED = []  # the GL implementation has been written to stderr this run (run_driver)
@@ -769,6 +771,47 @@ class GpuTextureFilterTest(unittest.TestCase):
             self.assertEqual(out["reshaped"], "0")
 
 
+class GpuTextureUpscaleTest(unittest.TestCase):
+    """The texture upscale (CARNEVIL_TEXTURE_UPSCALE, voodoo_texupscale): both ENHANCED
+    renderers sample the textures' upscaled base levels, made by the one C function
+    (tex_upscale) on the same decoded texels, the GPU's cached as GL textures and the CPU's in
+    its own cache (vup_get). The GPU against the CPU at the same tolerances as
+    GpuTextureFilterTest, on tris and sprites, with no keyed or tested colour in any edge."""
+
+    assert_equivalent = GpuTriangleTest.assert_equivalent
+    assert_equivalent_quad_lod = GpuTriangleTest.assert_equivalent_quad_lod
+    run_sprites = GpuTextureFilterTest.run_sprites
+
+    def test_upscaled_tris_match_cpu(self):
+        """tris at 2x under each factor, authentic and smooth: the magnified triangles read the
+        upscaled levels on both renderers, which agree as without the upscale."""
+        for n in ("2x", "4x"):
+            for filt in ("authentic", "smooth"):
+                with self.subTest(upscale=n, filter=filt):
+                    out = run_driver(self, "tris", 2, {"CARNEVIL_TEXTURE_UPSCALE": n,
+                                                       "CARNEVIL_TEXTURE_FILTER": filt})
+                    self.assertEqual(out["gpu"], out["cpu"])
+                    self.assertGreater(int(out["upscaled"]), 1000, "nothing read upscaled")
+                    s = tri_stats(out["all"])
+                    firsts = [ln.split(" ", 2) for ln in out["stdout"].splitlines()
+                              if ln.startswith("first ")]
+                    if out["quadlod"].split()[0] == "1":
+                        self.assert_equivalent_quad_lod(out, firsts)
+                    else:
+                        self.assert_equivalent(s, " ".join(firsts[0][1:]) if firsts else "")
+                    self.assertGreater(s["interior"], 40000)
+
+    def test_upscaled_sprites_match_cpu(self):
+        """sprites (chroma-keyed, alpha-tested, blended; point-sampled and magnified) under the
+        upscale at 2x and 4x, smooth and authentic: GPU equal to CPU within the tolerances and
+        `fringe 0 0` (the upscaler never lends a keyed or tested texel's colour to the sprite)."""
+        for scale, n, filt in ((2, "4x", "smooth"), (4, "2x", "smooth"), (2, "4x", "authentic"),
+                               (4, "4x", "smooth")):
+            for out in self.run_sprites(scale, {"CARNEVIL_TEXTURE_UPSCALE": n,
+                                                "CARNEVIL_TEXTURE_FILTER": filt}):
+                self.assertGreater(int(out["upscaled"]), 1000, "nothing read upscaled")
+
+
 class TextureFilterTraceTest(unittest.TestCase):
     @requires_file("carnevil.raw")
     def test_smooth_same_trace(self):
@@ -781,6 +824,20 @@ class TextureFilterTraceTest(unittest.TestCase):
         first 180 s: those are the HUD's, in play), so this guards the plumbing, the option
         read and the renderers' state; the sampling itself is GpuTextureFilterTest's.
         The GPU run skips with "no GL context" when the backend cannot start."""
+        self.same_trace(SMOOTH)
+
+    @requires_file("carnevil.raw")
+    def test_upscale_same_trace(self):
+        """The texture upscale (4x) and the backdrop upscale are display only too: the same
+        runs with both on (and the smooth filter) write the headless run's trace. The attract
+        mode's textures and its raw LFB movie go through them, so the upscaled caches and the
+        backdrop pass run, on the renderers' copies only."""
+        self.same_trace(dict(SMOOTH, CARNEVIL_TEXTURE_UPSCALE="4x",
+                             CARNEVIL_BACKDROP_UPSCALE="on"))
+
+    def same_trace(self, extra):
+        """20 s --window --unpaced runs under extra, CPU 4x and GPU 4x, against a headless
+        run's trace bytes."""
         exe = window_program()
         raw = work_path("carnevil.raw")
         d = tempfile.mkdtemp()
@@ -802,7 +859,7 @@ class TextureFilterTraceTest(unittest.TestCase):
                                          w + "/ov", "--nvram", w + "/nv", "--trace", w + "/t"],
                                         capture_output=True, text=True, timeout=1200,
                                         env=dict(env, CARNEVIL_GUN_NOCALIB="1",
-                                                 CARNEVIL_RENDER=mode, **SMOOTH))
+                                                 CARNEVIL_RENDER=mode, **extra))
                 except subprocess.TimeoutExpired:
                     if mode != "gpu4x":
                         raise

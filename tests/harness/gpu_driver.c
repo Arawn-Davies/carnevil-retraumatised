@@ -90,6 +90,9 @@
  *
  * CARNEVIL_TEXTURE_FILTER=smooth runs both renderers, and the driver's replicas of the CPU's, on
  * the smooth texture filter (voodoo_texfilter); unset or anything else, the authentic one.
+ * CARNEVIL_TEXTURE_UPSCALE=2x|4x likewise runs them on the texture upscale (voodoo_texupscale,
+ * the replicas through a vup cache of their own; `upscaled N` counts the replica samples that
+ * took an upscaled texture); unset or anything else, none.
  *
  * Output, one line each:
  *   no GL context: <reason>             (exit 3) gpu_open failed
@@ -1185,6 +1188,27 @@ static int64_t sample_pixel(const struct vdraw_tri *t, int32_t X, int32_t Y, uin
     return (int64_t)base + (int64_t)*row * t->rowpixels + *x;
 }
 
+/* The texture upscale's texture for a case's draw, as hd_triangle takes it (vup_get on the
+ * renderer's own cache): the replicas' own cache, emptied whenever the memory they read moves
+ * to another copy (texdraw's rewrite). NULL with the upscale off. */
+static long n_upscaled; /* replica samples that read an upscaled texture's draw */
+static const struct tmu_up *replica_up(const struct tri_case *c)
+{
+    static struct vup_cache *cache;
+    const struct tmu_up *up;
+    static const uint8_t *mem;
+    int n = voodoo_texupscale();
+    if (!n || !c->t.textured)
+        return NULL;
+    if (!cache)
+        cache = vup_new();
+    if (mem != c->mem)
+        vup_clear(cache), mem = c->mem;
+    up = vup_get(cache, &c->t.tmu, &c->t.m, n, c->mem, c->known);
+    n_upscaled += up != NULL;
+    return up;
+}
+
 /* hd_triangle's sample, by its own rules, at fine screen position (xs, ys) of sample (X, Y)
  * (screen fine coordinates, before the flip), through pix_draw_hd on the scratch samples (one a
  * pixel) with the triangle's aux buffer (aux 1) or none: pix_draw_hd's result, 0 also for an
@@ -1216,7 +1240,7 @@ static int pipe_sample(const struct tri_case *c, double xs, double ys, int32_t X
         struct tmu_iter it;
         uint8_t rgba[4];
         tmu_iter_start_hd(&it, &t->tmu, dx, dy, S);
-        if (tmu_texel_taps(&t->tmu, c->mem, c->known, &it, rgba, x, row, tp) != 0)
+        if (tmu_texel_up(&t->tmu, c->mem, c->known, &it, rgba, x, row, tp, replica_up(c)) != 0)
             return 0;
         memcpy(in.texel, rgba, 4);
         in.has_texel = 1;
@@ -1592,6 +1616,7 @@ static int tris_report(void)
         all.auxmax = s.auxmax > all.auxmax ? s.auxmax : all.auxmax;
     }
     print_stats("all", &all);
+    printf("upscaled %ld\n", n_upscaled);
     if (strcmp(scenario, "sprites") == 0)
         sprites_report();
     if (stacked())
@@ -2017,6 +2042,10 @@ int main(int argc, char **argv)
          * texture filter; else the authentic one, every scenario's reference */
         const char *f = getenv("CARNEVIL_TEXTURE_FILTER");
         voodoo_texfilter_set(f && strcmp(f, "smooth") == 0 ? VHD_TEX_SMOOTH : VHD_TEX_AUTHENTIC);
+        /* CARNEVIL_TEXTURE_UPSCALE=2x|4x: both renderers (and the replicas) sample upscaled
+         * textures; else none, every scenario's reference */
+        f = getenv("CARNEVIL_TEXTURE_UPSCALE");
+        voodoo_texupscale_set(f && strcmp(f, "2x") == 0 ? 2 : f && strcmp(f, "4x") == 0 ? 4 : 0);
     }
     if (strcmp(scenario, "forcefail") == 0)
         return forcefail_main();
