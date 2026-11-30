@@ -287,12 +287,12 @@ through it (it needs the real `sound102.u95` and skips without it), and
 `test_soundstat_derivation` / `test_fifo_drains` / `test_unknown_host_command_stops` prove the
 latch/FIFO mechanics without a booted EPROM.
 
-Per the binding Task-7 ruling the **live** `carnevil --disk` path (`dev_ioasic.c` → `dcs_ioctl`)
-still runs the synthesised stub below, so the 150 s trace is unchanged until Task 9 switches the
-live path onto the real board, removes the stub and re-baselines the trace. The gaps listed next
-are the stub's; the real board removes them.
+At Task 7 the **live** `carnevil --disk` path (`dev_ioasic.c` → `dcs_ioctl`) still ran the
+synthesised stub below. Task 9 switched it onto the real board when `--sound-rom` is given; the
+stub stayed as the path without it, so a run without `--sound-rom` and its 150 s trace are
+unchanged. The gaps listed next are the stub's; the real board removes them.
 
-## Known gaps in the responder (the synthesised stub, still live until Task 9)
+## Known gaps in the responder (the synthesised stub, live without `--sound-rom`)
 
 The runtime's synthesised stub, `runtime/hw/dcs.c` (`dcs_ioctl` and the `COMMANDS` table),
 answers by the rules and recorded values above with a state machine over the words the game

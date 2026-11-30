@@ -41,3 +41,4 @@ These were written to drive the implementation with AI coding agents. They are p
 - [M2 plan](superpowers/plans/2026-11-19-carnevil-recomp-m2.md): milestone M2, the runtime.
 - [M3 plan](superpowers/plans/2026-11-20-carnevil-recomp-m3.md): milestone M3, the picture.
 - [M5 plan](superpowers/plans/2026-11-28-carnevil-dcs-audio.md): milestone M5, the DCS sound board.
+- [GPU renderer plan](superpowers/plans/2026-11-29-carnevil-gpu-renderer.md): the draw events, the render thread and the GPU renderer.
