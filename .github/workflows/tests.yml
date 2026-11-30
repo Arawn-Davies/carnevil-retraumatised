@@ -6,12 +6,24 @@
 # SDL2 the tests build project-local) need a real GL context: on Linux, Mesa's software
 # renderer (llvmpipe) under a virtual X server (Xvfb) gives one; on macOS the tests skip with
 # "no GL context" where the runner cannot make one.
+#
+# Speed: the tests run one process per module (make test-parallel, tools/run_tests.py: the same
+# tests and the same -W error as make test, every module's output and a per-module summary),
+# and the slow build products are cached between runs (the cache steps below say what is
+# cached, on what key, and why that key cannot hand a test a stale build).
 name: tests
 
 on:
   push:
     branches: [main]
   pull_request:
+
+# A new push to a pull request cancels that pull request's run still in progress: its result
+# no longer describes the branch. A push to main is never cancelled or queued behind another:
+# its group is the run's own id, so every commit on main is tested to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -47,13 +59,137 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x1024x24" glxinfo -B
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
-      - name: make test
+      # Fixed cache locations, so a restored entry sits at the path it was built for (SDL2's
+      # sdl2-config and the gpu_driver's key hold absolute paths): TMPDIR (every content-keyed
+      # driver cache is tempfile.gettempdir()/carnevil-*) and CARNEVIL_WINDOW_BUILD
+      # (tests/test_window.py's WIN_CACHE, where make sdl installs SDL2).
+      # Two toolchain ids for the keys below, as short hashes:
+      #   cc:  `cc --version`, the machine, the macOS SDK (path and build) or the Linux libc6-dev
+      #        version: everything a compile here reads besides the repository's own files.
+      #        (The tests' own keys hash only the path, size and mtime of `cc`, which on macOS
+      #        is the /usr/bin/cc shim and does not change when the runner image's Xcode does.)
+      #   sdl: the cc id, the runner image (ImageOS, ImageVersion: SDL2's configure picks its
+      #        drivers from what the image has installed) and, on Linux, the versions of the GL
+      #        and X11 packages installed above.
+      - name: Cache locations and toolchain ids
+        id: ids
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+          echo "CARNEVIL_WINDOW_BUILD=$RUNNER_TEMP/carnevil-window" >> "$GITHUB_ENV"
+          {
+            uname -sm
+            cc --version
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              xcrun --show-sdk-path
+              xcrun --show-sdk-build-version
+            else
+              dpkg-query -W libc6-dev
+            fi
+          } > "$RUNNER_TEMP/cc-id.txt"
+          {
+            cat "$RUNNER_TEMP/cc-id.txt"
+            echo "${ImageOS:-} ${ImageVersion:-}"
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              dpkg-query -W libgl-dev libx11-dev libxext-dev libgl1-mesa-dri
+            fi
+          } > "$RUNNER_TEMP/sdl-id.txt"
+          short_hash() { python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:20])' "$1"; }
+          echo "cc=$(short_hash "$RUNNER_TEMP/cc-id.txt")" >> "$GITHUB_OUTPUT"
+          echo "sdl=$(short_hash "$RUNNER_TEMP/sdl-id.txt")" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/sdl-id.txt"
+      # SDL2 (make sdl into $CARNEVIL_WINDOW_BUILD/sdl). tests/test_window.py's ensure_sdl
+      # takes the build as current whenever sdl2-config exists: nothing in it checks the
+      # version or the inputs. So the key is every input of that build and nothing restores
+      # from another key (no restore-keys): the sdl id above, tools/fetch_sdl.py (the pinned
+      # version and hash) and the Makefile (the sdl recipe and its configure flags). Its
+      # out-of-tree build directory (sdl/build, the objects) is not needed once installed.
+      - name: Cache SDL2
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/carnevil-window/sdl
+            !${{ runner.temp }}/carnevil-window/sdl/build
+          key: sdl-${{ runner.os }}-${{ runner.arch }}-${{ steps.ids.outputs.sdl }}-${{ hashFiles('tools/fetch_sdl.py', 'Makefile') }}
+      # Not cached, the rest of $CARNEVIL_WINDOW_BUILD: the recompile (gen/, current when its
+      # manifest.toml exists) and the WINDOW=1 program (make's timestamp dependencies, which a
+      # restored tree's archive mtimes would defeat). Neither is built on CI (no game data).
+      #
+      # The harness binaries (tests/charness.py: $TMPDIR/carnevil-charness). Each entry's name
+      # is a hash of the compiler (path, size, mtime), every flag, and the content of every .c
+      # and .h under runtime/ and tests/harness/ (the only files they include: only .c and .h
+      # are #included there) and of the case sources, which are themselves stored under a name
+      # that is the hash of their content. An entry is used only when that name matches, so a
+      # restored entry from an older run is either exactly current or never looked up. The
+      # key's prefix holds what the entry names do not: the cc id (the compiler version, see
+      # above) and tests/charness.py itself (its build code, the -I paths and link flags). The
+      # runtime and harness hash is in the prefix too: every entry's name hashes the whole tree,
+      # so entries from another tree could never be used and would only grow the cache. Only
+      # the test sources (which cases exist) vary below the prefix.
+      - name: Cache the harness builds
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tmp/carnevil-charness
+          key: charness-${{ runner.os }}-${{ runner.arch }}-${{ steps.ids.outputs.cc }}-${{ hashFiles('tests/charness.py') }}-${{ hashFiles('runtime/**/*.c', 'runtime/**/*.h', 'tests/harness/**/*.c', 'tests/harness/**/*.h') }}-${{ hashFiles('tests/**/*.py') }}
+          restore-keys: |
+            charness-${{ runner.os }}-${{ runner.arch }}-${{ steps.ids.outputs.cc }}-${{ hashFiles('tests/charness.py') }}-${{ hashFiles('runtime/**/*.c', 'runtime/**/*.h', 'tests/harness/**/*.c', 'tests/harness/**/*.h') }}-
+      # The device drivers the test modules build ($TMPDIR/carnevil-*-driver, one dir each,
+      # named here so that a new cache is cached only once someone has checked its key). Each
+      # entry's name hashes the compiler, its flags and the content of its own list of .c and
+      # .h files (each list checked against `cc -MM` when this was written: nothing missing),
+      # and the gpu_driver's also hashes sdl2-config's flags (paths only, not SDL2 itself).
+      # What those names do not hash is in the key's prefix, and restoring from another key
+      # needs all of it equal: the cc id; the SDL2 key (the gpu_driver links SDL2 statically);
+      # every test .py (the flags, source and header lists and build code live there); and
+      # every .h under runtime/ and tests/harness/, so an edit to a header that a list may one
+      # day omit can never reuse an entry. Only the .c files vary below the prefix, and every
+      # compiled .c is hashed into its entry's name by construction.
+      - name: Cache the driver builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/tmp/carnevil-adsp-driver
+            ${{ runner.temp }}/tmp/carnevil-dcs-audio-driver
+            ${{ runner.temp }}/tmp/carnevil-disk-driver
+            ${{ runner.temp }}/tmp/carnevil-gpu-driver
+            ${{ runner.temp }}/tmp/carnevil-loader-driver
+            ${{ runner.temp }}/tmp/carnevil-machine-driver
+            ${{ runner.temp }}/tmp/carnevil-pace-driver
+            ${{ runner.temp }}/tmp/carnevil-sdrc-driver
+            ${{ runner.temp }}/tmp/carnevil-tasks-driver
+          key: drivers-${{ runner.os }}-${{ runner.arch }}-${{ steps.ids.outputs.cc }}-${{ steps.ids.outputs.sdl }}-${{ hashFiles('tools/fetch_sdl.py', 'Makefile') }}-${{ hashFiles('tests/**/*.py') }}-${{ hashFiles('runtime/**/*.h', 'tests/harness/**/*.h') }}-${{ hashFiles('runtime/**/*.c', 'tests/harness/**/*.c') }}
+          restore-keys: |
+            drivers-${{ runner.os }}-${{ runner.arch }}-${{ steps.ids.outputs.cc }}-${{ steps.ids.outputs.sdl }}-${{ hashFiles('tools/fetch_sdl.py', 'Makefile') }}-${{ hashFiles('tests/**/*.py') }}-${{ hashFiles('runtime/**/*.h', 'tests/harness/**/*.h') }}-
+      # Each module's duration on the last run (tools/run_tests.py starts the longest first).
+      # Only an order: no test reads it, so the newest of any run is fine (a new key each run).
+      - name: Cache the module durations
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tmp/carnevil-test-durations.json
+          key: test-durations-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            test-durations-${{ runner.os }}-${{ runner.arch }}-
+      # Entries no longer looked up stay in a restored cache until its prefix changes; past
+      # 1 GiB the restored driver and harness caches are dropped and built again.
+      - name: Bound the restored build caches
+        shell: bash
+        run: |
+          kb=$(du -sk "$TMPDIR" | cut -f1)
+          echo "restored build caches: ${kb} KiB"
+          if [ "$kb" -gt 1048576 ]; then
+            rm -rf "$TMPDIR"/carnevil-*
+          fi
+      # One process per test module, as many at once as the runner has CPUs (tools/run_tests.py
+      # builds SDL2 first when it is not restored, so no two modules build it at once).
+      - name: make test-parallel
         run: |
           mkdir -p "$RUNNER_TEMP/work"
           if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a -s "-screen 0 1280x1024x24" make test CARNEVIL_WORK="$RUNNER_TEMP/work"
+            xvfb-run -a -s "-screen 0 1280x1024x24" make test-parallel CARNEVIL_WORK="$RUNNER_TEMP/work"
           else
-            make test CARNEVIL_WORK="$RUNNER_TEMP/work"
+            make test-parallel CARNEVIL_WORK="$RUNNER_TEMP/work"
           fi
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
