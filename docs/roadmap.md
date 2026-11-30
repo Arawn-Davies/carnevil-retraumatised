@@ -9,7 +9,6 @@ M0 (extraction and analysis), M1 (the recompiler) and M2 (the runtime) are compl
 Known open problems, in the order they will be taken:
 
 - The in-level music can stop before Evil Marie (the grave pit), and the second level's load may not finish. Both look like a game task left waiting; `CARNEVIL_SOUND_LOG` ([getting started](getting-started.md#playing-it-in-a-window)) records what is needed to find it.
-- The audio is quieter than MAME's.
 - Levels after the first have not been played through yet, so a level may still meet something the port does not model (a `carnevil: stop:` line).
 
 ## Milestones

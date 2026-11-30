@@ -25,8 +25,8 @@ game runs headless into its attract mode) are done; see the
   and the loader's cache cost, and a loading task sleeps while the rest of the game runs, as on
   the board, so loading screens and their speech run their full length.
 
-The first level (Rickety Town) plays through. Known open problems: the audio is quieter than
-MAME's; the music can stop before Evil Marie, and the second level may not load. See
+The first level (Rickety Town) plays through. Known open problems: the music can stop
+before Evil Marie, and the second level may not load. See
 `docs/superpowers/specs/` for the design and `docs/superpowers/plans/` for the plans.
 
 M2 put a runtime under the translated code: native stand-ins for the boot ROM's loader
