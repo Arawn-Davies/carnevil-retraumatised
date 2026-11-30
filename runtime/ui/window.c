@@ -24,8 +24,13 @@
  * CARNEVIL_WINDOW_HIDDEN=1 (test-only): the window is made with SDL_WINDOW_HIDDEN, and on macOS
  * the program runs as a background app (SDL_HINT_MAC_BACKGROUND_APP: no Dock icon, never
  * activated), so a test on the platform's own video driver (the GPU backend needs a real GL
- * context) never shows anything on the user's screen; the renderer, the GL context, the render
- * thread and the frame read-back work exactly as for a visible window.
+ * context) never shows anything on the user's screen. Belt and braces, since a platform may
+ * order a hidden window front on its own: the window is also placed far off every screen and
+ * made fully transparent, the mouse is never grabbed nor the cursor hidden, fullscreen (flag or
+ * menu) is ignored, and once a loop the window's flags are checked: if SDL ever reports it
+ * shown, one line says so on stderr ("CARNEVIL_WINDOW_HIDDEN: the window was shown", which the
+ * tests fail on) and it is hidden again. The renderer, the GL context, the render thread and
+ * the frame read-back work exactly as for a visible window.
  */
 #include "ui.h"
 
@@ -144,9 +149,11 @@ static void cheats_from_env(void)
  * pointer position, so this is ABSOLUTE mode -- never SDL_SetRelativeMouseMode (that is mouselook).
  * Releasing (on pause) ungrabs and shows the cursor so the user can reach other apps. UI thread
  * only; CARNEVIL_GUN_SHOWCURSOR keeps the OS cursor visible for debugging. */
+static int win_hidden; /* CARNEVIL_WINDOW_HIDDEN=1 (set in ui_open, before any thread) */
+
 static void set_mouse_grab(int on)
 {
-    if (!w.win)
+    if (!w.win || win_hidden) /* hidden: the user's mouse and cursor are never touched */
         return;
     SDL_SetWindowMouseGrab(w.win, on ? SDL_TRUE : SDL_FALSE);
     if (getenv("CARNEVIL_GUN_SHOWCURSOR"))
@@ -160,7 +167,7 @@ static void gpu_start(void);
 
 int ui_open(int scale, int fullscreen, char *err, size_t errlen)
 {
-    int pixels, hidden;
+    int pixels, hidden, pos;
     Uint32 flags;
     (void)render(); /* CARNEVIL_RENDER: the renderer the machine starts with */
     /* carnevil.c owns the signals (its handlers end the run cleanly); the window's own quit is the
@@ -169,6 +176,7 @@ int ui_open(int scale, int fullscreen, char *err, size_t errlen)
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
     hidden = getenv("CARNEVIL_WINDOW_HIDDEN") && strcmp(getenv("CARNEVIL_WINDOW_HIDDEN"), "1") == 0;
+    win_hidden = hidden;
     if (hidden) /* macOS: no Dock icon and no activation either (before SDL_Init) */
         SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
@@ -183,17 +191,21 @@ int ui_open(int scale, int fullscreen, char *err, size_t errlen)
     if (scale <= 0)
         scale = DEFAULT_SCALE;
     flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    /* hidden (tests): never shown, never fullscreen, and placed far off every screen and fully
+     * transparent too, so even a platform that orders it front shows nothing */
     if (hidden)
-        flags |= SDL_WINDOW_HIDDEN; /* tests: a real video driver, nothing on the user's screen */
-    if (fullscreen)
+        flags |= SDL_WINDOW_HIDDEN | SDL_WINDOW_SKIP_TASKBAR;
+    else if (fullscreen)
         flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-    w.win = SDL_CreateWindow("CarnEvil", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                             BASE_W * scale, BASE_H * scale, flags);
+    pos = hidden ? -30000 : (int)SDL_WINDOWPOS_CENTERED;
+    w.win = SDL_CreateWindow("CarnEvil", pos, pos, BASE_W * scale, BASE_H * scale, flags);
     if (!w.win) {
         snprintf(err, errlen, "--window: cannot create the window (%s)", SDL_GetError());
         SDL_Quit();
         return -1;
     }
+    if (hidden)
+        (void)SDL_SetWindowOpacity(w.win, 0.0f);
     w.ren = SDL_CreateRenderer(w.win, -1, SDL_RENDERER_ACCELERATED);
     if (!w.ren)
         w.ren = SDL_CreateRenderer(w.win, -1, 0); /* software, where there is no accelerator */
@@ -1270,7 +1282,7 @@ static void menu_change(int dir)
         render_request();
         break;
     case MI_FULLSCREEN:
-        if (w.win)
+        if (w.win && !win_hidden)
             SDL_SetWindowFullscreen(w.win, is_fullscreen() ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
         break;
     default:
@@ -1418,6 +1430,14 @@ int ui_loop(void)
                 gun_event(&e);
         }
         render_follow(); /* the script's mode in the menu; gpunative kept to the window */
+        if (win_hidden && (SDL_GetWindowFlags(w.win) & SDL_WINDOW_SHOWN)) {
+            /* hidden must hold for the whole run: say so once (a test fails on the line) and
+             * hide it again */
+            static int said;
+            if (!said++)
+                fprintf(stderr, "carnevil: CARNEVIL_WINDOW_HIDDEN: the window was shown\n");
+            SDL_HideWindow(w.win);
+        }
         present();
         if (quit) {
             if (w.quit_fn && !w.quit_sent) {

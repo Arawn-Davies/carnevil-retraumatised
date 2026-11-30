@@ -55,6 +55,7 @@ FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accur
 # shows a window on the user's screen
 GL_ENV = dict({k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"},
               CARNEVIL_WINDOW_HIDDEN="1")
+SHOWN = "CARNEVIL_WINDOW_HIDDEN: the window was shown"  # window.c's line if hidden ever broke
 
 
 def build_gpu_driver():
@@ -504,6 +505,7 @@ class GpuLfbMovieTest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 self.skipTest(f"no GL context: the windowed {mode} run did not finish in 900 s")
             self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+            self.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
             if "GPU renderer unavailable" in res.stderr:
                 self.skipTest("no GL context: " + res.stderr.strip().splitlines()[-1])
             path = os.path.join(snap, MOVIE_FRAME)
@@ -558,6 +560,7 @@ class GpuLiveTraceTest(unittest.TestCase):
         except subprocess.TimeoutExpired:
             self.skipTest("no GL context: the windowed gpu2x run did not finish in 600 s")
         self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
+        self.assertNotIn(SHOWN, r2.stderr)  # CARNEVIL_WINDOW_HIDDEN held
         if "GPU renderer unavailable" in r2.stderr:
             self.skipTest("no GL context: " + r2.stderr.strip().splitlines()[-1])
         sizes = set()
@@ -634,6 +637,7 @@ def gl_run(test, exe, args, env, timeout, what):
     except subprocess.TimeoutExpired:
         test.skipTest(f"no GL context: the windowed {what} run did not finish in {timeout} s")
     test.assertEqual(res.returncode, 0, res.stderr[-2000:])
+    test.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
     if "GPU renderer unavailable" in res.stderr:
         test.skipTest("no GL context: " + res.stderr.strip().splitlines()[-1])
     return res
