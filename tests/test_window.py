@@ -14,9 +14,14 @@ Three groups, by what each needs:
 
 The SDL2 build and the GAME.EXE recompile are slow, so each is done once into a cache
 (CARNEVIL_WINDOW_BUILD, else a temp dir) and the WINDOW=1 program is built there. `make sdl`
-needs to fetch SDL2 (tools/fetch_sdl.py); where it cannot, the SDL tests skip.
+needs to fetch SDL2 (tools/fetch_sdl.py); where it cannot, the SDL tests skip. Several test
+processes may share that cache at once (tools/run_tests.py runs a process per module), so each
+of the three is built under a lock of its own (_locked): the first process builds, the others
+wait and then find it built.
 """
+import contextlib
 import dataclasses
+import fcntl
 import os
 import re
 import shutil
@@ -74,6 +79,20 @@ def _make():
     return make
 
 
+@contextlib.contextmanager
+def _locked(name):
+    """An exclusive lock (flock) on WIN_CACHE/.lock-<name>, held for the block: concurrent test
+    processes never build one shared product (SDL2, the recompile, a WINDOW=1 build dir) at
+    the same time. The kernel drops the lock if the holder dies."""
+    os.makedirs(WIN_CACHE, exist_ok=True)
+    with open(os.path.join(WIN_CACHE, ".lock-" + name), "a") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
 def ensure_sdl():
     """Build SDL2 into WIN_CACHE/sdl once (make sdl); the sdl2-config path, or skip when SDL2
     cannot be fetched or built (no network, no compiler)."""
@@ -84,8 +103,11 @@ def ensure_sdl():
         raise unittest.SkipTest("SDL2 not built (CARNEVIL_WINDOW_NO_SDL set): the window tests "
                                 "that need SDL2 skip")
     charness._cc()
-    res = subprocess.run([_make(), "-C", REPO, "sdl", f"BUILD={WIN_CACHE}"],
-                         capture_output=True, text=True, timeout=1800)
+    with _locked("sdl"):
+        if os.path.exists(cfg):  # another process built it while this one waited
+            return cfg
+        res = subprocess.run([_make(), "-C", REPO, "sdl", f"BUILD={WIN_CACHE}"],
+                             capture_output=True, text=True, timeout=1800)
     if res.returncode != 0:
         raise unittest.SkipTest("make sdl could not build SDL2 (no network for fetch_sdl, or a "
                                 "build failure):\n" + res.stderr[-2000:])
@@ -106,10 +128,11 @@ def generated():
     charness._cc()
     # a dir of its own (not WIN_CACHE/generated, where the build writes the generated objects)
     gen = os.path.join(WIN_CACHE, "gen")
-    if not os.path.exists(os.path.join(gen, "manifest.toml")):
-        recomp.recompile(exe.load_exe(work_path("part0_files", "GAME.EXE")),
-                         functions.read_toml(FUNCTIONS), gen,
-                         functions_sha256=recomp.file_sha256(FUNCTIONS))
+    with _locked("gen"):
+        if not os.path.exists(os.path.join(gen, "manifest.toml")):
+            recomp.recompile(exe.load_exe(work_path("part0_files", "GAME.EXE")),
+                             functions.read_toml(FUNCTIONS), gen,
+                             functions_sha256=recomp.file_sha256(FUNCTIONS))
     _GEN["dir"] = gen
     return gen
 
@@ -123,9 +146,10 @@ def window_program():
         return _WIN["exe"]
     ensure_sdl()
     gen = generated()
-    res = subprocess.run([_make(), "-C", REPO, "carnevil", "WINDOW=1", f"GENERATED={gen}",
-                          f"BUILD={WIN_CACHE}", f"FUNCTIONS={FUNCTIONS}"],
-                         capture_output=True, text=True, timeout=1800)
+    with _locked("build"):
+        res = subprocess.run([_make(), "-C", REPO, "carnevil", "WINDOW=1", f"GENERATED={gen}",
+                              f"BUILD={WIN_CACHE}", f"FUNCTIONS={FUNCTIONS}"],
+                             capture_output=True, text=True, timeout=1800)
     if res.returncode != 0:
         raise AssertionError("make carnevil WINDOW=1 failed:\n"
                              + res.stdout[-3000:] + res.stderr[-3000:])
@@ -143,13 +167,15 @@ def window_program_sanitized(sanitize):
     gen = generated()
     tag = re.sub(r"[^a-z0-9]+", "", sanitize.lower())
     build = WIN_CACHE + "-san-" + tag
-    os.makedirs(build, exist_ok=True)
-    link = os.path.join(build, "sdl")
-    if not os.path.lexists(link):
-        os.symlink(os.path.join(WIN_CACHE, "sdl"), link)  # the sdl2-config holds absolute paths
-    res = subprocess.run([_make(), "-C", REPO, "carnevil", "WINDOW=1", f"GENERATED={gen}",
-                          f"BUILD={build}", f"FUNCTIONS={FUNCTIONS}", f"CC=cc {sanitize}"],
-                         capture_output=True, text=True, timeout=3600)
+    with _locked("build-san-" + tag):
+        os.makedirs(build, exist_ok=True)
+        link = os.path.join(build, "sdl")
+        if not os.path.lexists(link):
+            # the sdl2-config holds absolute paths
+            os.symlink(os.path.join(WIN_CACHE, "sdl"), link)
+        res = subprocess.run([_make(), "-C", REPO, "carnevil", "WINDOW=1", f"GENERATED={gen}",
+                              f"BUILD={build}", f"FUNCTIONS={FUNCTIONS}", f"CC=cc {sanitize}"],
+                             capture_output=True, text=True, timeout=3600)
     if res.returncode != 0:
         raise AssertionError("make carnevil WINDOW=1 (%s) failed:\n" % sanitize
                              + res.stdout[-3000:] + res.stderr[-3000:])
