@@ -822,6 +822,43 @@ class GpuTextureUpscaleTest(unittest.TestCase):
                 self.assertGreater(int(out["upscaled"]), 1000, "nothing read upscaled")
 
 
+class GpuBackdropUpscaleTest(unittest.TestCase):
+    """The backdrop upscale (CARNEVIL_BACKDROP_UPSCALE, the GPU's raw LFB pass; the CPU renderer
+    replicates the pixels) on gpu_driver's lfbup: a checker of two neighbouring 565 values (the
+    backdrop art's one-step grain) and a hard black and white diagonal, raw LFB writes."""
+
+    def run_lfbup(self, scale, mode):
+        out = run_driver(self, "lfbup", scale, {"CARNEVIL_BACKDROP_UPSCALE": mode})
+        self.assertEqual(out["gpu"].split()[:2], [str(400 * scale), str(256 * scale)])
+        width, mid, dev = (int(v) for v in out["edge"].split())
+        return int(out["noise"]), width, mid, dev, out["hash"]
+
+    def test_smooth_flattens_grain_keeps_edges(self):
+        """smooth: the one-step checker comes out flat (spread 1 at most; off leaves the full
+        step of 8), and the diagonal stays a sharp line (at most 2 samples between black and
+        white a row, some of them: anti-aliased, crossing half grey within half a sample of the
+        ideal line, where off's staircase is half a pixel off)."""
+        for scale in (2, 4):
+            with self.subTest(scale=scale):
+                noise, width, mid, dev, _ = self.run_lfbup(scale, "off")
+                self.assertEqual(noise, 8, "the field is not the one-step checker")
+                self.assertGreaterEqual(dev, 50 * (scale - 1), "off is the staircase")
+                noise, width, mid, dev, _ = self.run_lfbup(scale, "smooth")
+                self.assertLessEqual(noise, 1, f"smooth leaves the grain: spread {noise}")
+                self.assertLessEqual(width, 2, f"the edge spreads over {width} samples")
+                self.assertGreater(mid, 0, "the edge is not anti-aliased")
+                self.assertLessEqual(dev, 50, f"the edge strays {dev / 100} samples")
+
+    def test_on_is_sharp(self):
+        """CARNEVIL_BACKDROP_UPSCALE=on, the older setting, is sharp: the same frame byte for
+        byte; and sharp is not smooth."""
+        for scale in (2, 4):
+            with self.subTest(scale=scale):
+                on, sharp = self.run_lfbup(scale, "on"), self.run_lfbup(scale, "sharp")
+                self.assertEqual(on, sharp)
+                self.assertNotEqual(sharp[4], self.run_lfbup(scale, "smooth")[4])
+
+
 class TextureFilterTraceTest(unittest.TestCase):
     @requires_file("carnevil.raw")
     def test_smooth_same_trace(self):
@@ -838,12 +875,13 @@ class TextureFilterTraceTest(unittest.TestCase):
 
     @requires_file("carnevil.raw")
     def test_upscale_same_trace(self):
-        """The texture upscale (4x) and the backdrop upscale are display only too: the same
+        """The texture upscale (4x) and the backdrop upscale (smooth, which runs everything the
+        sharp one does and its pre-filter) are display only too: the same
         runs with both on (and the smooth filter) write the headless run's trace. The attract
         mode's textures and its raw LFB movie go through them, so the upscaled caches and the
         backdrop pass run, on the renderers' copies only."""
         self.same_trace(dict(SMOOTH, CARNEVIL_TEXTURE_UPSCALE="4x",
-                             CARNEVIL_BACKDROP_UPSCALE="on"))
+                             CARNEVIL_BACKDROP_UPSCALE="smooth"))
 
     def same_trace(self, extra):
         """20 s --window --unpaced runs under extra, CPU 4x and GPU 4x, against a headless

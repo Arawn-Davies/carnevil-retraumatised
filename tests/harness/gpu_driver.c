@@ -78,6 +78,9 @@
  *         alpha-blended edges, compared as the stacked scenarios, with `spritecover`, `fringe`
  *         and `reshaped` (sprites_report); run under CARNEVIL_TEXTURE_FILTER=smooth for the
  *         smooth texture filter's key-aware edges
+ *   lfbup the backdrop upscale (CARNEVIL_BACKDROP_UPSCALE, the GPU only): a one-step noise
+ *         field and a hard diagonal edge as raw LFB writes (scene_lfbup), measured on the GPU
+ *         frame: `noise`, `edge` and `hash` (lfbup_report); the CPU frame replicates them
  *   lfb   raw LFB colour and depth writes, pipeline LFB writes over them (depth-tested,
  *         blended), a fastfill between; compared pixel for pixel, as fill and seed are
  *
@@ -261,6 +264,81 @@ static void latch_swap(void)
 static void scene_lfb(void);
 
 /* The scenario's frame (number 1), for the CPU renderer (gpu 0) or the GPU backend. */
+/* lfbup: a field of one-step noise (a flat colour dithered between two neighbouring 565
+ * values, a checker: red and blue 0x80 and 0x88, green 0x80 and 0x84) at columns [20, 180),
+ * rows [20, 120), and a hard diagonal edge (white where x - 220 <= y - 20,
+ * black past it) at columns [220, 380), rows [20, 120), over a fill, all raw LFB writes */
+#define NOISE_X0 20
+#define NOISE_X1 180
+#define EDGE_X0 220
+#define EDGE_X1 380
+#define UP_Y0 20
+#define UP_Y1 120
+static void scene_lfbup(void)
+{
+    fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x600u, 0, 0x203040u);
+    for (uint32_t y = UP_Y0; y < UP_Y1; y++)
+        for (uint32_t x = NOISE_X0; x < NOISE_X1; x++) {
+            uint32_t k = (x ^ y) & 1u;
+            lfb_raw(y * ROWPIX + x, 0, (0x80u + k * 8u) << 16 | (0x80u + k * 4u) << 8 |
+                                           (0x80u + k * 8u));
+        }
+    for (uint32_t y = UP_Y0; y < UP_Y1; y++)
+        for (uint32_t x = EDGE_X0; x < EDGE_X1; x++)
+            lfb_raw(y * ROWPIX + x, 0, x - EDGE_X0 <= y - UP_Y0 ? 0xFFFFFFu : 0x000000u);
+}
+
+/* lfbup's measures of the GPU frame (identity pens): `noise SPREAD`, the largest spread of a
+ * channel over the noise field's samples three pixels in from its border; `edge WIDTH MID DEV`,
+ * over the edge's rows three pixels in from the field's border: the most samples of a row
+ * neither black nor white (the pens 0 and 254: past 8 from both), the samples in between over
+ * the field (anti-aliasing), and the
+ * largest distance (samples, x100) of a row's half-grey crossing from the ideal line through
+ * the staircase's step midpoints; `hash H`, an FNV-1a of the whole GPU frame. */
+static void lfbup_report(void)
+{
+    int S = scale, lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0}, width = 0, dev = 0;
+    long mid = 0;
+    uint64_t hash = 0xCBF29CE484222325ull;
+    for (int Y = (UP_Y0 + 3) * S; Y < (UP_Y1 - 3) * S; Y++)
+        for (int X = (NOISE_X0 + 3) * S; X < (NOISE_X1 - 3) * S; X++) {
+            uint32_t p = gpu_px[(size_t)Y * (size_t)gpu_w + (size_t)X];
+            for (int c = 0; c < 3; c++) {
+                int v = (int)(p >> (16 - 8 * c) & 0xFFu);
+                lo[c] = v < lo[c] ? v : lo[c], hi[c] = v > hi[c] ? v : hi[c];
+            }
+        }
+    for (int Y = (UP_Y0 + 3) * S; Y < (UP_Y1 - 3) * S; Y++) {
+        const uint32_t *row = gpu_px + (size_t)Y * (size_t)gpu_w;
+        int m = 0;
+        double ideal = EDGE_X0 * S + (Y + 0.5) - UP_Y0 * S + S / 2.0, cross = -1;
+        for (int X = EDGE_X0 * S; X < EDGE_X1 * S; X++) {
+            int g = (int)(row[X] >> 8 & 0xFFu);
+            m += g > 8 && g < 246;
+        }
+        for (int X = EDGE_X0 * S; X + 1 < EDGE_X1 * S; X++) {
+            double a = row[X] >> 8 & 0xFFu, b = row[X + 1] >> 8 & 0xFFu;
+            if (a >= 127.5 && b < 127.5) {
+                cross = X + 0.5 + (a - 127.5) / (a - b);
+                break;
+            }
+        }
+        if (cross >= 0) {
+            int d = (int)(100 * (cross > ideal ? cross - ideal : ideal - cross) + 0.5);
+            dev = d > dev ? d : dev;
+        }
+        width = m > width ? m : width;
+        mid += m;
+    }
+    for (size_t i = 0; i < (size_t)gpu_w * (size_t)gpu_h; i++)
+        hash = (hash ^ gpu_px[i]) * 0x100000001B3ull;
+    for (int c = 1; c < 3; c++)
+        hi[0] - lo[0] < hi[c] - lo[c] ? (void)(hi[0] = hi[c], lo[0] = lo[c]) : (void)0;
+    printf("noise %d\n", hi[0] - lo[0]);
+    printf("edge %d %ld %d\n", width, mid, dev);
+    printf("hash %016llX\n", (unsigned long long)hash);
+}
+
 static void scene(int gpu)
 {
     if (strcmp(scenario, "restage") == 0)
@@ -272,6 +350,8 @@ static void scene(int gpu)
         fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x600u, 0, 0x336699);
     } else if (strcmp(scenario, "lfb") == 0) {
         scene_lfb();
+    } else if (strcmp(scenario, "lfbup") == 0) {
+        scene_lfbup();
     } else if (strcmp(scenario, "restage") == 0) {
         restage_writes();
     } else {
@@ -2028,9 +2108,10 @@ int main(int argc, char **argv)
                       strcmp(argv[1], "cpuswitch") != 0 && strncmp(argv[1], "tex", 3) != 0 &&
                       strcmp(argv[1], "tris") != 0 && strcmp(argv[1], "blend") != 0 &&
                       strcmp(argv[1], "depth") != 0 && strcmp(argv[1], "lfb") != 0 &&
+                      strcmp(argv[1], "lfbup") != 0 &&
                       strcmp(argv[1], "census") != 0 && strcmp(argv[1], "forcefail") != 0 &&
                       strcmp(argv[1], "restage") != 0 && strcmp(argv[1], "sprites") != 0)) {
-        fprintf(stderr, "usage: gpu_driver fill|seed|swap|lfb|restage|cpuswitch|forcefail|tris|"
+        fprintf(stderr, "usage: gpu_driver fill|seed|swap|lfb|lfbup|restage|cpuswitch|forcefail|tris|"
                         "texdraw|blend|depth|sprites|texdecodeF|texrewrite|texage|texpalette|"
                         "texncc|texlru|texlevels SCALE\n");
         return 2;
@@ -2046,6 +2127,9 @@ int main(int argc, char **argv)
          * textures; else none, every scenario's reference */
         f = getenv("CARNEVIL_TEXTURE_UPSCALE");
         voodoo_texupscale_set(f && strcmp(f, "2x") == 0 ? 2 : f && strcmp(f, "4x") == 0 ? 4 : 0);
+        /* CARNEVIL_BACKDROP_UPSCALE=off|sharp|on|smooth: the GPU's raw LFB pass (lfbup) */
+        f = getenv("CARNEVIL_BACKDROP_UPSCALE");
+        voodoo_backdrop_upscale_set(voodoo_backdrop_upscale_parse(f));
     }
     if (strcmp(scenario, "forcefail") == 0)
         return forcefail_main();
@@ -2055,7 +2139,8 @@ int main(int argc, char **argv)
         uint32_t v = i * 255u / 32u, rr = v * v / 255u, gg = 255u - v, bb = (v + 64u) % 256u;
         clut[i] = i << 24 | rr << 16 | gg << 8 | bb;
         clut2[i] = i << 24 | (255u - rr) << 16 | (v / 2u) << 8 | (v * 3u) % 256u;
-        if (tris_scenario()) { /* the identity but at the top: pens never widen a difference */
+        if (tris_scenario() || strcmp(scenario, "lfbup") == 0) { /* the identity but at the top:
+                                                                * pens never widen a difference */
             v = i * 8u > 255u ? 255u : i * 8u;
             clut[i] = i << 24 | v << 16 | v << 8 | v;
         }
@@ -2132,6 +2217,8 @@ int main(int argc, char **argv)
                first / (size_t)cpu_w, (unsigned)cpu_px[first], (unsigned)gpu_px[first]);
     else
         printf("mismatch 0\n");
+    if (strcmp(scenario, "lfbup") == 0)
+        lfbup_report();
     if (strcmp(scenario, "swap") == 0) {
         /* the pixels where the CPU frame is not buffer 0's seed through clut2: a renderer that
          * kept showing buffer 0 would match there */
