@@ -108,11 +108,36 @@ int voodoo_frame_dropped(void);
 void voodoo_set_frame_hook(void (*fn)(void *), void *arg);
 uint64_t voodoo_frame_time_ps(void);
 uint32_t voodoo_pen(uint16_t px);
+/* The ENHANCED renderer (voodoo_hd.c): a display-only shadow of the card's memory at S x S
+ * samples a pixel, 24-bit, undithered, drawn from the draw events (vdraw.h) on the render
+ * thread. voodoo_render_request: ask, from any thread, for the renderer the window shows: gpu 0
+ * the ENHANCED one at scale 2 or 4 (0: none, the card's own picture), gpu 1 the GPU backend at
+ * scale 1 to 8; voodoo_hd_request(s) is voodoo_render_request(0, s). It is taken at the next
+ * retrace (vhd_apply, machine thread) when the render thread runs (vdraw_consumer_start):
+ * the batching sink is installed and a VD_RESEED sent down the queue. vhd_replay (render
+ * thread): a batch's events into the ENHANCED renderer. voodoo_screen_hd (render thread): the
+ * displayed buffer from the shadow as the last VD_FRAME described it, S times the card's frame
+ * each way (cap pixels at most); -1 as voodoo_screen when nothing is visible or the shadow is
+ * off. vhd_shows (machine thread): whether the ENHANCED renderer, or with the GPU backend
+ * applied that backend, hands the window its frames (from the render thread), so the machine
+ * thread must not hand it the card's. vhd_gpu_shows (render thread): whether the GPU backend
+ * is handing the window frames now (it says 0 until its first frame, and when it fails). */
+struct vdraw_batch;
+void voodoo_render_request(int gpu, int scale);
+void voodoo_hd_request(int scale);
+int voodoo_hd_requested(void);
+void vhd_replay(const struct vdraw_batch *b);
+int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h);
+int vhd_shows(void);
+void vhd_gpu_shows(int on);
+void vhd_apply(void);
 /* Inside the model: the clut and the pens (voodoo_screen.c). vscr_reset: the power-on clut.
- * vscr_clut_write: a clutData write. vscr_vblank: the card's retrace, at card time `at`. */
+ * vscr_clut_write: a clutData write. vscr_vblank: the card's retrace, at card time `at`.
+ * vscr_shown_clut: the clut as last latched with the shown pens (for a VD_RESEED). */
 void vscr_reset(void);
 void vscr_clut_write(uint32_t data);
 void vscr_vblank(uint64_t at);
+void vscr_shown_clut(uint32_t clut[33]);
 
 /* --- inside the Voodoo model (voodoo*.c) ------------------------------------------------- */
 
@@ -222,7 +247,20 @@ const char *vfb_drop_name(int reason);
  * and the pixels from its base to the end of the memory in *npix; NULL (and *npix 0) before a
  * layout gives it a base. vfb_front_dropped: whether the front buffer holds dropped drawing. */
 const uint16_t *vfb_front_pixels(uint32_t *rowpixels, uint32_t *npix);
+/* vfb_front_base: the displayed buffer's first pixel index (VFB_NO_BUFFER for none) and the
+ * row pitch; vfb_aux_range: the aux buffer's pixel indices [lo, hi), empty when there is none
+ * (for the draw events' VD_FRAME and VD_RESEED, vdraw.h). */
+uint32_t vfb_front_base(uint32_t *rowpixels);
+void vfb_aux_range(uint32_t *lo, uint32_t *hi);
+/* vfb_buffers: the layout as it stands, for a VD_RESEED: the colour buffers' first pixels
+ * (VFB_NO_BUFFER for none), a buffer's size in pixels and the row pitch. */
+void vfb_buffers(uint32_t rgb_base[3], uint32_t *bufpixels, uint32_t *rowpixels);
 int vfb_front_dropped(void);
+/* Pure helpers of the triangle fill, shared with the shadow renderer (voodoo_hd.c), which
+ * redraws a triangle from its event by the same rules: poly.h's round_coordinate and
+ * clamped_argb of one iterated colour component. */
+int32_t vfb_round_coord(float v);
+int32_t vfb_iter_clamp(int32_t iter, uint32_t fbzcp);
 
 /* The frame-buffer memory for the pixel pipeline (voodoo_pix.c): VFB_PIXELS is the 2 MB in
  * 16-bit pixels, VFB_NO_BUFFER a buffer base that is not mapped. vfb_peek reads pixel p;
@@ -262,6 +300,31 @@ void pix_target(uint32_t rgb_base, uint32_t aux_base, uint32_t rowpixels);
 void pix_scanline(void);
 int pix_draw(const struct pix_in *in);
 const char *pix_stop(void);
+/* The mode words the pipeline reads for a pixel, as a draw event carries them (vdraw.h), so a
+ * consumer runs the pipeline on a draw's own state rather than on the live registers:
+ * fbzMode, fbzColorPath, alphaMode, fogMode, zaColor, color0, color1, chromaKey, fogColor,
+ * stipple and the fog table, entry e as {blend, delta} (fogTable register e / 2, its high
+ * half for an odd e). The table has a 65th entry because the W pseudo-float reaches 0x10000
+ * (compute_wfloat), whose entry 64 the card's draw reads from the register after the table. */
+struct pix_modes {
+    uint32_t fbz, cp, alpha, fog, zacolor, color0, color1, chromakey, fogcolor, stipple;
+    uint8_t fogtable[65][2];
+};
+/* pix_modes_live: the mode words as the registers hold them now (machine thread). */
+void pix_modes_live(struct pix_modes *m);
+/* pix_draw_hd: a pixel through the pipeline in the shadow renderer's mode (voodoo_hd.c), on
+ * modes m and the target (rgb_base, aux_base, rowpixels) instead of the live state: sample
+ * `sub` of pixel (in->x, in->y) in `mem` (n samples a pixel, pixel p's sample k at p * n + k),
+ * reading and writing its 24-bit colour and 16-bit depth, with no dither, no stop and the
+ * stipple's pattern form only. It touches no state of the card's own draw, so it may run on
+ * another thread than the machine's. */
+struct pix_hd {
+    const struct pix_modes *m;
+    uint32_t rgb_base, aux_base, rowpixels;
+    uint32_t *mem;
+    uint32_t n;
+};
+int pix_draw_hd(const struct pix_hd *t, const struct pix_in *in, int sub);
 /* vfb_pix_setup points the pipeline at the current draw buffer (voodoo_fb.c), for a test that
  * drives pix_draw directly (tests/harness/hw_driver.c). */
 void vfb_pix_setup(void);
@@ -323,6 +386,43 @@ int tmu_capability(void);
 uint32_t tmu_census(uint32_t modes[3]);
 void tmu_iter_start(struct tmu_iter *it, int32_t dx, int32_t dy);
 void tmu_iter_step(struct tmu_iter *it);
+/* TMU0's state as a draw saw it, for a draw event (vdraw.h): the registers the texel path
+ * reads (textureMode, tLOD, tDetail, the four texBaseAddr, trexInit1, the 24 nccTable words),
+ * S, T and W with their gradients and this triangle's sub-pixel shift (MAME's internal
+ * formats), the two palettes, and tex_gen, the texture-memory generation (tmu_tex_generation)
+ * the draw saw. The texel functions below take one, so a consumer samples a draw's own state. */
+struct tmu_snapshot {
+    uint32_t texmode, tlod, tdetail, texbase[4], trexinit1, ncc[24];
+    int64_t starts, startt, startw, dsdx, dtdx, dwdx, dsdy, dtdy, dwdy;
+    int64_t subs, subt, subw;
+    uint32_t palette[2][256];
+    uint32_t tex_gen;
+};
+/* The texture memory's size, and the memory with its written-since-reset bitmap (one bit a
+ * byte), for a VD_RESEED's copy. tmu_tex_generation: bumped by every texture-memory write. */
+#define TMU_TEX_BYTES (4u << 20)
+const uint8_t *tmu_memory(const uint8_t **known);
+uint32_t tmu_tex_generation(void);
+void tmu_snapshot(struct tmu_snapshot *out);
+/* tmu_iter_start_hd: S, T and W of snapshot s at a fractional offset dx, dy (pixels) from
+ * vertex A, stepping 1/scale pixel a sample, with the base LOD log2(scale) finer (the shadow
+ * renderer). tmu_texel_hd: tmu_texel on snapshot s and texture memory mem/known (a consumer's
+ * copy); it touches no live state. */
+void tmu_iter_start_hd(struct tmu_iter *it, const struct tmu_snapshot *s, double dx, double dy,
+                       int scale);
+int tmu_texel_hd(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
+                 const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y);
+/* tmu_decode_level: mip level `lod` (0 to 8) of the texture snapshot s describes, from the
+ * texture memory tex and its written-since-reset bitmap known (a consumer's copy, ruling R11;
+ * no live state is read, so any thread may call it on its own copy), as [r, g, b, a] bytes row
+ * by row into rgba (room for 256 x 256 texels), with its size in *w and *h, and (range not
+ * NULL) the bytes its texels are read from: range[0] the first (an offset into the 4 MB) and
+ * range[1] their count, the range wrapping past the end of the memory. The texture combine is
+ * not applied (it is per pixel). Returns the number of texels holding a byte never written since
+ * reset (decoded from whatever the memory holds), or -1 for a lod past 8 or a TMU sending its
+ * configuration word instead of texels. */
+int tmu_decode_level(const struct tmu_snapshot *s, const uint8_t *tex, const uint8_t *known,
+                     int lod, uint8_t *rgba, int *w, int *h, uint32_t range[2]);
 /* The sub-pixel adjustment (fbzColorPath bit 26) applied to the TMU's S, T and W starts, for
  * vfb_triangle; dxs and dys are 8 - (Ax & 15) and 8 - (Ay & 15). */
 void tmu_subpixel(int32_t dxs, int32_t dys);
@@ -367,6 +467,10 @@ void gun_write(cpu_t *c, uint32_t off, int size, uint32_t value);
 #define GUN_CAL_SCL_X 10
 #define GUN_CAL_SCL_Y 4
 void gun_set_aim(int screen_x, int screen_y, int onscreen, int trigger);
+/* machine thread, once per frame: take the UI's latest aim as the live one; returns it packed */
+uint32_t gun_latch(void);
+/* machine thread: set the live aim directly (an input replay) */
+void gun_set_live(uint32_t packed);
 
 /* --- the sound FIFO and 0x17F00000 (misc.c) --------------------------------------------- */
 

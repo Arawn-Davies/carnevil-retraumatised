@@ -74,7 +74,9 @@
 #include "buildinfo.h" /* $(BUILD)/buildinfo.h: BUILD_COMMIT, BUILD_DATE, BUILD_VERSION */
 #include "../disk/disk.h"
 #include "../hw/hw.h"
+#include "../hw/vdraw.h"
 #include "../loader/loader.h"
+#include "../ui/gpu/gpu.h"
 #include "../ui/ui.h"
 #include "boot_state.h"
 #include "frames.h"
@@ -109,7 +111,8 @@
 #define EXIT_FILES 2
 #define MAX_SCALE 64ull /* a whole-factor window size; past this the window is larger than any screen */
 /* The window's read-out buffer: the largest a visible area can be (as frames.c's MAX_PIXELS). */
-#define WIN_MAX_PIXELS (1u << 20)
+#define WIN_MAX_PIXELS (1u << 22) /* room for the card's frame (voodoo_screen) */
+#define HD_MAX_PIXELS (1u << 23)  /* room for an ENHANCED or GPU frame up to 8x (gpunative) */
 
 static const char USAGE[] = "usage: carnevil --disk FILE [--overlay FILE] [--nvram FILE] "
                             "[--sound-rom FILE [--wav FILE]] [--seconds N | --frames N] [--trace FILE] "
@@ -126,7 +129,8 @@ static struct {
 
 static uint8_t *ram;
 static cpu_t cpu;
-static uint32_t *win_xrgb;        /* the window's frame read-out (--window) */
+static uint32_t *win_xrgb;        /* the window's frame read-out (--window, machine thread) */
+static uint32_t *hd_xrgb;         /* the ENHANCED frame's read-out (--window, render thread) */
 static int audio_on;              /* the DCS audio device opened (--window; audio is optional) */
 static FILE *wav_file;            /* the --wav capture, open for the run (machine thread only) */
 static uint64_t wav_frames;       /* stereo frames written to it so far */
@@ -591,11 +595,130 @@ static void input_script_tick(void)
     }
 }
 
+/* --- input: the per-frame latch, recording and replay --------------------------------------- */
+
+/* Every input the game can see reaches it at the retrace, once per frame, on the machine thread:
+ * input_frame takes the window's (or the input script's) latest gun aim and PORT1 mask as the
+ * live ones (gun_latch, ioasic_port1_latch), and the options menu's cheats are applied right after.
+ * So the game's whole run is a function of (frame number -> gun, PORT1, cheats), and:
+ *
+ *   CARNEVIL_INPUT_RECORD=FILE  writes that function, one line per frame where it changes:
+ *                               "FRAME GUN PORT1 CHEATS" (decimal, then hex), after a header line;
+ *   CARNEVIL_INPUT_REPLAY=FILE  (headless only) sets the live inputs from such a file instead, and
+ *                               applies the window's per-frame patches (the gun calibration and
+ *                               the recorded cheats) as the window did.
+ *
+ * A replay of a window run's recording, on the same disk image, NVRAM and overlay files as they
+ * were when the recording started, runs the game exactly as the window did: a window run with no
+ * input writes the same trace as a headless one (tests/test_window.py), and the input arrives at
+ * the same frames. Copy the NVRAM and overlay before recording; the run changes them. */
+static uint32_t input_frame_no;
+static FILE *rec_file;
+static uint32_t rec_gun;
+static int rec_p1 = -1, rec_cheats = -1;
+struct input_rec { uint32_t frame, gun; uint16_t p1; uint8_t cheats; };
+static struct input_rec *replay;
+static size_t replay_n, replay_i;
+static int replay_on;
+static unsigned replay_cheats;
+
+static void input_rec_close(void)
+{
+    if (rec_file)
+        fclose(rec_file);
+    rec_file = NULL;
+}
+
+/* input_begin: open the recording and/or load the replay named in the environment (run start,
+ * before any frame). A file that cannot be opened or a malformed replay line refuses the run. */
+static void input_begin(void)
+{
+    const char *rec = getenv("CARNEVIL_INPUT_RECORD"), *rep = getenv("CARNEVIL_INPUT_REPLAY");
+    if (rep && *rep) {
+        FILE *f = fopen(rep, "r");
+        char line[256];
+        size_t cap = 0;
+        if (opt.window)
+            refuse("CARNEVIL_INPUT_REPLAY replays headless; run it without --window");
+        if (!f)
+            refuse("%s: %s", rep, strerror(errno));
+        while (fgets(line, sizeof line, f)) {
+            struct input_rec r;
+            unsigned p1, ch;
+            if (line[0] == '#' || line[0] == '\n')
+                continue;
+            if (sscanf(line, "%" SCNu32 " %" SCNx32 " %x %x", &r.frame, &r.gun, &p1, &ch) != 4)
+                refuse("%s: not an input recording line: %.60s", rep, line);
+            r.p1 = (uint16_t)p1;
+            r.cheats = (uint8_t)ch;
+            if (replay_n == cap) {
+                cap = cap ? cap * 2 : 256;
+                replay = realloc(replay, cap * sizeof *replay);
+                if (!replay)
+                    refuse("%s: out of memory", rep);
+            }
+            replay[replay_n++] = r;
+        }
+        fclose(f);
+        replay_on = 1;
+    }
+    if (rec && *rec) {
+        rec_file = fopen(rec, "w");
+        if (!rec_file)
+            refuse("%s: %s", rec, strerror(errno));
+        fprintf(rec_file, "# carnevil input recording v1, build %s: FRAME GUN PORT1 CHEATS\n",
+                BUILD_COMMIT);
+        rt_at_stop(input_rec_close);
+    }
+}
+
+/* input_frame: at each retrace, make the frame's inputs live and return the cheats to apply.
+ * `cheats_now` is the options menu's (window) or 0 (headless). */
+static unsigned input_frame(unsigned cheats_now)
+{
+    uint32_t frame = input_frame_no++, gun;
+    uint16_t p1;
+    unsigned cheats;
+    if (replay_on) {
+        while (replay_i < replay_n && replay[replay_i].frame <= frame) {
+            gun_set_live(replay[replay_i].gun);
+            ioasic_port1_set_live(replay[replay_i].p1);
+            replay_cheats = replay[replay_i].cheats;
+            replay_i++;
+        }
+        return replay_cheats;
+    }
+    gun = gun_latch();
+    p1 = ioasic_port1_latch();
+    cheats = cheats_now;
+    if (rec_file && (gun != rec_gun || (int)p1 != rec_p1 || (int)cheats != rec_cheats)) {
+        fprintf(rec_file, "%" PRIu32 " %08" PRIX32 " %04X %02X\n", frame, gun, (unsigned)p1,
+                cheats);
+        rec_gun = gun;
+        rec_p1 = (int)p1;
+        rec_cheats = (int)cheats;
+    }
+    return cheats;
+}
+
+static void inject_gun_calib(void);
+static void apply_cheats(unsigned on);
+
+/* The headless frame hook of a --wav run or an input replay (machine thread, at the retrace):
+ * the input script, the inputs' latch (or the replay), the window's per-frame patches when
+ * replaying, the WAV drain, and a --dump-frames dump, as the window's tick does. */
 static void wav_frame_tick(void *arg)
 {
+    unsigned cheats;
     (void)arg;
     input_script_tick();
-    wav_drain();
+    cheats = input_frame(0);
+    if (replay_on) {
+        inject_gun_calib();
+        apply_cheats(cheats);
+    }
+    if (opt.wav)
+        wav_drain();
     if (opt.dump)
         frames_dump_frame();
 }
@@ -717,9 +840,8 @@ static void inject_gun_calib(void)
 #define PLAYER_CLIP    0xA0u
 #define PLAYER_IN_PLAY 4u
 
-static void apply_cheats(void)
+static void apply_cheats(unsigned on)
 {
-    unsigned on = ui_cheats();
     if (!on)
         return;
     for (uint32_t p = 0; p < 2; p++) {
@@ -755,22 +877,201 @@ static void pause_wait(void)
     }
 }
 
+/* CARNEVIL_FRAME_STATS (diagnostic): the host time between consecutive frame ticks, without
+ * the pacing's sleep, kept for the run and summarised on stderr at its end: percentiles and the
+ * frames over the board's frame time (where a paced window has to catch up: visible stutter). */
+static struct { int on; uint64_t last, *ms100; size_t n, cap; uint64_t slept; } fstats;
+
+static uint64_t host_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void frame_stats_end(void)
+{
+    size_t over = 0;
+    if (!fstats.n)
+        return;
+    qsort(fstats.ms100, fstats.n, sizeof *fstats.ms100, cmp_u64);
+    for (size_t i = 0; i < fstats.n; i++)
+        over += fstats.ms100[i] > 1852; /* 18.52 ms: the board's 54 Hz frame */
+    fprintf(stderr, "carnevil: frame stats: %zu frames, ms p50 %.2f p90 %.2f p99 %.2f max %.2f, "
+            "%zu over 18.5 ms\n", fstats.n, fstats.ms100[fstats.n / 2] / 100.0,
+            fstats.ms100[fstats.n * 9 / 10] / 100.0, fstats.ms100[fstats.n * 99 / 100] / 100.0,
+            fstats.ms100[fstats.n - 1] / 100.0, over);
+}
+
+static void frame_stats_tick(uint64_t slept_ns)
+{
+    uint64_t now;
+    if (!fstats.on) {
+        if (!getenv("CARNEVIL_FRAME_STATS"))
+            return;
+        fstats.on = 1;
+        rt_at_stop(frame_stats_end);
+        fstats.last = host_ns();
+        return;
+    }
+    now = host_ns();
+    if (fstats.n == fstats.cap) {
+        fstats.cap = fstats.cap ? fstats.cap * 2 : 4096;
+        fstats.ms100 = realloc(fstats.ms100, fstats.cap * sizeof *fstats.ms100);
+    }
+    if (fstats.ms100)
+        fstats.ms100[fstats.n++] = (now - fstats.last - slept_ns) / 10000u;
+    fstats.last = now;
+}
+
+/* CARNEVIL_VDRAW_COUNT (diagnostic): count the draw events the model emits (runtime/hw/vdraw.h)
+ * and write the totals on stderr at the end of the run, one line. It turns the event hooks on
+ * without a renderer, so a run can show the events change nothing the machine does. */
+static void vdraw_count_end(void)
+{
+    char line[256];
+    vdraw_count_line(line, sizeof line);
+    fprintf(stderr, "%s\n", line);
+    vdraw_batch_line(line, sizeof line); /* and the batches, when a renderer took them */
+    if (line[0])
+        fprintf(stderr, "%s\n", line);
+}
+
+static void vdraw_count_begin(void)
+{
+    if (!getenv("CARNEVIL_VDRAW_COUNT"))
+        return;
+    vdraw_count_enable(1);
+    rt_at_stop(vdraw_count_end);
+}
+
+/* CARNEVIL_SNAP_DIR=DIR (diagnostic): every 270th frame the window shows, as DIR/NNNNN.ppm,
+ * exactly what it was handed and took (the card's frame from the machine thread, or the
+ * ENHANCED or GPU renderer's from the render thread; a frame the window drops, ui.h, is not
+ * snapped). window.c adds DIR/pause-K-before.ppm, -held.ppm and -after.ppm around the K-th
+ * Esc pause. Two refinements, for
+ * the GPU tests (tests/test_gpu.py): CARNEVIL_SNAP_FRAMES=N[,N...] snaps those frames instead
+ * of every 270th; CARNEVIL_SNAP_RESIZE=1 snaps as well every frame whose size differs from the
+ * frame shown before it (the first frame after a rescale). These are read once at the start
+ * (snap_begin), before either thread hands a frame. */
+#define SNAP_LIST_MAX 64
+static const char *snap_dir;
+static int snap_list[SNAP_LIST_MAX], snap_list_n, snap_resize;
+static _Atomic unsigned snap_last_size; /* w << 16 | h of the last frame shown */
+
+static void snap_begin(void)
+{
+    const char *s = getenv("CARNEVIL_SNAP_FRAMES"), *r = getenv("CARNEVIL_SNAP_RESIZE");
+    snap_dir = getenv("CARNEVIL_SNAP_DIR");
+    snap_resize = r && strcmp(r, "1") == 0;
+    while (s && *s && snap_list_n < SNAP_LIST_MAX) {
+        char *end;
+        long n = strtol(s, &end, 10);
+        if (end == s || n < 0)
+            break;
+        snap_list[snap_list_n++] = (int)n;
+        s = *end == ',' ? end + 1 : NULL;
+    }
+}
+
+static int snap_wanted(int number, int w, int h)
+{
+    unsigned size = (unsigned)(w & 0xFFFF) << 16 | (unsigned)(h & 0xFFFF);
+    unsigned was = atomic_exchange(&snap_last_size, size);
+    if (snap_resize && was != size)
+        return 1;
+    if (!snap_list_n)
+        return number % 270 == 0;
+    for (int i = 0; i < snap_list_n; i++)
+        if (snap_list[i] == number)
+            return 1;
+    return 0;
+}
+
+static void snap_frame(int number, const uint32_t *xrgb, int w, int h)
+{
+    char path[1024];
+    FILE *fp;
+    const char *dir = snap_dir;
+    if (!dir || !snap_wanted(number, w, h))
+        return;
+    snprintf(path, sizeof path, "%s/%05d.ppm", dir, number);
+    fp = fopen(path, "wb");
+    if (!fp)
+        return;
+    fprintf(fp, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++) {
+        uint8_t px[3] = {(uint8_t)(xrgb[i] >> 16), (uint8_t)(xrgb[i] >> 8), (uint8_t)xrgb[i]};
+        fwrite(px, 1, 3, fp);
+    }
+    fclose(fp);
+}
+
+/* The render thread's consumer (vdraw_consumer_start, --window): every batch, in order, to the
+ * renderers. The CPU ENHANCED renderer takes them (vhd_replay; it does nothing unless an
+ * ENHANCED VD_RESEED is in force) and, once a batch ends with its frame's VD_FRAME, hands that
+ * frame to the window and the snapshots. The GPU backend (runtime/ui/gpu/gpu.h) takes them
+ * too (gpu_replay; it does nothing unless it was opened and a GPU VD_RESEED is in force) and,
+ * when it has a frame read back, hands that instead; whether it does is told to the machine
+ * thread (vhd_gpu_shows), which shows the card's picture until then, and again if the backend
+ * stops (it fails, or a reseed turns it off). The one frame a GPU reseed leaves without a
+ * read-back (a rescale) does not count as stopping: the window keeps the last GPU frame for it,
+ * rather than the machine slipping in one 1x card frame. With CARNEVIL_GPU_NULL=1 the backend
+ * is never opened: the null backend of ruling R4. The window drops a frame older than the one
+ * it holds (ui.h), so where the machine's picture and the render thread's queued frames
+ * overlap at a switch the picture never steps back. */
+static void render_batch(const struct vdraw_batch *b, void *arg)
+{
+    int w = 0, h = 0, number;
+    (void)arg;
+    vhd_replay(b);
+    gpu_replay(b);
+    if (b->frame == VDRAW_NO_FRAME)
+        return;
+    number = voodoo_screen_hd(hd_xrgb, (int)HD_MAX_PIXELS, &w, &h);
+    if (number < 0) {
+        number = gpu_frame(hd_xrgb, (int)HD_MAX_PIXELS, &w, &h);
+        if (number >= 0 || !gpu_drawing())
+            vhd_gpu_shows(number >= 0);
+    }
+    if (number >= 0 && ui_frame(hd_xrgb, number, w, h))
+        snap_frame(number, hd_xrgb, w, h);
+}
+
 /* The card's once-per-frame hook in --window mode (machine thread, at the retrace): end the run
- * if the user has asked to quit, freeze while Esc-paused, hand the displayed frame to the window,
+ * if the user has asked to quit, freeze while Esc-paused, hand the displayed frame to the window
+ * (the card's own; with the ENHANCED renderer on, the render thread hands its frame instead),
  * keep the gun calibration injected, drain the DCS PCM ring to audio, dump it when --dump-frames
  * is also set, then pace to the board's speed unless --unpaced. */
 static void window_frame_tick(void *arg)
 {
     int w = 0, h = 0, number;
+    unsigned cheats;
     (void)arg;
     if (atomic_load(&quit_requested))
         end_window();
     pause_wait(); /* if Esc-paused, block here until resumed / quit -- virtual time stops */
-    number = voodoo_screen(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
-    if (number >= 0)
-        ui_frame(win_xrgb, w, h);
+    cheats = input_frame(ui_cheats()); /* this frame's inputs go live (and are recorded) */
+    {
+        /* CARNEVIL_RENDER_SCRIPT's entries due at this game time, and the card's visible size
+         * for gpunative (window.c); a request lands at this retrace's vhd_apply */
+        uint32_t vw = 0, vh = 0;
+        (void)vvid_visible(&vw, &vh);
+        ui_render_tick(machine.now, vw, vh);
+    }
+    if (!vhd_shows()) { /* the card's own picture */
+        number = voodoo_screen(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
+        if (number >= 0 && ui_frame(win_xrgb, number, w, h))
+            snap_frame(number, win_xrgb, w, h);
+    }
     inject_gun_calib();   /* keep the mouse aim landing the crosshair (game's NVRAM calib is unset) */
-    apply_cheats();       /* the options menu's CHEATS page */
+    apply_cheats(cheats); /* the options menu's CHEATS page */
     gun_debug_readback(); /* CARNEVIL_GUN_DEBUG: observe the game's own gun poll */
     /* drain the DCS PCM ring to the audio device. The drain is lock-free and never blocks the
      * machine thread; a small stack buffer flushes the whole ring in chunks. Until the board is
@@ -785,8 +1086,12 @@ static void window_frame_tick(void *arg)
     }
     if (opt.dump)
         frames_dump_frame();
-    if (!opt.unpaced)
-        pace_frame(voodoo_ps_to_ns(voodoo_frame_time_ps()));
+    {
+        uint64_t t0 = fstats.on ? host_ns() : 0;
+        if (!opt.unpaced)
+            pace_frame(voodoo_ps_to_ns(voodoo_frame_time_ps()));
+        frame_stats_tick(fstats.on ? host_ns() - t0 : 0);
+    }
 }
 
 /* --- the run ------------------------------------------------------------------------------- */
@@ -830,6 +1135,16 @@ static _Noreturn void run_machine(void)
     cmos_load(opt.nvram);
     rt_at_stop(img_flush);
     rt_at_stop(report_sound); /* the PCM the live board streamed, at the end of a --sound-rom run */
+    if (opt.window) {
+        /* the render thread the draw events go to a frame at a time (vdraw.h). Its stop
+         * consumes every batch and joins it, so it never runs past the exit; it is registered
+         * before the count's line, which then counts every batch consumed. */
+        snap_begin();
+        if (vdraw_consumer_start(render_batch, NULL) != 0)
+            refuse("cannot start the render thread");
+        rt_at_stop(vdraw_consumer_stop);
+    }
+    vdraw_count_begin(); /* CARNEVIL_VDRAW_COUNT: the draw events, counted */
     wav_begin();              /* --wav: the capture file, drained once per frame */
     /* from here a host I/O error on the image or the overlay stops, naming the file: it is
      * not the game's disk error, so it must not reach the game as the loader's -1 */
@@ -854,7 +1169,8 @@ static _Noreturn void run_machine(void)
         frames_begin(opt.dump, opt.dump_every);
     /* in --window mode the card's frame hook drives the window (and the dump too, if any), so it
      * takes the hook after frames_begin; the pacing starts here, at the entry (virtual time 0) */
-    if (opt.wav && !opt.window)
+    input_begin();
+    if ((opt.wav || replay_on) && !opt.window)
         voodoo_set_frame_hook(wav_frame_tick, NULL);
     if (opt.window) {
         char aerr[256];
@@ -898,7 +1214,8 @@ int main(int argc, char **argv)
         if (ui_open((int)opt.scale, opt.fullscreen, err, sizeof err) != 0)
             refuse("%s", err);
         win_xrgb = malloc((size_t)WIN_MAX_PIXELS * sizeof *win_xrgb);
-        if (!win_xrgb)
+        hd_xrgb = malloc((size_t)HD_MAX_PIXELS * sizeof *hd_xrgb);
+        if (!win_xrgb || !hd_xrgb)
             refuse("out of memory for the window's frame buffer");
         ui_quit_request(request_quit);
         if (pthread_create(&t, NULL, machine_thread, NULL) != 0)

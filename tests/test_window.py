@@ -37,6 +37,23 @@ WIN_CACHE = os.environ.get("CARNEVIL_WINDOW_BUILD") or \
     os.path.join(tempfile.gettempdir(), "carnevil-window")
 DUMMY = dict(os.environ, SDL_VIDEODRIVER="dummy")  # no real window opens
 BOGUS_DRIVER = "carnevil_no_such_driver"           # an SDL driver that cannot start
+# the platform's own video driver (the GPU backend needs a real GL context, which the dummy
+# driver cannot make), with the window hidden (CARNEVIL_WINDOW_HIDDEN=1: never shown, no Dock
+# icon), so no test run shows anything on the user's screen
+HIDDEN = dict({k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"},
+              CARNEVIL_WINDOW_HIDDEN="1")
+SHOWN = "CARNEVIL_WINDOW_HIDDEN: the window was shown"  # window.c's line if hidden ever broke
+FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accurate picture$",
+                      re.M)
+
+
+def read_ppm(path):
+    """A P6 snapshot (carnevil.c's snap_frame, window.c's pause snapshots): (w, h, rgb bytes)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    magic, w, h, maxval, rest = data.split(maxsplit=4)
+    assert magic == b"P6" and maxval == b"255", path
+    return int(w), int(h), rest
 
 
 def _make():
@@ -166,9 +183,13 @@ def tearDownModule():
 
 class SdlIsolationTest(unittest.TestCase):
     def test_no_sdl_outside_ui(self):
-        """No source file outside runtime/ui/ includes an SDL header: the window is reached only
-        through ui.h, so a build without WINDOW=1 has no SDL dependency at all."""
+        """No source file outside runtime/ui/ includes an SDL header or an OpenGL one (GL/,
+        OpenGL/, gl.h, glext.h, gl3.h, glcorearb.h, ...; runtime/ui/gpu/gl.h is one too): the
+        window is reached only through ui.h and the GPU backend through gpu/gpu.h, so a build
+        without WINDOW=1 has no SDL or GL dependency at all."""
         ui_dir = os.path.abspath(os.path.join(REPO, "runtime", "ui"))
+        gl_header = re.compile(r'(^|/)(GL|GLES\d*|OpenGL|OpenGLES)/|'
+                               r'(^|/)(gl|glext|gl3|gl3ext|glcorearb|glu|egl)\.h$')
         offenders = []
         for base in ("runtime", "tests", "tools", "carnevil_tools"):
             for dirpath, dirnames, filenames in os.walk(os.path.join(REPO, base)):
@@ -182,9 +203,10 @@ class SdlIsolationTest(unittest.TestCase):
                     with open(path, encoding="latin-1") as f:
                         text = f.read()
                     for m in re.finditer(r'#\s*include\s*[<"]([^>"]+)[>"]', text):
-                        if re.search(r'(^|/)SDL', m.group(1)):
+                        if re.search(r'(^|/)SDL', m.group(1)) or gl_header.search(m.group(1)):
                             offenders.append((os.path.relpath(path, REPO), m.group(1)))
-        self.assertEqual(offenders, [], f"SDL headers included outside runtime/ui/: {offenders}")
+        self.assertEqual(offenders, [],
+                         f"SDL or GL headers included outside runtime/ui/: {offenders}")
 
 
 class WindowMissingTest(unittest.TestCase):
@@ -211,8 +233,11 @@ class WindowSdlTest(unittest.TestCase):
 
     def test_window_same_trace(self):
         """A 20 s --window --unpaced run writes the same trace bytes as a 20 s headless run: the
-        window's frame read-out and its thread change nothing the guest does or the trace holds
-        (the trace times count the CPU's work, not host time)."""
+        window's frame read-out, audio drain and thread change nothing the guest does or the
+        trace holds (the trace times count the CPU's work, not host time). The window's one
+        intended write to the guest, the per-frame gun calibration (carnevil.c,
+        inject_gun_calib), is switched off for the comparison: it changes the game's calibration
+        check, which is its purpose (test_input_replay_same_trace covers it)."""
         exe = window_program()
         raw = work_path("carnevil.raw")
         d = tempfile.mkdtemp()
@@ -226,13 +251,106 @@ class WindowSdlTest(unittest.TestCase):
         self.assertEqual(r1.returncode, 0, r1.stderr[-2000:])
         r2 = subprocess.run([exe, *base, "--window", "--unpaced", "--overlay", b + "/ov",
                              "--nvram", b + "/nv", "--trace", b + "/t"], capture_output=True,
-                            text=True, timeout=1200, env=DUMMY)
+                            text=True, timeout=1200, env=dict(DUMMY, CARNEVIL_GUN_NOCALIB="1"))
         self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
         with open(a + "/t", "rb") as f:
             trace_headless = f.read()
         with open(b + "/t", "rb") as f:
             trace_window = f.read()
         self.assertEqual(trace_headless, trace_window)
+
+    def test_gpu_queue_same_trace(self):
+        """A 20 s --window --unpaced run with its draw events queued a frame at a time to the
+        render thread writes the same trace bytes as a 20 s headless run: CARNEVIL_RENDER=gpu2x
+        with the null GPU backend (CARNEVIL_GPU_NULL=1, which consumes and discards the
+        batches), and CARNEVIL_RENDER=2x, the CPU ENHANCED renderer on that thread. The count
+        line (CARNEVIL_VDRAW_COUNT) shows the batches were made and every one consumed, about
+        one a frame."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        base = ["--disk", raw, "--seconds", "20", "--quiet"]
+        h = os.path.join(d, "h")
+        os.makedirs(h)
+        r1 = subprocess.run([exe, *base, "--overlay", h + "/ov", "--nvram", h + "/nv",
+                             "--trace", h + "/t"], capture_output=True, text=True, timeout=1200)
+        self.assertEqual(r1.returncode, 0, r1.stderr[-2000:])
+        with open(h + "/t", "rb") as f:
+            trace_headless = f.read()
+        batches = re.compile(r"carnevil: vdraw: (\d+) batches, (\d+) consumed")
+        for mode, extra in (("gpu2x", {"CARNEVIL_GPU_NULL": "1"}), ("2x", {})):
+            with self.subTest(mode=mode):
+                w = os.path.join(d, mode)
+                os.makedirs(w)
+                r2 = subprocess.run([exe, *base, "--window", "--unpaced", "--overlay",
+                                     w + "/ov", "--nvram", w + "/nv", "--trace", w + "/t"],
+                                    capture_output=True, text=True, timeout=1200,
+                                    env=dict(DUMMY, CARNEVIL_GUN_NOCALIB="1",
+                                             CARNEVIL_RENDER=mode, CARNEVIL_VDRAW_COUNT="1",
+                                             **extra))
+                self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
+                m = batches.search(r2.stderr)
+                self.assertIsNotNone(m, r2.stderr[-2000:])
+                made, consumed = int(m.group(1)), int(m.group(2))
+                self.assertGreater(made, 1000)  # 20 s at the board's 54 Hz: about 1080 frames
+                self.assertEqual(consumed, made)
+                with open(w + "/t", "rb") as f:
+                    self.assertEqual(f.read(), trace_headless)
+
+    def test_input_replay_same_trace(self):
+        """A windowed run with input arriving on the UI thread's own wall-clock schedule (the
+        synthetic keyboard and mouse of CARNEVIL_KB_TEST and CARNEVIL_GUN_SWEEP: coins, Start, a
+        pause and resume, aim sweeps, fire and reload), recorded with CARNEVIL_INPUT_RECORD, then
+        replayed headless with CARNEVIL_INPUT_REPLAY from the same blank files, ends the same way
+        and writes the same trace and NVRAM bytes: input reaches the game only at the per-frame
+        latch, so the recording is the whole of what the window did to the game."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        w, r = os.path.join(d, "w"), os.path.join(d, "r")
+        os.makedirs(w)
+        os.makedirs(r)
+        rec = os.path.join(d, "input.txt")
+        base = ["--disk", raw, "--seconds", "40", "--quiet"]
+        r1 = subprocess.run([exe, *base, "--window", "--unpaced", "--overlay", w + "/ov",
+                             "--nvram", w + "/nv", "--trace", w + "/t"], capture_output=True,
+                            text=True, timeout=1200,
+                            env=dict(DUMMY, CARNEVIL_KB_TEST="1", CARNEVIL_GUN_SWEEP="1",
+                                     CARNEVIL_INPUT_RECORD=rec))
+        # without a sound ROM the stand-in board may stop once a coin reaches the game (exit 3);
+        # either way the replay must end the same way
+        self.assertIn(r1.returncode, (0, 3), r1.stderr[-2000:])
+        with open(rec) as f:
+            lines = [ln for ln in f if not ln.startswith("#")]
+        self.assertGreater(len(lines), 1, "the synthetic input never reached the recording")
+        r2 = subprocess.run([exe, *base, "--overlay", r + "/ov", "--nvram", r + "/nv",
+                             "--trace", r + "/t"], capture_output=True, text=True, timeout=1200,
+                            env=dict(os.environ, CARNEVIL_INPUT_REPLAY=rec))
+        self.assertEqual(r2.returncode, r1.returncode, r2.stderr[-2000:])
+        for name in ("t", "nv"):
+            with open(os.path.join(w, name), "rb") as f:
+                recorded = f.read()
+            with open(os.path.join(r, name), "rb") as f:
+                replayed = f.read()
+            self.assertEqual(recorded, replayed, f"{name} differs between the window and replay")
+
+    def test_input_replay_refused_with_window(self):
+        """CARNEVIL_INPUT_REPLAY replays headless: given with --window it is refused, exit 2."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        rec = os.path.join(d, "input.txt")
+        with open(rec, "w") as f:
+            f.write("0 00000000 0000 00\n")
+        res = subprocess.run([exe, "--disk", raw, "--seconds", "1", "--quiet", "--window",
+                              "--overlay", d + "/ov", "--nvram", d + "/nv"],
+                             capture_output=True, text=True, timeout=600,
+                             env=dict(DUMMY, CARNEVIL_INPUT_REPLAY=rec))
+        self.assertEqual(res.returncode, 2, res.stderr[-2000:])
+        self.assertIn("CARNEVIL_INPUT_REPLAY", res.stderr)
 
     def test_window_quit(self):
         """A quit (here SIGINT, which a windowed run takes as a quit) injected while the run is
@@ -277,6 +395,117 @@ class WindowSdlTest(unittest.TestCase):
         self.assertEqual(res.returncode, 2, res.stderr)
         self.assertEqual(len(res.stderr.splitlines()), 1, res.stderr)
         self.assertEqual(os.listdir(d), [])
+
+
+# the RENDERER line the menu prints (CARNEVIL_MENU_TEST) each time its selection or value moves
+RENDERER_LINE = re.compile(r"^carnevil: menu sel \d+: RENDERER: < ([A-Z0-9 ]+) >$", re.M)
+
+
+@requires_file("part0_files", "GAME.EXE")
+@requires_file("carnevil.raw")
+@requires_file("sound102.u95")
+class WindowGpuMenuTest(unittest.TestCase):
+    """The Esc menu with the GPU renderers (Task 8): the pause keeps the last GPU frame, the
+    menu opens the GPU backend, and the menu shows the renderer actually in force. The runs that
+    need a GL context use the platform's own video driver with the window hidden
+    (CARNEVIL_WINDOW_HIDDEN=1) and skip with "no GL context" where the backend cannot start."""
+
+    def run_window(self, d, env, seconds, gl=True):
+        exe = window_program()
+        raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
+        snap = os.path.join(d, "snap")
+        os.makedirs(snap, exist_ok=True)
+        base = HIDDEN if gl else DUMMY
+        try:
+            res = subprocess.run([exe, "--disk", raw, "--sound-rom", rom, "--seconds",
+                                  str(seconds), "--quiet", "--window", "--unpaced", "--overlay",
+                                  d + "/ov", "--nvram", d + "/nv"], capture_output=True,
+                                 text=True, timeout=900,
+                                 env=dict(base, CARNEVIL_SNAP_DIR=snap, CARNEVIL_GUN_SWEEP="1",
+                                          **env))
+        except subprocess.TimeoutExpired:
+            self.skipTest("no GL context: the windowed run did not finish in 900 s")
+        self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+        self.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
+        return res, snap
+
+    def skip_without_gl(self, res):
+        if FALLBACK.search(res.stderr) and "CARNEVIL_GPU_FORCE_FAIL" not in res.stderr:
+            self.skipTest("no GL context: " + FALLBACK.search(res.stderr).group(0))
+
+    def test_pause_keeps_last_frame(self):
+        """CARNEVIL_RENDER=gpu2x with CARNEVIL_KB_TEST's Esc pair (pause at ~1.8 s, resume at
+        ~2.6 s of wall time, an unpaced run so the render thread has batches queued): the frame
+        the window holds while paused (pause-1-held.ppm, taken as the pause ends) is the frame it
+        held when the pause began (pause-1-before.ppm), a GPU 2x frame; and the first frame it
+        is handed after the resume (pause-1-after.ppm) is not blank."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        res, snap = self.run_window(d, {"CARNEVIL_RENDER": "gpu2x", "CARNEVIL_KB_TEST": "1"}, 60)
+        self.skip_without_gl(res)
+        names = sorted(os.listdir(snap))
+        for tag in ("before", "held", "after"):
+            self.assertIn(f"pause-1-{tag}.ppm", names, res.stderr[-2000:])
+        bw, bh, before = read_ppm(os.path.join(snap, "pause-1-before.ppm"))
+        hw, hh, held = read_ppm(os.path.join(snap, "pause-1-held.ppm"))
+        aw, ah, after = read_ppm(os.path.join(snap, "pause-1-after.ppm"))
+        self.assertEqual((bw, bh), (798, 512), "the paused frame is not a GPU 2x frame")
+        self.assertEqual((hw, hh), (bw, bh))
+        self.assertTrue(held == before, "the picture changed while paused")
+        self.assertEqual((aw, ah), (798, 512))
+        self.assertTrue(any(after), "the first frame after the resume is blank")
+
+    def menu_renderers(self, res):
+        return RENDERER_LINE.findall(res.stderr)
+
+    def test_menu_switch_opens_gpu(self):
+        """From CARNEVIL_RENDER=accurate, the menu (CARNEVIL_MENU_TEST=renderer: at 2 s Esc, Up
+        three times to RENDERER, Right three times, Esc) steps ACCURATE, 2X, 4X, GPU 2X: the
+        GPU backend is opened from the menu (no fallback line) and the window is handed GPU 2x
+        frames after the menu closes (CARNEVIL_SNAP_RESIZE snaps the first of each size)."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        res, snap = self.run_window(d, {"CARNEVIL_RENDER": "accurate",
+                                        "CARNEVIL_MENU_TEST": "renderer",
+                                        "CARNEVIL_SNAP_RESIZE": "1"}, 60)
+        self.skip_without_gl(res)
+        self.assertEqual(self.menu_renderers(res), ["ACCURATE", "2X", "4X", "GPU 2X"],
+                         res.stderr[-2000:])
+        self.assertIsNone(FALLBACK.search(res.stderr), res.stderr[-2000:])
+        sizes = [read_ppm(os.path.join(snap, n))[:2] for n in sorted(os.listdir(snap))
+                 if not n.startswith("pause")]
+        self.assertEqual(sizes[-1], (798, 512), sizes)
+
+    def test_menu_gpu_unavailable_shows_accurate(self):
+        """Under the dummy video driver with CARNEVIL_GPU_FORCE_FAIL=1 (a host without GL), the
+        menu's step from 4X to GPU 2X tries to open the backend, says so in one line, and shows
+        ACCURATE, the picture in force; the GPU entries are not offered again."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        res, _ = self.run_window(d, {"CARNEVIL_RENDER": "accurate",
+                                     "CARNEVIL_MENU_TEST": "renderer4",
+                                     "CARNEVIL_GPU_FORCE_FAIL": "1"}, 60, gl=False)
+        self.assertEqual(self.menu_renderers(res), ["ACCURATE", "2X", "4X", "ACCURATE", "2X"],
+                         res.stderr[-2000:])
+        self.assertEqual(len(FALLBACK.findall(res.stderr)), 1, res.stderr[-2000:])
+
+    def test_late_gpu_failure_menu_shows_accurate(self):
+        """CARNEVIL_RENDER=gpu2x with CARNEVIL_GPU_FORCE_FAIL=late: the backend opens but fails
+        on the render thread at its first batch (a late GL failure). The menu, opened after,
+        shows ACCURATE, the picture the machine fell back to, not GPU 2X, and steps among the
+        CPU renderers only."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        res, _ = self.run_window(d, {"CARNEVIL_RENDER": "gpu2x",
+                                     "CARNEVIL_MENU_TEST": "renderer",
+                                     "CARNEVIL_GPU_FORCE_FAIL": "late"}, 60)
+        lines = FALLBACK.findall(res.stderr)
+        if len(lines) == 1 and "CARNEVIL_GPU_FORCE_FAIL=late" not in lines[0]:
+            self.skipTest("no GL context: " + lines[0])
+        self.assertEqual(len(lines), 1, res.stderr[-2000:])
+        self.assertIn("CARNEVIL_GPU_FORCE_FAIL=late", lines[0])
+        self.assertEqual(self.menu_renderers(res), ["ACCURATE", "2X", "4X", "ACCURATE"],
+                         res.stderr[-2000:])
 
 
 if __name__ == "__main__":

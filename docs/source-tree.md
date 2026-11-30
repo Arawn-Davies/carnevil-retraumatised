@@ -33,12 +33,14 @@ flowchart LR
 | `runtime/interp/` | The reference interpreter: the safety net for code that was not translated, and the check the recompiler is measured against. |
 | `runtime/loader/` | Native stand-ins for the boot ROM's resident loader: the 29 service slots `GAME.EXE` calls (`slots.c`, `fd.c`, `diskslots.c`) and the devices behind its descriptors (`dev_*.c`: console, CMOS, IOASIC, timers, PCI and DMA, PIC, files). |
 | `runtime/disk/` | The read-only disk image with its write overlay (`image.c`), the game's file system on it (`fs.c`, including the loader's sector-cache timing), and SHA-256 for the revision check. |
-| `runtime/hw/` | The hardware the game touches directly: the bus that routes each address (`bus.c`), the Voodoo 1 (`voodoo*.c`: registers, frame buffer, pixel pipeline, texture unit, video timing, screen output), the gun registers, the sound FIFO (`misc.c`), and the DCS2 sound board (`dcs.c`, `adsp2115*.{c,h}`, adapted from MAME). |
+| `runtime/hw/` | The hardware the game touches directly: the bus that routes each address (`bus.c`), the Voodoo 1 (`voodoo*.c`: registers, frame buffer, pixel pipeline, texture unit, video timing, screen output), the gun registers, the sound FIFO (`misc.c`), and the DCS2 sound board (`dcs.c`, `adsp2115*.{c,h}`, adapted from MAME). Two files serve the window's enhanced picture and change nothing the machine does: `vdraw.{c,h}`, the draw events the Voodoo model emits once it has decoded a draw, batched a frame at a time and handed to the render thread; and `voodoo_hd.c`, the CPU enhanced renderer (2X, 4X), which redraws the frame from those events. |
 | `runtime/ui/` | The window, input and audio with SDL2 (`window.c`, `audio.c`), built only with `WINDOW=1`; `window_none.c` stands in without SDL. |
+| `runtime/ui/gpu/` | The GPU renderer, the only code with OpenGL in it: the GL context and function table (`gl.{c,h}`, loaded through SDL, no loader library), the backend that replays the draw events into render targets and reads the frame back (`gpu.{c,h}`), the texture cache (`texcache.{c,h}`) and the shader that implements the card's pixel pipeline (`shaders.{c,h}`). |
 | `runtime/main/` | The program `carnevil` (`carnevil.c`): options, start-up, the run loop. Also the trace (`trace.c`), frame dumps (`frames.c`) and real-time pacing (`pace.c`). |
 | `runtime/stub/` | Small test programs: a stub runtime for the link check, the smoke run to the first loader call, and the replay of functions MAME captured. |
 | `tools/mame/` | Lua scripts run inside MAME 0.276, and their Python readers, that record the facts the tests compare against ([tools/mame/README.md](../tools/mame/README.md)). |
 | `tools/fetch_sdl.py` | Downloads the one pinned SDL2 release for `make sdl` and checks its SHA-256. |
+| `tools/gpu_compare.py` | Compares two folders of frame snapshots (`CARNEVIL_SNAP_DIR`), such as the GPU renderer's against the CPU enhanced renderer's: PSNR, the share of pixels more than 8 apart, the largest difference. |
 | `tests/` | `unittest`, standard library only. Synthetic fixtures need no game files; the checks against your own files and against MAME's captures skip when those files are missing. |
 | `docs/` | Guides (this page, [how it works](how-it-works.md), [getting started](getting-started.md)), the analysis notes in `docs/analysis/`, and the design and plans in `docs/superpowers/`. |
 
@@ -69,6 +71,11 @@ flowchart TB
     end
     DISK["runtime/disk<br/>image + overlay, file system"]
     UI["runtime/ui: SDL2 window,<br/>input, audio"]
+    subgraph RND["render thread (--window, enhanced picture only)"]
+        VD["hw/vdraw: draw events,<br/>a batch a frame"]
+        HD["hw/voodoo_hd:<br/>CPU 2X / 4X"]
+        GPU["ui/gpu: OpenGL<br/>GPU 2X / 4X / NATIVE"]
+    end
 
     F -->|"loads/stores outside RAM"| BUS
     BUS --> VOO & GUN & DCS
@@ -79,6 +86,9 @@ flowchart TB
     CLK --> IRQ --> F
     VOO -->|"retrace = VBLANK"| CLK
     VOO -->|frames| UI
+    VOO -->|"decoded draws"| VD
+    VD --> HD & GPU
+    HD & GPU -->|"enhanced frames"| UI
     DCS -->|PCM| UI
     UI -->|"mouse, pad, keys"| GUN & DEV
 ```

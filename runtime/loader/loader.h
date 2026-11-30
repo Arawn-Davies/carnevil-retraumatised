@@ -82,6 +82,10 @@ void ioasic_set_inputs(const uint16_t ports[4]);
  * thread's 0x6901 read, AND'd under the measured/injected base. A single atomic word (UI thread
  * writes, machine thread reads), so there is no data race with ports[]. */
 void ioasic_live_clear_port1(uint16_t mask);
+/* machine thread, once per frame: take the UI's latest mask as the live one; returns it */
+uint16_t ioasic_port1_latch(void);
+/* machine thread: set the live mask directly (an input replay) */
+void ioasic_port1_set_live(uint16_t mask);
 
 /* --- between runtime/loader's files ------------------------------------------------------ */
 

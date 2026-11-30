@@ -1,7 +1,11 @@
-# The unit tests on a clean checkout: no game files, no MAME captures, no SDL build.
+# The unit tests on a clean checkout: no game files, no MAME captures.
 # The checks that need your own disk image, boot ROM or MAME captures skip (their skip
 # messages name the file), so this covers the tools, the recompiler, the interpreter, the
 # runtime's device models and the C build, on Apple clang (macOS) and GCC (Linux).
+# The GPU renderer's tests (tests/test_gpu.py, through tests/harness/gpu_driver.c and the
+# SDL2 the tests build project-local) need a real GL context: on Linux, Mesa's software
+# renderer (llvmpipe) under a virtual X server (Xvfb) gives one; on macOS the tests skip with
+# "no GL context" where the runner cannot make one.
 name: tests
 
 on:
@@ -30,7 +34,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # Linux only: Xvfb and Mesa's DRI drivers (llvmpipe) for the GL tests, glxinfo to log
+      # the renderer, and the headers SDL2's own configure needs to build its X11 driver with
+      # OpenGL/GLX (X11 and Xext; GL/gl.h and GL/glx.h from libgl-dev: without them SDL builds
+      # and every GL test skips with "SDL not configured with OpenGL/GLX support")
+      - name: GL for the GPU tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth mesa-utils libgl1-mesa-dri libgl-dev libx11-dev libxext-dev
+          xvfb-run -a -s "-screen 0 1280x1024x24" glxinfo -B
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
       - name: make test
         run: |
           mkdir -p "$RUNNER_TEMP/work"
-          make test CARNEVIL_WORK="$RUNNER_TEMP/work"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a -s "-screen 0 1280x1024x24" make test CARNEVIL_WORK="$RUNNER_TEMP/work"
+          else
+            make test CARNEVIL_WORK="$RUNNER_TEMP/work"
+          fi
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"

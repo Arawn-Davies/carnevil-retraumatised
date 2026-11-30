@@ -18,14 +18,21 @@
  * Voodoo 2's 8-bit. Trilinear filtering (textureMode bit 30) is the one texture feature left
  * unimplemented; no triangle of the capture enables it, so it stays a drop reason that never
  * fires.
+ *
+ * The state the texel path reads is kept as a struct tmu_snapshot (t.live), so a draw event
+ * (vdraw.h) carries a plain copy of it, and the texel functions take a snapshot and a texture
+ * memory: the card's own draw passes the live ones, the shadow renderer a draw's copy and its
+ * own memory, sharing every rule. Every texture-memory write bumps a generation and is sent
+ * as a VD_TEX_WRITE event, so consumers can keep a copy of the memory and know when it moved.
  */
 #include <math.h>
 #include <string.h>
 
 #include "hw.h"
+#include "vdraw.h"
 
 /* Texture memory: set_tmumem(4, 0) in MAME's seattle.cpp (one TMU, 4 MB). */
-#define TEX_BYTES (4u << 20)
+#define TEX_BYTES TMU_TEX_BYTES
 #define TEX_MASK (TEX_BYTES - 1u)
 /* texBaseAddr is in units of 8 bytes, 20 bits (MAME's tmu_state: basemask 0xFFFFF, shift 3) */
 #define BASE_MASK 0xFFFFFu
@@ -68,19 +75,41 @@
 
 static struct {
     uint32_t reg[NREGS_VOODOO];
-    /* S and T in 32.32, W in 16.32 (MAME: 14.18 << 14, 2.30 << 2, floats to .32) */
-    int64_t starts, startt, startw, dsdx, dtdx, dwdx, dsdy, dtdy, dwdy;
-    int64_t subs, subt, subw; /* this triangle's sub-pixel shift (MAME's per-triangle copy) */
-    /* The two palettes the NCC table registers alias when their top bit is set (MAME's
-     * tmu_state::ncc_w): [0] the RGB palette, [1] the ARGB one. */
-    uint32_t palette[2][256];
+    /* What the texel path reads (hw.h's struct tmu_snapshot): the texture registers; S and T
+     * in 32.32, W in 16.32 (MAME: 14.18 << 14, 2.30 << 2, floats to .32); this triangle's
+     * sub-pixel shift (MAME's per-triangle copy); the two palettes the NCC table registers
+     * alias when their top bit is set (MAME's tmu_state::ncc_w: [0] the RGB palette, [1] the
+     * ARGB one); and the texture-memory generation. */
+    struct tmu_snapshot live;
     uint8_t mem[TEX_BYTES];
     uint8_t known[TEX_BYTES / 8]; /* bytes written since reset */
 } t;
 
+/* A texel source: the state and the memory a fetch reads. */
+struct src {
+    const struct tmu_snapshot *s;
+    const uint8_t *mem, *known;
+};
+
 void tmu_reset(void)
 {
     memset(&t, 0, sizeof t);
+}
+
+const uint8_t *tmu_memory(const uint8_t **known)
+{
+    *known = t.known;
+    return t.mem;
+}
+
+uint32_t tmu_tex_generation(void)
+{
+    return t.live.tex_gen;
+}
+
+void tmu_snapshot(struct tmu_snapshot *out)
+{
+    *out = t.live;
 }
 
 /* A raw IEEE single to a fixed-point value with `bits` fraction bits, as MAME's
@@ -114,39 +143,55 @@ static void ncc_write(uint32_t n, uint32_t value)
         uint32_t r = (value >> 18) & 0x3Fu, g = (value >> 12) & 0x3Fu, b = (value >> 6) & 0x3Fu;
         uint32_t a = value & 0x3Fu;
         uint32_t ex6 = (r << 2 | r >> 4) << 16 | (g << 2 | g >> 4) << 8 | (b << 2 | b >> 4);
-        t.palette[0][index] = 0xFF000000u | (value & 0xFFFFFFu);
-        t.palette[1][index] = (a << 2 | a >> 4) << 24 | ex6;
+        t.live.palette[0][index] = 0xFF000000u | (value & 0xFFFFFFu);
+        t.live.palette[1][index] = (a << 2 | a >> 4) << 24 | ex6;
         return;
     }
     t.reg[n] = value;
+    t.live.ncc[regindex] = value;
 }
 
 void tmu_reg_write(uint32_t n, uint32_t value)
 {
+    struct tmu_snapshot *l = &t.live;
     switch (n) {
-    case R_STARTS: t.starts = shifted(value, 14); return;
-    case R_STARTT: t.startt = shifted(value, 14); return;
-    case R_DSDX: t.dsdx = shifted(value, 14); return;
-    case R_DTDX: t.dtdx = shifted(value, 14); return;
-    case R_DSDY: t.dsdy = shifted(value, 14); return;
-    case R_DTDY: t.dtdy = shifted(value, 14); return;
-    case R_STARTW: t.startw = shifted(value, 2); return;
-    case R_DWDX: t.dwdx = shifted(value, 2); return;
-    case R_DWDY: t.dwdy = shifted(value, 2); return;
-    case R_FSTARTS: t.starts = voodoo_float_fixed(value, 32); return;
-    case R_FSTARTT: t.startt = voodoo_float_fixed(value, 32); return;
-    case R_FDSDX: t.dsdx = voodoo_float_fixed(value, 32); return;
-    case R_FDTDX: t.dtdx = voodoo_float_fixed(value, 32); return;
-    case R_FDSDY: t.dsdy = voodoo_float_fixed(value, 32); return;
-    case R_FDTDY: t.dtdy = voodoo_float_fixed(value, 32); return;
-    case R_FSTARTW: t.startw = voodoo_float_fixed(value, 32); return;
-    case R_FDWDX: t.dwdx = voodoo_float_fixed(value, 32); return;
-    case R_FDWDY: t.dwdy = voodoo_float_fixed(value, 32); return;
+    case R_STARTS: l->starts = shifted(value, 14); return;
+    case R_STARTT: l->startt = shifted(value, 14); return;
+    case R_DSDX: l->dsdx = shifted(value, 14); return;
+    case R_DTDX: l->dtdx = shifted(value, 14); return;
+    case R_DSDY: l->dsdy = shifted(value, 14); return;
+    case R_DTDY: l->dtdy = shifted(value, 14); return;
+    case R_STARTW: l->startw = shifted(value, 2); return;
+    case R_DWDX: l->dwdx = shifted(value, 2); return;
+    case R_DWDY: l->dwdy = shifted(value, 2); return;
+    case R_FSTARTS: l->starts = voodoo_float_fixed(value, 32); return;
+    case R_FSTARTT: l->startt = voodoo_float_fixed(value, 32); return;
+    case R_FDSDX: l->dsdx = voodoo_float_fixed(value, 32); return;
+    case R_FDTDX: l->dtdx = voodoo_float_fixed(value, 32); return;
+    case R_FDSDY: l->dsdy = voodoo_float_fixed(value, 32); return;
+    case R_FDTDY: l->dtdy = voodoo_float_fixed(value, 32); return;
+    case R_FSTARTW: l->startw = voodoo_float_fixed(value, 32); return;
+    case R_FDWDX: l->dwdx = voodoo_float_fixed(value, 32); return;
+    case R_FDWDY: l->dwdy = voodoo_float_fixed(value, 32); return;
     default:
-        if (n >= R_NCCTABLE && n <= R_NCCTABLE + 23u)
+        if (n >= R_NCCTABLE && n <= R_NCCTABLE + 23u) {
             ncc_write(n, value);
-        else if (n < NREGS_VOODOO)
-            t.reg[n] = value;
+            return;
+        }
+        if (n >= NREGS_VOODOO)
+            return;
+        t.reg[n] = value;
+        /* the texel path's registers, kept in the snapshot form too */
+        if (n == R_TEXMODE)
+            l->texmode = value;
+        else if (n == R_TLOD)
+            l->tlod = value;
+        else if (n == R_TDETAIL)
+            l->tdetail = value;
+        else if (n >= R_TEXBASE && n <= R_TEXBASE + 3u)
+            l->texbase[n - R_TEXBASE] = value;
+        else if (n == R_TREXINIT1)
+            l->trexinit1 = value;
     }
 }
 
@@ -164,9 +209,9 @@ static uint32_t field(uint32_t v, int lo, int bits)
     return (v >> lo) & ((1u << bits) - 1u);
 }
 
-static void layout(struct layout *l)
+static void layout(const struct tmu_snapshot *s, struct layout *l)
 {
-    uint32_t lod = t.reg[R_TLOD], mode = t.reg[R_TEXMODE], det = t.reg[R_TDETAIL];
+    uint32_t lod = s->tlod, mode = s->texmode, det = s->tdetail;
     uint32_t bppscale = field(mode, 8, 4) >> 3, base;
     l->lodmin = (int32_t)(field(lod, 0, 6) << 6);
     l->lodmax = (int32_t)(field(lod, 6, 6) << 6);
@@ -179,13 +224,12 @@ static void layout(struct layout *l)
         l->hmask >>= field(lod, 21, 2);
     else
         l->wmask >>= field(lod, 21, 2);
-    base = (t.reg[R_TEXBASE] & BASE_MASK) << BASE_SHIFT;
+    base = (s->texbase[0] & BASE_MASK) << BASE_SHIFT;
     l->lodoffset[0] = base & TEX_MASK;
     if (field(lod, 24, 1) && field(lod, 28, 4) == 0) { /* tmultibaseaddr */
         for (int i = 1; i <= 3; i++)
-            l->lodoffset[i] = ((t.reg[R_TEXBASE + (uint32_t)i] & BASE_MASK) << BASE_SHIFT) &
-                              TEX_MASK;
-        base = (t.reg[R_TEXBASE + 3] & BASE_MASK) << BASE_SHIFT;
+            l->lodoffset[i] = ((s->texbase[i] & BASE_MASK) << BASE_SHIFT) & TEX_MASK;
+        base = (s->texbase[3] & BASE_MASK) << BASE_SHIFT;
     } else {
         for (int i = 1; i <= 3; i++) {
             if (l->lodmask & (1u << (i - 1)))
@@ -225,11 +269,21 @@ const char *tmu_tex_write(uint32_t off, uint32_t value)
                 (value << 24);
     if (field(tlod, 26, 1)) /* tdata_swap */
         value = (value >> 16) | (value << 16);
-    layout(&l);
+    layout(&t.live, &l);
     addr = (l.lodoffset[lod] + ((bpt * (tt * ((l.wmask >> lod) + 1) + ts)) & ~3u)) & TEX_MASK;
     for (uint32_t i = 0; i < 4; i++) {
         t.mem[addr + i] = (uint8_t)(value >> (8 * i));
         t.known[(addr + i) / 8] |= (uint8_t)(1u << ((addr + i) % 8));
+    }
+    t.live.tex_gen++;
+    if (vdraw_on()) { /* the four bytes as placed, for a consumer's copy of the memory */
+        struct vdraw_event e;
+        e.kind = VD_TEX_WRITE;
+        e.u.tex.addr = addr;
+        for (uint32_t i = 0; i < 4; i++)
+            e.u.tex.bytes[i] = t.mem[addr + i];
+        e.u.tex.tex_gen = t.live.tex_gen;
+        vdraw_emit(&e);
     }
     return NULL;
 }
@@ -303,10 +357,10 @@ static int32_t fast_log2(double value, int fracbits)
 
 /* The per-triangle base LOD from the S/T gradients (.32 each), the log2 of the larger of the
  * squared X and Y steps, halved. */
-static int32_t compute_lodbase(void)
+static int32_t compute_lodbase(const struct tmu_snapshot *s)
 {
-    double fdsdx = (double)t.dsdx, fdsdy = (double)t.dsdy;
-    double fdtdx = (double)t.dtdx, fdtdy = (double)t.dtdy;
+    double fdsdx = (double)s->dsdx, fdsdy = (double)s->dsdy;
+    double fdtdx = (double)s->dtdx, fdtdy = (double)s->dtdy;
     double texdx = fdsdx * fdsdx + fdtdx * fdtdx;
     double texdy = fdsdy * fdsdy + fdtdy * fdtdy;
     double maxval = texdx > texdy ? texdx : texdy;
@@ -317,16 +371,36 @@ static int32_t compute_lodbase(void)
 
 void tmu_iter_start(struct tmu_iter *it, int32_t dx, int32_t dy)
 {
-    it->s = (double)(int64_t)((uint64_t)t.starts + (uint64_t)t.subs +
-                              (uint64_t)dy * (uint64_t)t.dsdy + (uint64_t)dx * (uint64_t)t.dsdx);
-    it->t = (double)(int64_t)((uint64_t)t.startt + (uint64_t)t.subt +
-                              (uint64_t)dy * (uint64_t)t.dtdy + (uint64_t)dx * (uint64_t)t.dtdx);
-    it->w = (double)(int64_t)((uint64_t)t.startw + (uint64_t)t.subw +
-                              (uint64_t)dy * (uint64_t)t.dwdy + (uint64_t)dx * (uint64_t)t.dwdx);
-    it->ds = (double)t.dsdx;
-    it->dt = (double)t.dtdx;
-    it->dw = (double)t.dwdx;
-    it->lodbase = compute_lodbase();
+    const struct tmu_snapshot *l = &t.live;
+    it->s = (double)(int64_t)((uint64_t)l->starts + (uint64_t)l->subs +
+                              (uint64_t)dy * (uint64_t)l->dsdy + (uint64_t)dx * (uint64_t)l->dsdx);
+    it->t = (double)(int64_t)((uint64_t)l->startt + (uint64_t)l->subt +
+                              (uint64_t)dy * (uint64_t)l->dtdy + (uint64_t)dx * (uint64_t)l->dtdx);
+    it->w = (double)(int64_t)((uint64_t)l->startw + (uint64_t)l->subw +
+                              (uint64_t)dy * (uint64_t)l->dwdy + (uint64_t)dx * (uint64_t)l->dwdx);
+    it->ds = (double)l->dsdx;
+    it->dt = (double)l->dtdx;
+    it->dw = (double)l->dwdx;
+    it->lodbase = compute_lodbase(l);
+}
+
+/* The shadow renderer's start (voodoo_hd.c), on a draw's snapshot: S, T and W at a fractional
+ * offset from vertex A, in double throughout (no 64-bit wrap: these are display-only samples),
+ * the X step a 1/scale of a pixel's, and the base LOD log2(scale) finer (24.8: 256 a
+ * doubling), so a texture is sampled from the mipmap level that matches the finer grid. */
+void tmu_iter_start_hd(struct tmu_iter *it, const struct tmu_snapshot *s, double dx, double dy,
+                       int scale)
+{
+    int32_t shift = 0;
+    for (int k = scale; k > 1; k >>= 1)
+        shift += 256;
+    it->s = (double)(s->starts + s->subs) + dy * (double)s->dsdy + dx * (double)s->dsdx;
+    it->t = (double)(s->startt + s->subt) + dy * (double)s->dtdy + dx * (double)s->dtdx;
+    it->w = (double)(s->startw + s->subw) + dy * (double)s->dwdy + dx * (double)s->dwdx;
+    it->ds = (double)s->dsdx / scale;
+    it->dt = (double)s->dtdx / scale;
+    it->dw = (double)s->dwdx / scale;
+    it->lodbase = compute_lodbase(s) - shift;
 }
 
 /* The sub-pixel adjustment (fbzColorPath bit 26), as MAME's triangle() applies it to every
@@ -337,9 +411,10 @@ void tmu_iter_start(struct tmu_iter *it, int32_t dx, int32_t dy)
  * vfb_triangle calls this once per textured triangle, before the scanlines. */
 void tmu_subpixel(int32_t dxs, int32_t dys)
 {
-    t.subs = ((int64_t)dys * t.dsdy + (int64_t)dxs * t.dsdx) >> 4;
-    t.subt = ((int64_t)dys * t.dtdy + (int64_t)dxs * t.dtdx) >> 4;
-    t.subw = ((int64_t)dys * t.dwdy + (int64_t)dxs * t.dwdx) >> 4;
+    struct tmu_snapshot *l = &t.live;
+    l->subs = ((int64_t)dys * l->dsdy + (int64_t)dxs * l->dsdx) >> 4;
+    l->subt = ((int64_t)dys * l->dtdy + (int64_t)dxs * l->dtdx) >> 4;
+    l->subw = ((int64_t)dys * l->dwdy + (int64_t)dxs * l->dwdx) >> 4;
 }
 
 void tmu_iter_step(struct tmu_iter *it)
@@ -360,9 +435,9 @@ static int32_t to_s32(double v)
     return (int32_t)v;
 }
 
-static int tex_known(uint32_t addr)
+static int tex_known(const struct src *src, uint32_t addr)
 {
-    return t.known[addr / 8] >> (addr % 8) & 1u;
+    return src->known[addr / 8] >> (addr % 8) & 1u;
 }
 
 static int32_t sclamp(int32_t v, int32_t lo, int32_t hi)
@@ -398,13 +473,13 @@ static int32_t sext9(uint32_t v)
 
 /* The index-th entry of the selected NCC table (MAME's rasterizer_palette::compute_ncc): the
  * intensity from the 16 Y bytes, offset by the I and Q colourings. */
-static uint32_t ncc_texel(uint32_t index)
+static uint32_t ncc_texel(const struct tmu_snapshot *s, uint32_t index)
 {
-    uint32_t base = R_NCCTABLE + 12u * field(t.reg[R_TEXMODE], 5, 1);
+    uint32_t base = 12u * field(s->texmode, 5, 1); /* table 0 or 1, as nccTable indices */
     uint32_t j = (index >> 4) & 0xFu; /* the Y byte, over the four Y registers, little-endian */
-    int32_t y = (int32_t)((t.reg[base + (j >> 2)] >> (8u * (j & 3u))) & 0xFFu);
-    uint32_t i = t.reg[base + 4u + ((index >> 2) & 3u)];
-    uint32_t q = t.reg[base + 8u + (index & 3u)];
+    int32_t y = (int32_t)((s->ncc[base + (j >> 2)] >> (8u * (j & 3u))) & 0xFFu);
+    uint32_t i = s->ncc[base + 4u + ((index >> 2) & 3u)];
+    uint32_t q = s->ncc[base + 8u + (index & 3u)];
     int32_t r = sclamp(y + sext9(i >> 18) + sext9(q >> 18), 0, 255);
     int32_t g = sclamp(y + sext9(i >> 9) + sext9(q >> 9), 0, 255);
     int32_t b = sclamp(y + sext9(i) + sext9(q), 0, 255);
@@ -414,45 +489,46 @@ static uint32_t ncc_texel(uint32_t index)
 /* Decode one raw texel (a byte for the 8-bit formats, a 16-bit word for the rest) to ARGB. For
  * the formats whose high byte is a straight alpha (8, 9, 13, 14, 15) the low byte is looked up
  * and the high byte replaces the alpha, as MAME's lookup_single_texel does. */
-static uint32_t decode(uint32_t format, uint32_t raw)
+static uint32_t decode(const struct tmu_snapshot *st, uint32_t format, uint32_t raw)
 {
     uint32_t lo = raw & 0xFFu, hi = (raw >> 8) & 0xFFu;
     switch (format) {
     case 0: return argb(0xFF, pal(lo >> 5, 3), pal(lo >> 2, 3), pal(lo, 2));
-    case 1: return ncc_texel(lo);
+    case 1: return ncc_texel(st, lo);
     case 2: return argb(lo, lo, lo, lo);
     case 3: return argb(0xFF, lo, lo, lo);
     case 4: return argb(pal(lo >> 4, 4), pal(lo, 4), pal(lo, 4), pal(lo, 4));
-    case 5: return t.palette[0][lo];
-    case 6: return t.palette[1][lo];
-    case 7: return t.palette[0][lo];
+    case 5: return st->palette[0][lo];
+    case 6: return st->palette[1][lo];
+    case 7: return st->palette[0][lo];
     case 8: return argb(hi, pal(lo >> 5, 3), pal(lo >> 2, 3), pal(lo, 2));
-    case 9: return (ncc_texel(lo) & 0xFFFFFFu) | hi << 24;
+    case 9: return (ncc_texel(st, lo) & 0xFFFFFFu) | hi << 24;
     case 10: return argb(0xFF, pal(raw >> 11, 5), pal(raw >> 5, 6), pal(raw, 5));
     case 11: return argb(pal(raw >> 15, 1), pal(raw >> 10, 5), pal(raw >> 5, 5), pal(raw, 5));
     case 12: return argb(pal(raw >> 12, 4), pal(raw >> 8, 4), pal(raw >> 4, 4), pal(raw, 4));
     case 13: return argb(hi, lo, lo, lo);
-    case 14: return (t.palette[0][lo] & 0xFFFFFFu) | hi << 24;
-    default: return (t.palette[0][lo] & 0xFFFFFFu) | hi << 24;
+    case 14: return (st->palette[0][lo] & 0xFFFFFFu) | hi << 24;
+    default: return (st->palette[0][lo] & 0xFFFFFFu) | hi << 24;
     }
 }
 
 /* Fetch and decode the texel at integer (s, t) of the given LOD base; marks *known clear if
  * either byte of the texel was never written since reset. */
-static uint32_t lookup_texel(uint32_t format, uint32_t texbase, int32_t s, int32_t tc,
-                             int *known)
+static uint32_t lookup_texel(const struct src *src, uint32_t format, uint32_t texbase, int32_t s,
+                             int32_t tc, int *known)
 {
     uint32_t a;
     if (format < 8) {
         a = (texbase + (uint32_t)(tc + s)) & TEX_MASK;
-        if (!tex_known(a))
+        if (!tex_known(src, a))
             *known = 0;
-        return decode(format, t.mem[a]);
+        return decode(src->s, format, src->mem[a]);
     }
     a = (texbase + 2u * (uint32_t)(tc + s)) & TEX_MASK;
-    if (!tex_known(a) || !tex_known((a + 1u) & TEX_MASK))
+    if (!tex_known(src, a) || !tex_known(src, (a + 1u) & TEX_MASK))
         *known = 0;
-    return decode(format, (uint32_t)t.mem[a] | (uint32_t)t.mem[(a + 1u) & TEX_MASK] << 8);
+    return decode(src->s, format,
+                  (uint32_t)src->mem[a] | (uint32_t)src->mem[(a + 1u) & TEX_MASK] << 8);
 }
 
 /* rgbaint_t::bilinear_filter_rgbaint (MAME's x86-64 SSE build, rgbsse.h): the 2 x 2 weighted
@@ -486,10 +562,11 @@ static const uint8_t LOD_DITHER[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 1
  * and the LOD from the W, the bias, the per-pixel LOD dither and the min/max clamps (MAME's
  * fetch_texel, first half). x and y are the pixel's screen column and frame-buffer row, for
  * the LOD dither (they reach the dither through the same (y, x) the colour dither uses). */
-static void texel_setup(const struct tmu_iter *it, const struct layout *l, int32_t x, int32_t y,
-                        int32_t *so, int32_t *to, int32_t *lodo, int32_t *ilodo, int *pointo)
+static void texel_setup(const struct tmu_snapshot *st, const struct tmu_iter *it,
+                        const struct layout *l, int32_t x, int32_t y, int32_t *so, int32_t *to,
+                        int32_t *lodo, int32_t *ilodo, int *pointo)
 {
-    uint32_t mode = t.reg[R_TEXMODE];
+    uint32_t mode = st->texmode;
     int32_t s, tc, lod = it->lodbase, ilod;
     if (field(mode, 0, 1)) { /* enable_perspective */
         double recip = 256.0 / it->w;
@@ -526,10 +603,9 @@ static int32_t detail_factor(const struct layout *l, int32_t lod)
 
 /* The texture combine unit in full (MAME's combine_texture): c_local is the fetched texel,
  * c_other the downstream TMU's texel, which is zero on this one-TMU board. */
-static uint32_t combine_texture(uint32_t c_local, uint32_t c_other, const struct layout *l,
-                                int32_t lod)
+static uint32_t combine_texture(uint32_t mode, uint32_t c_local, uint32_t c_other,
+                                const struct layout *l, int32_t lod)
 {
-    uint32_t mode = t.reg[R_TEXMODE];
     int32_t lc[4], oc[4], bl[4], bf[4], ad[4];
     for (int i = 0; i < 4; i++) {
         lc[i] = (int32_t)((c_local >> (8 * (3 - i))) & 0xFFu); /* [a, r, g, b] */
@@ -592,19 +668,20 @@ static uint32_t combine_texture(uint32_t c_local, uint32_t c_other, const struct
  * filtered, and run through the texture combine. Returns -1 when a texel it needs was never
  * written since reset (the pixel's content is then unknown). rgba is [r, g, b, a]. x and y are
  * the pixel's screen column and frame-buffer row, for the per-pixel LOD dither. */
-int tmu_texel(const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y)
+static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[4], int32_t x,
+                 int32_t y)
 {
     struct layout l;
-    uint32_t mode = t.reg[R_TEXMODE], texbase, raw;
+    uint32_t mode = src->s->texmode, texbase, raw;
     int32_t s, tc, lod, ilod, smax, tmax;
     int point, known = 1;
-    if (tmu_config_send()) {
+    if (src->s->trexinit1 & TREXINIT1_SEND_CONFIG) { /* tmu_config_send */
         rgba[0] = rgba[1] = rgba[3] = 0;
         rgba[2] = TMU_CONFIG_WORD;
         return 0;
     }
-    layout(&l);
-    texel_setup(it, &l, x, y, &s, &tc, &lod, &ilod, &point);
+    layout(src->s, &l);
+    texel_setup(src->s, it, &l, x, y, &s, &tc, &lod, &ilod, &point);
     texbase = l.lodoffset[ilod];
     smax = (int32_t)(l.wmask >> ilod);
     tmax = (int32_t)(l.hmask >> ilod);
@@ -619,7 +696,7 @@ int tmu_texel(const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y)
         s &= smax;
         tc &= tmax;
         tc *= smax + 1;
-        raw = lookup_texel(field(mode, 8, 4), texbase, s, tc, &known);
+        raw = lookup_texel(src, field(mode, 8, 4), texbase, s, tc, &known);
     } else {
         int32_t s1, t1;
         uint32_t sfrac, tfrac, c0, c1, c2, c3;
@@ -651,20 +728,67 @@ int tmu_texel(const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y)
         t1 &= tmax;
         tc *= smax + 1;
         t1 *= smax + 1;
-        c0 = lookup_texel(field(mode, 8, 4), texbase, s, tc, &known);
-        c1 = lookup_texel(field(mode, 8, 4), texbase, s1, tc, &known);
-        c2 = lookup_texel(field(mode, 8, 4), texbase, s, t1, &known);
-        c3 = lookup_texel(field(mode, 8, 4), texbase, s1, t1, &known);
+        c0 = lookup_texel(src, field(mode, 8, 4), texbase, s, tc, &known);
+        c1 = lookup_texel(src, field(mode, 8, 4), texbase, s1, tc, &known);
+        c2 = lookup_texel(src, field(mode, 8, 4), texbase, s, t1, &known);
+        c3 = lookup_texel(src, field(mode, 8, 4), texbase, s1, t1, &known);
         raw = bilinear(c0, c1, c2, c3, sfrac, tfrac);
     }
     if (!known)
         return -1;
-    raw = combine_texture(raw, 0, &l, lod);
+    raw = combine_texture(mode, raw, 0, &l, lod);
     rgba[0] = (uint8_t)(raw >> 16); /* r */
     rgba[1] = (uint8_t)(raw >> 8);  /* g */
     rgba[2] = (uint8_t)raw;         /* b */
     rgba[3] = (uint8_t)(raw >> 24); /* a */
     return 0;
+}
+
+int tmu_texel(const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y)
+{
+    struct src src = {&t.live, t.mem, t.known};
+    return texel(&src, it, rgba, x, y);
+}
+
+int tmu_texel_hd(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
+                 const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y)
+{
+    struct src src = {s, mem, known};
+    return texel(&src, it, rgba, x, y);
+}
+
+/* A whole mip level of the texture a snapshot describes, point-fetched texel by texel by the
+ * card's own addressing (lookup_texel) from the texture memory given (a consumer's copy: it
+ * touches no live state), for a consumer that uploads textures whole (the GPU renderer's
+ * cache). */
+int tmu_decode_level(const struct tmu_snapshot *s, const uint8_t *tex, const uint8_t *known,
+                     int lod, uint8_t *rgba, int *w, int *h, uint32_t range[2])
+{
+    struct src src = {s, tex, known};
+    struct layout l;
+    int32_t smax, tmax, unknown = 0;
+    if (lod < 0 || lod > 8 || (s->trexinit1 & TREXINIT1_SEND_CONFIG))
+        return -1;
+    layout(s, &l);
+    smax = (int32_t)(l.wmask >> lod);
+    tmax = (int32_t)(l.hmask >> lod);
+    *w = smax + 1;
+    *h = tmax + 1;
+    if (range) { /* the bytes the level's texels are read from (from the start, mod 4 MB) */
+        range[0] = l.lodoffset[lod];
+        range[1] = (uint32_t)(*w * *h) * (field(s->texmode, 8, 4) < 8 ? 1u : 2u);
+    }
+    for (int32_t tc = 0; tc <= tmax; tc++)
+        for (int32_t sc = 0; sc <= smax; sc++) {
+            int known = 1;
+            uint32_t c = lookup_texel(&src, field(s->texmode, 8, 4), l.lodoffset[lod], sc,
+                                      tc * (smax + 1), &known);
+            uint8_t *o = rgba + 4 * ((size_t)tc * (size_t)(smax + 1) + (size_t)sc);
+            unknown += !known;
+            o[0] = (uint8_t)(c >> 16), o[1] = (uint8_t)(c >> 8), o[2] = (uint8_t)c;
+            o[3] = (uint8_t)(c >> 24);
+        }
+    return unknown;
 }
 
 /* A test hook (tests/harness/hw_driver.c): the perspective-corrected S and T (24.8), the final
@@ -674,6 +798,6 @@ void tmu_probe(const struct tmu_iter *it, int32_t out[4], int32_t x, int32_t y)
 {
     struct layout l;
     int point;
-    layout(&l);
-    texel_setup(it, &l, x, y, &out[0], &out[1], &out[2], &out[3], &point);
+    layout(&t.live, &l);
+    texel_setup(&t.live, it, &l, x, y, &out[0], &out[1], &out[2], &out[3], &point);
 }

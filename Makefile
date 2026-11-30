@@ -73,8 +73,8 @@ LOADER_OBJS := $(patsubst $(ROOT)/runtime/%.c,$(BUILD)/runtime/%.o,$(LOADER_SRCS
 # headers and the adsp_bus vtable; it is built here so the main build enforces -Werror on it,
 # but nothing calls it yet (the SDRC wiring is Task 5), so the run is unchanged.
 HW_SRCS := $(addprefix $(ROOT)/runtime/hw/,bus.c voodoo.c voodoo_video.c voodoo_pci.c \
-           voodoo_fb.c voodoo_pix.c voodoo_tmu.c voodoo_screen.c gun.c misc.c dcs.c \
-           adsp2115.c)
+           voodoo_fb.c voodoo_pix.c voodoo_tmu.c voodoo_screen.c voodoo_hd.c vdraw.c gun.c misc.c \
+           dcs.c adsp2115.c)
 HW_OBJS := $(patsubst $(ROOT)/runtime/%.c,$(BUILD)/runtime/%.o,$(HW_SRCS))
 # the program's main: options, loading, start-up and the observers and trace
 # (runtime/main/carnevil.c, trace.c); they include $(GENERATED)/boot_state.h. pace.c (the
@@ -95,7 +95,14 @@ SDL_CFLAGS := -DHAVE_WINDOW $(shell "$(SDL_CONFIG)" --cflags)
 # the carnevil link already passes -lm; drop sdl2-config's copy so ld gets no duplicate
 SDL_LIBS := $(filter-out -lm,$(shell "$(SDL_CONFIG)" --static-libs))
 endif
-UI_SRCS := $(ROOT)/runtime/ui/window.c $(ROOT)/runtime/ui/audio.c
+# the GPU renderer backend (runtime/ui/gpu/): GL through SDL's context, its entry points loaded
+# with SDL_GL_GetProcAddress; macOS's GL is the OpenGL framework
+ifeq ($(shell uname -s),Darwin)
+SDL_LIBS += -framework OpenGL
+endif
+UI_SRCS := $(ROOT)/runtime/ui/window.c $(ROOT)/runtime/ui/audio.c $(ROOT)/runtime/ui/dither_filter.c \
+           $(ROOT)/runtime/ui/gpu/gl.c $(ROOT)/runtime/ui/gpu/gpu.c \
+           $(ROOT)/runtime/ui/gpu/texcache.c $(ROOT)/runtime/ui/gpu/shaders.c
 else
 UI_SRCS := $(ROOT)/runtime/ui/window_none.c
 endif
@@ -186,12 +193,15 @@ $(TASKS_OBJS): $(INCLUDE)/machine.h $(ROOT)/runtime/core/tasks.h
 $(TASKS_OBJS): C_FLAGS += -pthread
 $(LOADER_OBJS): $(ROOT)/runtime/loader/loader.h $(INCLUDE)/machine.h $(ROOT)/runtime/disk/disk.h \
                 $(ROOT)/runtime/hw/hw.h $(INCLUDE)/le.h
-$(HW_OBJS): $(ROOT)/runtime/hw/hw.h $(INCLUDE)/machine.h
+$(HW_OBJS): $(ROOT)/runtime/hw/hw.h $(ROOT)/runtime/hw/vdraw.h $(INCLUDE)/machine.h
+# vdraw.c's queue and render thread (vdraw.h) use pthreads
+$(BUILD)/runtime/hw/vdraw.o: C_FLAGS += -pthread
 # the ADSP core depends only on its own headers (not hw.h/machine.h)
 $(BUILD)/runtime/hw/adsp2115.o: $(ROOT)/runtime/hw/adsp2115.h $(ROOT)/runtime/hw/adsp2115_ops.h
 $(MAIN_OBJS): $(GENERATED)/boot_state.h $(ROOT)/runtime/main/trace.h $(INCLUDE)/machine.h \
               $(ROOT)/runtime/core/tasks.h $(ROOT)/runtime/disk/disk.h \
-              $(ROOT)/runtime/loader/loader.h $(ROOT)/runtime/hw/hw.h $(INCLUDE)/le.h
+              $(ROOT)/runtime/loader/loader.h $(ROOT)/runtime/hw/hw.h \
+              $(ROOT)/runtime/hw/vdraw.h $(INCLUDE)/le.h
 $(MAIN_OBJS): C_FLAGS += -I "$(GENERATED)"
 # carnevil.c puts the build on the game's boot screen (patch_boot_screen): $(BUILD)/buildinfo.h
 # holds the short commit hash, the build date and the port's version. It is regenerated on every
@@ -210,8 +220,12 @@ $(BUILD)/runtime/main/carnevil.o: C_FLAGS += -I "$(BUILD)"
 .PHONY: FORCE
 FORCE:
 # the window object: ui.h, and (window.c) the SDL cflags sdl2-config records
-$(UI_OBJS): $(ROOT)/runtime/ui/ui.h
+$(UI_OBJS): $(ROOT)/runtime/ui/ui.h $(ROOT)/runtime/ui/gpu/gpu.h $(ROOT)/runtime/ui/gpu/gl.h \
+            $(ROOT)/runtime/ui/gpu/texcache.h $(ROOT)/runtime/ui/gpu/shaders.h \
+            $(ROOT)/runtime/hw/hw.h $(ROOT)/runtime/hw/vdraw.h
 $(UI_OBJS): C_FLAGS += $(SDL_CFLAGS)
+$(BUILD)/runtime/main/carnevil.o: $(ROOT)/runtime/ui/gpu/gpu.h $(ROOT)/runtime/hw/hw.h \
+                                  $(ROOT)/runtime/hw/vdraw.h
 
 $(BUILD)/generated/%.o: $(GENERATED)/%.c $(GENERATED)/funcs.h $(INCLUDE)/recomp.h
 	@mkdir -p "$(@D)"

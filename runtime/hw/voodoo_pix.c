@@ -16,6 +16,12 @@
  * The register values come from voodoo.c (voodoo_reg); the frame-buffer memory from
  * voodoo_fb.c (vfb_peek, vfb_poke, vfb_dither). vfb_triangle prepares each pix_in and consumes
  * pix_draw (hw.h).
+ *
+ * The same pipeline also draws for the shadow renderer (voodoo_hd.c, pix_draw_hd), from a
+ * draw event's mode words and target instead of the live registers. Every stage therefore
+ * reads its state through a draw context (struct pctx): the card's own (`p`, the registers
+ * and the card's memory) or a shadow draw's (an event's struct pix_modes and the shadow's
+ * samples), so the two share every rule and the shadow touches nothing of the card's.
  */
 #include "hw.h"
 
@@ -111,6 +117,42 @@ static struct crgba cscale_imm(struct crgba in, int32_t scale)
 static uint32_t rbit(uint32_t v, int lo, int bits)
 {
     return (v >> lo) & ((1u << bits) - 1u);
+}
+
+/* --- the draw context ------------------------------------------------------------------- */
+
+/* What one pixel is drawn with: the target, the stipple, the stop reason, and where the mode
+ * words and the destination come from. m NULL is the card's own draw (the live registers, the
+ * card's memory, dithered writes); otherwise a shadow draw's (m's words, sample hd_sub of
+ * hd_n a pixel in hd_mem, 24-bit and undithered). */
+struct pctx {
+    uint32_t rgb_base, aux_base, rowpixels;
+    uint32_t stipple;
+    const char *stop;
+    const struct pix_modes *m;
+    uint32_t hd_n, hd_sub;
+    uint32_t *hd_mem;
+};
+
+/* A mode register as the draw sees it. */
+static uint32_t reg(const struct pctx *c, uint32_t n)
+{
+    const struct pix_modes *m = c->m;
+    if (!m)
+        return voodoo_reg(n);
+    switch (n) {
+    case R_FBZMODE: return m->fbz;
+    case R_FBZCOLORPATH: return m->cp;
+    case R_ALPHAMODE: return m->alpha;
+    case R_FOGMODE: return m->fog;
+    case R_ZACOLOR: return m->zacolor;
+    case R_COLOR0: return m->color0;
+    case R_COLOR1: return m->color1;
+    case R_CHROMAKEY: return m->chromakey;
+    case R_FOGCOLOR: return m->fogcolor;
+    case R_STIPPLE: return m->stipple;
+    default: return 0; /* the fog table is read through fog_entry */
+    }
 }
 
 /* MAME's count_leading_zeros for the W pseudo-floats (0 counts as all-zero). */
@@ -236,20 +278,20 @@ static int alpha_test(uint32_t alpha, int32_t a, int32_t ref)
 
 /* chroma_key_test: a pixel whose RGB equals chromaKey fails (the non-range form; the card has
  * no chroma range). */
-static int chroma_key_test(struct crgba c)
+static int chroma_key_test(const struct pctx *ctx, struct crgba c)
 {
-    uint32_t key = voodoo_reg(R_CHROMAKEY);
+    uint32_t key = reg(ctx, R_CHROMAKEY);
     return ((cto_rgba(c) ^ key) & 0xFFFFFFu) != 0;
 }
 
 /* --- the colour and alpha combine of fbzColorPath (combine_color) ------------------------ */
 
-static int32_t combine_color(const struct pix_in *in, struct crgba iter, struct crgba texel,
-                             struct crgba *out)
+static int32_t combine_color(const struct pctx *ctx, const struct pix_in *in, struct crgba iter,
+                             struct crgba texel, struct crgba *out)
 {
-    uint32_t cp = voodoo_reg(R_FBZCOLORPATH), fbz = voodoo_reg(R_FBZMODE);
+    uint32_t cp = reg(ctx, R_FBZCOLORPATH), fbz = reg(ctx, R_FBZMODE);
     struct crgba c_other, c_local, blend, factor, add;
-    struct crgba color0 = cfrom(voodoo_reg(R_COLOR0)), color1 = cfrom(voodoo_reg(R_COLOR1));
+    struct crgba color0 = cfrom(reg(ctx, R_COLOR0)), color1 = cfrom(reg(ctx, R_COLOR1));
 
     /* c_other: RGB from cc_rgbselect */
     switch (rbit(cp, 0, 2)) {
@@ -259,7 +301,7 @@ static int32_t combine_color(const struct pix_in *in, struct crgba iter, struct 
     default: c_other = call(0); break;
     }
     /* chroma key tests c_other, before the alpha select (MAME) */
-    if ((fbz & 0x2u) && !chroma_key_test(c_other))
+    if ((fbz & 0x2u) && !chroma_key_test(ctx, c_other))
         return 0;
     /* a_other: alpha from cc_aselect */
     switch (rbit(cp, 2, 2)) {
@@ -339,7 +381,7 @@ static int32_t combine_color(const struct pix_in *in, struct crgba iter, struct 
 
 /* The fog table entry e (0 to 63): its blend base and delta, from the 32 fogTable registers,
  * two entries each (voodoo_render.h's write_fog). */
-static void fog_entry(int e, int *blend, int *delta)
+static void fog_entry_live(int e, int *blend, int *delta)
 {
     uint32_t v = voodoo_reg(R_FOGTABLE + (uint32_t)(e >> 1));
     if (e & 1)
@@ -348,12 +390,36 @@ static void fog_entry(int e, int *blend, int *delta)
         *delta = (int)(v & 0xFFu), *blend = (int)((v >> 8) & 0xFFu);
 }
 
-static struct crgba apply_fogging(struct crgba color, uint32_t fbz, uint32_t fog, uint32_t fbzcp,
-                                  int32_t x, int32_t y, int32_t wfloat, int32_t iterz,
-                                  int64_t iterw, int32_t itera)
+static void fog_entry(const struct pctx *ctx, int e, int *blend, int *delta)
 {
-    struct crgba fc = cfrom(voodoo_reg(R_FOGCOLOR));
-    uint32_t zacolor = voodoo_reg(R_ZACOLOR);
+    if (!ctx->m) {
+        fog_entry_live(e, blend, delta);
+        return;
+    }
+    *blend = ctx->m->fogtable[e][0];
+    *delta = ctx->m->fogtable[e][1];
+}
+
+void pix_modes_live(struct pix_modes *m)
+{
+    m->fbz = voodoo_reg(R_FBZMODE), m->cp = voodoo_reg(R_FBZCOLORPATH);
+    m->alpha = voodoo_reg(R_ALPHAMODE), m->fog = voodoo_reg(R_FOGMODE);
+    m->zacolor = voodoo_reg(R_ZACOLOR), m->color0 = voodoo_reg(R_COLOR0);
+    m->color1 = voodoo_reg(R_COLOR1), m->chromakey = voodoo_reg(R_CHROMAKEY);
+    m->fogcolor = voodoo_reg(R_FOGCOLOR), m->stipple = voodoo_reg(R_STIPPLE);
+    for (int e = 0; e < 65; e++) {
+        int blend, delta;
+        fog_entry_live(e, &blend, &delta);
+        m->fogtable[e][0] = (uint8_t)blend, m->fogtable[e][1] = (uint8_t)delta;
+    }
+}
+
+static struct crgba apply_fogging(const struct pctx *ctx, struct crgba color, uint32_t fbz,
+                                  uint32_t fog, uint32_t fbzcp, int32_t x, int32_t y,
+                                  int32_t wfloat, int32_t iterz, int64_t iterw, int32_t itera)
+{
+    struct crgba fc = cfrom(reg(ctx, R_FOGCOLOR));
+    uint32_t zacolor = reg(ctx, R_ZACOLOR);
     (void)x, (void)y; /* only fog_dither (Voodoo 2) would use the pixel position */
     if (fog & (1u << 5)) { /* fog_constant */
         if (rbit(fog, 2, 1) == 0) { /* fog_mult: add the fog colour to the pixel */
@@ -376,7 +442,7 @@ static struct crgba apply_fogging(struct crgba color, uint32_t fbz, uint32_t fog
                 fog_depth += (int16_t)(uint16_t)zacolor;
                 fog_depth = fog_depth < 0 ? 0 : fog_depth > 0xFFFF ? 0xFFFF : fog_depth;
             }
-            fog_entry(fog_depth >> 10, &blend, &delta);
+            fog_entry(ctx, fog_depth >> 10, &blend, &delta);
             deltaval = delta * ((fog_depth >> 2) & 0xFF); /* fogdelta_mask is 0xFF (Voodoo 1) */
             /* fog_zones (bit 7) and fog_dither (bit 6) are Voodoo 2 fields the board never
              * sets, so the deltaval is neither negated nor dithered */
@@ -458,15 +524,18 @@ static struct crgba blend_factor(int code, struct crgba other, int sa, int da)
     }
 }
 
+/* dst is the destination pixel's colour (the 565 pixel expanded, or the shadow's 24-bit
+ * sample); `dithered` says the destination carries the card's dither, which the subtractive
+ * dither compensates (the shadow's never does). */
 static struct crgba alpha_blend(struct crgba color, uint32_t fbz, uint32_t alpha, int32_t x,
-                                int32_t y, uint16_t destpx, int32_t destdepth,
+                                int32_t y, struct crgba dst, int dithered, int32_t destdepth,
                                 struct crgba prefog)
 {
-    struct crgba dst = expand565(destpx), src_scale, dst_scale;
+    struct crgba src_scale, dst_scale;
     int da = 0xFF, sa = color.a;
     if (fbz & (1u << 18)) /* enable_alpha_planes: the aux buffer is the destination alpha */
         dst.a = da = destdepth;
-    if (fbz & (1u << 19)) { /* alpha_dither_subtract: dither the destination before the blend */
+    if (dithered && (fbz & (1u << 19))) { /* alpha_dither_subtract: undo the dest's dither */
         int32_t dith = alpha_dither(fbz, x, y);
         dst.r += dith, dst.g += dith >> 1, dst.b += dith; /* MAME's add_imm_rgba(0, d, d>>1, d) */
     }
@@ -482,11 +551,7 @@ static struct crgba alpha_blend(struct crgba color, uint32_t fbz, uint32_t alpha
 
 /* --- the frame-buffer writes (write_pixel) and the module's draw state ------------------- */
 
-static struct {
-    uint32_t rgb_base, aux_base, rowpixels;
-    uint32_t stipple;
-    const char *stop;
-} p;
+static struct pctx p; /* the card's own draw */
 
 void pix_target(uint32_t rgb_base, uint32_t aux_base, uint32_t rowpixels)
 {
@@ -507,50 +572,89 @@ const char *pix_stop(void)
 
 /* stipple_test: the rotate form (a 1 in the top bit draws) or the pattern form indexed by
  * (y & 3, ~x & 7) (voodoo_render.cpp). */
-static int stipple_test(uint32_t fbz, int32_t x, int32_t y)
+static int stipple_test(struct pctx *c, uint32_t fbz, int32_t x, int32_t y)
 {
     if (rbit(fbz, 12, 1) == 0) { /* rotate */
-        p.stipple = (p.stipple >> 1) | (p.stipple << 31);
-        return (int32_t)p.stipple < 0;
+        c->stipple = (c->stipple >> 1) | (c->stipple << 31);
+        return (int32_t)c->stipple < 0;
     }
-    return (p.stipple >> (((y & 3) << 3) | (~x & 7))) & 1u;
+    return (c->stipple >> (((y & 3) << 3) | (~x & 7))) & 1u;
 }
 
 /* The pixel offset of (x, y) in a buffer at `base`, or -1 outside the memory. */
-static int64_t offset(uint32_t base, int32_t x, int32_t y)
+static int64_t offset(const struct pctx *c, uint32_t base, int32_t x, int32_t y)
 {
-    int64_t o = (int64_t)base + (int64_t)y * (int64_t)p.rowpixels + x;
+    int64_t o = (int64_t)base + (int64_t)y * (int64_t)c->rowpixels + x;
     return o >= 0 && o < (int64_t)VFB_PIXELS ? o : -1;
 }
 
+/* The shadow sample of pixel index o (a shadow draw). */
+static uint32_t *hd_at(const struct pctx *c, int64_t o)
+{
+    return &c->hd_mem[(size_t)o * c->hd_n + c->hd_sub];
+}
+
+static struct crgba crgb888(uint32_t c)
+{
+    struct crgba v = {0xFF, (int32_t)(c >> 16) & 0xFF, (int32_t)(c >> 8) & 0xFF,
+                      (int32_t)c & 0xFF};
+    return v;
+}
+
+static int draw(struct pctx *c, const struct pix_in *in);
+
 int pix_draw(const struct pix_in *in)
 {
-    uint32_t fbz = voodoo_reg(R_FBZMODE), fbzcp = voodoo_reg(R_FBZCOLORPATH);
-    uint32_t alpha = voodoo_reg(R_ALPHAMODE), fog = voodoo_reg(R_FOGMODE);
+    return draw(&p, in);
+}
+
+/* A shadow draw has a context of its own, so it never stops the run, never moves the card's
+ * rotating stipple and reads nothing live: everything comes from t. */
+int pix_draw_hd(const struct pix_hd *t, const struct pix_in *in, int sub)
+{
+    struct pctx c;
+    if (!t->mem || !t->n)
+        return 0;
+    c.rgb_base = t->rgb_base, c.aux_base = t->aux_base, c.rowpixels = t->rowpixels;
+    c.stipple = t->m->stipple;
+    c.stop = NULL;
+    c.m = t->m;
+    c.hd_n = t->n;
+    c.hd_sub = (uint32_t)sub;
+    c.hd_mem = t->mem;
+    return draw(&c, in);
+}
+
+static int draw(struct pctx *c, const struct pix_in *in)
+{
+    uint32_t fbz = reg(c, R_FBZMODE), fbzcp = reg(c, R_FBZCOLORPATH);
+    uint32_t alpha = reg(c, R_ALPHAMODE), fog = reg(c, R_FOGMODE);
+    int hd = c->m != NULL;
     struct crgba iter = {in->a, in->r, in->g, in->b};
     struct crgba texel = {in->texel[3], in->texel[0], in->texel[1], in->texel[2]};
     struct crgba color, prefog;
     int32_t wfloat, depthval, destdepth = 0;
     int64_t prgb, paux = -1;
 
-    /* stipple */
-    if ((fbz & 0x4u) && !stipple_test(fbz, in->x, in->y))
+    /* stipple (the shadow takes the pattern form only: the rotate form is the card's own
+     * per-pixel state, which the shadow must not move) */
+    if ((fbz & 0x4u) && !(hd && rbit(fbz, 12, 1) == 0) && !stipple_test(c, fbz, in->x, in->y))
         return 0;
     /* the depth value (Z or W) and the depth test */
     wfloat = compute_wfloat(in->w);
-    depthval = compute_depthval(fbz, fbzcp, wfloat, in->z, voodoo_reg(R_ZACOLOR));
-    if (p.aux_base != VFB_NO_BUFFER)
-        paux = offset(p.aux_base, in->x, in->y);
+    depthval = compute_depthval(fbz, fbzcp, wfloat, in->z, reg(c, R_ZACOLOR));
+    if (c->aux_base != VFB_NO_BUFFER)
+        paux = offset(c, c->aux_base, in->x, in->y);
     if (paux >= 0)
-        destdepth = vfb_peek((uint32_t)paux);
+        destdepth = hd ? (int32_t)(*hd_at(c, paux) & 0xFFFFu) : vfb_peek((uint32_t)paux);
     if (fbz & 0x10u) { /* enable_depthbuf */
-        int32_t source = (fbz & (1u << 20)) ? (int32_t)(voodoo_reg(R_ZACOLOR) & 0xFFFFu)
+        int32_t source = (fbz & (1u << 20)) ? (int32_t)(reg(c, R_ZACOLOR) & 0xFFFFu)
                                             : depthval;
         if (!depth_test(fbz, destdepth, source))
             return 0;
     }
     /* the colour and alpha combine (with chroma key and the alpha mask inside it) */
-    if (!combine_color(in, iter, texel, &color))
+    if (!combine_color(c, in, iter, texel, &color))
         return 0;
     /* the alpha test */
     if ((alpha & 1u) && !alpha_test(alpha, color.a, (int32_t)rbit(alpha, 24, 8)))
@@ -558,35 +662,43 @@ int pix_draw(const struct pix_in *in)
     /* fog */
     prefog = color;
     if (fog & 1u)
-        color = apply_fogging(color, fbz, fog, fbzcp, in->x, in->y, wfloat, in->z, in->w, iter.a);
+        color = apply_fogging(c, color, fbz, fog, fbzcp, in->x, in->y, wfloat, in->z, in->w,
+                              iter.a);
     /* alpha blending */
     if (alpha & 0x10u) {
-        uint16_t destpx = 0;
-        prgb = offset(p.rgb_base, in->x, in->y);
+        struct crgba dst = expand565(0);
+        prgb = offset(c, c->rgb_base, in->x, in->y);
         if (prgb >= 0)
-            destpx = vfb_peek((uint32_t)prgb);
-        color = alpha_blend(color, fbz, alpha, in->x, in->y, destpx, destdepth, prefog);
+            dst = hd ? crgb888(*hd_at(c, prgb)) : expand565(vfb_peek((uint32_t)prgb));
+        color = alpha_blend(color, fbz, alpha, in->x, in->y, dst, !hd, destdepth, prefog);
     }
     /* the RGB, depth and alpha writes with their masks */
     if (fbz & 0x200u) { /* rgb_buffer_mask */
         uint8_t rgb[3] = {(uint8_t)color.r, (uint8_t)color.g, (uint8_t)color.b};
-        prgb = offset(p.rgb_base, in->x, in->y);
+        prgb = offset(c, c->rgb_base, in->x, in->y);
         if (prgb < 0) {
-            p.stop = "a triangle pixel outside the frame-buffer memory, which MAME's model "
-                     "does not define";
+            if (!hd)
+                c->stop = "a triangle pixel outside the frame-buffer memory, which MAME's model "
+                          "does not define";
             return 0;
         }
-        vfb_poke((uint32_t)prgb, vfb_dither(fbz, in->x, in->y, rgb));
+        if (hd)
+            *hd_at(c, prgb) = (uint32_t)rgb[0] << 16 | (uint32_t)rgb[1] << 8 | rgb[2];
+        else
+            vfb_poke((uint32_t)prgb, vfb_dither(fbz, in->x, in->y, rgb));
     }
     if (fbz & 0x400u) { /* aux_buffer_mask */
-        if (p.aux_base == VFB_NO_BUFFER || paux < 0) {
-            if (p.aux_base != VFB_NO_BUFFER)
-                p.stop = "a triangle aux pixel outside the frame-buffer memory, which MAME's "
-                         "model does not define";
+        if (c->aux_base == VFB_NO_BUFFER || paux < 0) {
+            if (c->aux_base != VFB_NO_BUFFER && !hd)
+                c->stop = "a triangle aux pixel outside the frame-buffer memory, which MAME's "
+                          "model does not define";
             return 0;
         }
-        vfb_poke((uint32_t)paux,
-                 (fbz & (1u << 18)) ? (uint16_t)color.a : (uint16_t)depthval);
+        if (hd)
+            *hd_at(c, paux) = (fbz & (1u << 18)) ? (uint16_t)color.a : (uint16_t)depthval;
+        else
+            vfb_poke((uint32_t)paux,
+                     (fbz & (1u << 18)) ? (uint16_t)color.a : (uint16_t)depthval);
     }
     return 1;
 }

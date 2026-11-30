@@ -14,11 +14,16 @@
  * not implement. An LFB read of a flagged buffer, or of a pixel never written since reset
  * (the power-on content is not measured), returns an error for the caller to stop on. A
  * buffer's flag clears only when a fastfill overwrites the whole buffer (full_fill).
+ *
+ * Where a draw lands in the memory (a drawable triangle, a completed fastfill, each LFB pixel
+ * written, a swap), it is also sent as a draw event (vdraw.h) when anyone listens, carrying
+ * the draw's decoded state; the renderers that redraw it for display read only those.
  */
 #include <math.h>
 #include <string.h>
 
 #include "hw.h"
+#include "vdraw.h"
 
 #define FB_BYTES (2u << 20)
 #define FB_PIXELS (FB_BYTES / 2)
@@ -156,11 +161,25 @@ void vfb_layout(uint32_t fbiinit1, uint32_t fbiinit2)
     f.rowpixels = ((fbiinit1 >> 4) & 0xFu) * 64;
 }
 
+/* The buffers as they now stand, as a VD_SWAP event. */
+static void emit_swap(void)
+{
+    struct vdraw_event e;
+    e.kind = VD_SWAP;
+    e.u.swap.front = f.front, e.u.swap.back = f.back, e.u.swap.shown = f.shown;
+    e.u.swap.front_base = f.rgboffs[f.front];
+    e.u.swap.back_base = f.rgboffs[f.back];
+    e.u.swap.shown_base = f.rgboffs[f.shown];
+    vdraw_emit(&e);
+}
+
 void vfb_swap(void)
 {
     int buffers = f.rgboffs[2] == NO_BUFFER ? 2 : 3;
     f.front = (f.front + 1) % buffers;
     f.back = (f.front + 1) % buffers;
+    if (vdraw_on())
+        emit_swap();
 }
 
 int vfb_front(void)
@@ -173,7 +192,10 @@ int vfb_front(void)
  * the next frame, as on the card (MAME captures a frame before its vblank swap). */
 void vfb_latch_shown(void)
 {
+    int was = f.shown;
     f.shown = f.front;
+    if (f.shown != was && vdraw_on())
+        emit_swap();
 }
 
 /* The displayed buffer, for the output stage (voodoo_screen.c): MAME's update_common reads
@@ -189,6 +211,29 @@ const uint16_t *vfb_front_pixels(uint32_t *rowpixels, uint32_t *npix)
     }
     *npix = FB_PIXELS - base;
     return f.px + base;
+}
+
+uint32_t vfb_front_base(uint32_t *rowpixels)
+{
+    *rowpixels = f.rowpixels;
+    return f.rgboffs[f.shown];
+}
+
+void vfb_buffers(uint32_t rgb_base[3], uint32_t *bufpixels, uint32_t *rowpixels)
+{
+    for (int i = 0; i < 3; i++)
+        rgb_base[i] = f.rgboffs[i];
+    *bufpixels = f.bufpixels;
+    *rowpixels = f.rowpixels;
+}
+
+void vfb_aux_range(uint32_t *lo, uint32_t *hi)
+{
+    *lo = *hi = 0;
+    if (f.auxoffs != NO_BUFFER) {
+        *lo = f.auxoffs;
+        *hi = f.auxoffs + f.bufpixels > FB_PIXELS ? FB_PIXELS : f.auxoffs + f.bufpixels;
+    }
 }
 
 int vfb_front_dropped(void)
@@ -315,6 +360,21 @@ static void color1(uint8_t rgb[3])
 static int32_t yorigin(void)
 {
     return (int32_t)(voodoo_reg(R_FBIINIT3) >> 22);
+}
+
+/* An LFB raw write's colour (undithered) or depth at pixel index p, as a VD_LFB_PIXEL. */
+static void emit_lfb_raw(uint32_t p, const uint8_t *rgb, int has_depth, uint16_t depth)
+{
+    struct vdraw_event e;
+    struct vdraw_lfb *l = &e.u.lfb;
+    e.kind = VD_LFB_PIXEL;
+    l->p = p;
+    l->pipeline = 0;
+    l->has_color = rgb != NULL;
+    l->has_depth = (uint8_t)has_depth;
+    l->rgb[0] = rgb ? rgb[0] : 0, l->rgb[1] = rgb ? rgb[1] : 0, l->rgb[2] = rgb ? rgb[2] : 0;
+    l->depth = depth;
+    vdraw_emit(&e);
 }
 
 /* --- the feature census (hw.h; off unless vfb_census_enable(1)) ------------------------- */
@@ -666,16 +726,22 @@ static const char *lfb_raw(uint32_t base, uint32_t fbz, int64_t x, int64_t y,
         if (p < 0)
             return "an LFB write below the frame-buffer memory (the y origin flip gave a "
                    "negative row), which MAME's model does not define";
-        if (p < (int64_t)FB_PIXELS)
+        if (p < (int64_t)FB_PIXELS) {
             put((uint32_t)p, vfb_dither(fbz, x, y, px->rgb));
+            if (vdraw_on())
+                emit_lfb_raw((uint32_t)p, px->rgb, 0, 0);
+        }
     }
     if (px->has_depth && f.auxoffs != NO_BUFFER && !(fbz & 0x40000u)) {
         int64_t p = (int64_t)f.auxoffs + y * (int64_t)f.rowpixels + x;
         if (p < 0)
             return "an LFB depth write below the frame-buffer memory, which MAME's model does "
                    "not define";
-        if (p < (int64_t)FB_PIXELS)
+        if (p < (int64_t)FB_PIXELS) {
             put((uint32_t)p, px->depth);
+            if (vdraw_on())
+                emit_lfb_raw((uint32_t)p, NULL, 1, px->depth);
+        }
     }
     return NULL;
 }
@@ -746,6 +812,18 @@ const char *vfb_lfb_write(uint32_t off, int size, uint32_t value)
             pix_draw(&in);
             if (pix_stop())
                 return pix_stop();
+            if (vdraw_on()) { /* the pixel as it entered the pipeline, with its modes */
+                struct vdraw_event e;
+                struct vdraw_lfb *l = &e.u.lfb;
+                e.kind = VD_LFB_PIXEL;
+                l->pipeline = 1;
+                l->p = 0, l->has_color = l->has_depth = 0, l->depth = 0;
+                l->rgb[0] = l->rgb[1] = l->rgb[2] = 0;
+                l->in = in;
+                pix_modes_live(&l->m);
+                l->rgb_base = base, l->aux_base = f.auxoffs, l->rowpixels = f.rowpixels;
+                vdraw_emit(&e);
+            }
         } else {
             const char *why = lfb_raw(base, fbz, x, y, &px);
             if (why)
@@ -825,6 +903,20 @@ uint32_t vfb_fastfill(const char **why)
             }
         }
     }
+    /* sent once the fill is complete (a fill that stops part-way ends the run): every pixel
+     * of the rectangle was inside the memory */
+    if (vdraw_on()) {
+        struct vdraw_event e;
+        struct vdraw_fill *fl = &e.u.fill;
+        e.kind = VD_FASTFILL;
+        fl->left = (int32_t)left, fl->right = (int32_t)right;
+        fl->top = (int32_t)top, fl->bottom = (int32_t)bottom;
+        fl->fbz = fbz, fl->rgb_base = base, fl->aux_base = f.auxoffs;
+        fl->rowpixels = f.rowpixels, fl->yorigin = (uint32_t)yorigin();
+        fl->rgb[0] = rgb[0], fl->rgb[1] = rgb[1], fl->rgb[2] = rgb[2];
+        fl->za = (uint16_t)za;
+        vdraw_emit(&e);
+    }
     if (full_fill(left, right, top, bottom, (fbz & 0x20000u) != 0)) {
         if (fbz & 0x200u)
             set_flag(index_of((fbz >> 14) & 3u, 0), 0);
@@ -894,6 +986,43 @@ static int32_t round_coord(float v)
 static float vertex(uint32_t n)
 {
     return (float)(int16_t)(uint16_t)voodoo_reg(n) * (1.0f / 16.0f);
+}
+
+int32_t vfb_round_coord(float v)
+{
+    return round_coord(v);
+}
+
+int32_t vfb_iter_clamp(int32_t iter, uint32_t fbzcp)
+{
+    return iter_clamp(iter, fbzcp);
+}
+
+/* A drawable triangle as a VD_TRIANGLE event: what the fill used, after the card's own pass
+ * (the sub-pixel shift applied, the TMU's per-triangle shift set). */
+static void emit_triangle(const float *v1, const float *v2, const float *v3, float d12,
+                          float d13, float d23, int32_t ax, int32_t ay, uint32_t base,
+                          int textured, const int32_t st[5], const int32_t gx[5],
+                          const int32_t gy[5], int64_t sw, int64_t dwdx, int64_t dwdy)
+{
+    struct vdraw_event e;
+    struct vdraw_tri *t = &e.u.tri;
+    e.kind = VD_TRIANGLE;
+    for (int i = 0; i < 2; i++)
+        t->v[0][i] = v1[i], t->v[1][i] = v2[i], t->v[2][i] = v3[i];
+    t->d12 = d12, t->d13 = d13, t->d23 = d23;
+    t->ax = ax, t->ay = ay;
+    t->sr = st[0], t->sg = st[1], t->sb = st[2], t->sa = st[3], t->sz = st[4];
+    t->drdx = gx[0], t->dgdx = gx[1], t->dbdx = gx[2], t->dadx = gx[3], t->dzdx = gx[4];
+    t->drdy = gy[0], t->dgdy = gy[1], t->dbdy = gy[2], t->dady = gy[3], t->dzdy = gy[4];
+    t->sw = sw, t->dwdx = dwdx, t->dwdy = dwdy;
+    pix_modes_live(&t->m);
+    t->cliplr = voodoo_reg(R_CLIPLR), t->cliptb = voodoo_reg(R_CLIPTB);
+    t->yorigin = (uint32_t)yorigin();
+    t->rgb_base = base, t->aux_base = f.auxoffs, t->rowpixels = f.rowpixels;
+    t->textured = textured;
+    tmu_snapshot(&t->tmu);
+    vdraw_emit(&e);
 }
 
 /* reg_triangle_w: MAME's render_triangle in single precision without clipping in the
@@ -1037,6 +1166,12 @@ uint32_t vfb_triangle(const char **why)
                 return TRIANGLE_SETUP_CLOCKS + pixels;
             }
         }
+    }
+    if (cap == VFB_DRAWABLE && vdraw_on()) {
+        const int32_t st[5] = {sr, sg, sb, sa, sz}, gx[5] = {drdx, dgdx, dbdx, dadx, dzdx};
+        const int32_t gy[5] = {drdy, dgdy, dbdy, dady, dzdy};
+        emit_triangle(v1, v2, v3, d12, d13, d23, ax, ay, base, textured, st, gx, gy, sw, dwdx,
+                      dwdy);
     }
     return TRIANGLE_SETUP_CLOCKS + pixels;
 }
