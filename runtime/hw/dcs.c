@@ -1585,7 +1585,18 @@ void dcs_pcm_reset(void)
     pcm.pend_valid = 0;
 }
 
-/* Push one stereo frame (producer side). Never blocks: a full ring drops the frame and counts it. */
+/* The full-ring hook (dcs_pcm_set_full_hook, hw.h): set and called on the producer's thread. */
+static void (*pcm_full_fn)(void *);
+static void *pcm_full_arg;
+
+void dcs_pcm_set_full_hook(void (*fn)(void *arg), void *arg)
+{
+    pcm_full_fn = fn;
+    pcm_full_arg = arg;
+}
+
+/* Push one stereo frame (producer side). Never blocks: a full ring first gives the full hook (a
+ * consumer on this thread) its chance to drain, then drops the frame and counts it. */
 static void pcm_push(int16_t l, int16_t r)
 {
     uint32_t head = atomic_load_explicit(&pcm.head, memory_order_relaxed);
@@ -1593,6 +1604,10 @@ static void pcm_push(int16_t l, int16_t r)
     uint32_t next = head + 1u;
     if (next == DCS_PCM_RING_FRAMES)
         next = 0;
+    if (next == tail && pcm_full_fn) {
+        pcm_full_fn(pcm_full_arg);
+        tail = atomic_load_explicit(&pcm.tail, memory_order_acquire);
+    }
     if (next == tail) { /* full: the one empty slot is at head, so accepting would alias tail */
         atomic_fetch_add_explicit(&pcm.dropped, 1, memory_order_relaxed);
         return;

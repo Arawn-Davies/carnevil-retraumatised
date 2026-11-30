@@ -535,7 +535,17 @@ static void wav_close(void)
                 wav_frames, rate, opt.wav);
 }
 
-/* --wav: create the file (placeholder header) and register its close. Before the run starts. */
+/* The ring's full hook for a --wav run (machine thread, the producer's own): drain to the file
+ * now. The board streams before the card's first retrace, the frame hook's only drain, so the
+ * start of every capture would otherwise overrun the ring. */
+static void wav_ring_full(void *arg)
+{
+    (void)arg;
+    wav_drain();
+}
+
+/* --wav: create the file (placeholder header), register its close, and drain a full ring on the
+ * spot. Before the run starts. */
 static void wav_begin(void)
 {
     uint8_t h[44];
@@ -546,6 +556,7 @@ static void wav_begin(void)
     if (!wav_file || fwrite(h, 1, sizeof h, wav_file) != sizeof h)
         refuse("%s: %s", opt.wav, strerror(errno));
     rt_at_stop(wav_close);
+    dcs_pcm_set_full_hook(wav_ring_full, NULL);
 }
 
 /* The headless frame hook of a --wav run (machine thread, at the retrace): drain the ring to the
