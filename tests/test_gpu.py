@@ -267,6 +267,36 @@ class GpuTextureTest(unittest.TestCase):
                                      f"format {fmt} level {lod}: W H mismatch unknown")
                 self.assertEqual(out["builds"], "1")
 
+    def test_texture_decode_table_formats(self):
+        """test_texture_decode_matches_tmu for the formats that read a table, which the attract
+        census does not have (final review, T4 minor 2): format 1 (8-bit YIQ through NCC table
+        0) and format 5 (8-bit palette), with random tables written through the card's own
+        register writes; every texel of every level equals tmu_texel's point sample."""
+        for fmt in (1, 5):
+            with self.subTest(format=fmt):
+                out = run_driver(self, f"texdecode{fmt}", 1)
+                for lod in range(9):
+                    size = 256 >> lod
+                    self.assertEqual(out[f"level{lod}"], f"{size} {size} 0 0",
+                                     f"format {fmt} level {lod}: W H mismatch unknown")
+                self.assertEqual(out["builds"], "1")
+
+    def test_texture_table_change_invalidates(self):
+        """A palette (format 5) or NCC table 0 (format 1) texture cached for a draw, then the
+        table it reads changed with the texture's memory and base left as they were: the next
+        get rebuilds it, and its texels are the card's samples through the new table, not the
+        old (Review Focus 1's table path, final review, T4 minor 2). Then a change to only the
+        tables it does not read rebuilds nothing."""
+        n = 256 * 256
+        for scenario in ("texpalette", "texncc"):
+            with self.subTest(scenario=scenario):
+                out = run_driver(self, scenario, 1)
+                self.assertEqual(out["phase1"].split()[:2], ["1", "0"])
+                b2, new2, old2 = out["phase2"].split()
+                self.assertEqual((b2, new2), ("2", "0"))
+                self.assertGreater(int(old2), n // 2)  # the old table's texels differ
+                self.assertEqual(out["phase3"].split(), ["2", "0", "0"])
+
     def test_texture_rewrite_invalidates(self):
         """A texture cached for a draw, then new texels written into its range (VD_TEX_WRITE
         events in the next frame's batch), then the same draw's state again: the cache rebuilds

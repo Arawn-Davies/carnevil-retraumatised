@@ -49,6 +49,10 @@
  *   texage  texrewrite, with the cache's generation moved on 3 * 2^31 writes (gpu_texture_age)
  *         between frame 1's get and frame 2's batch: the same output (a wrapped generation must
  *         not hide the rewrite)
+ *   texpalette, texncc  a format 5 (palette) or format 1 (NCC table 0) texture, its tables
+ *         random, cached for frame 1; frame 2 changes the table it reads (the palette; NCC
+ *         table 0) with no texture write, the base the same; frame 3 changes only the tables it
+ *         does not read. Prints `phaseK B NEW OLD` as texrewrite
  *   texlru  600 one-texel textures at distinct bases asked for in turn (`filled B E`, builds
  *         and entries held), then the first again (`first B E`), then the last (`last B E`)
  *   texlevels  one texture under several tLOD words (LEVEL_TLODS): per word `levels TLOD R LO
@@ -1572,6 +1576,32 @@ static int rewrite_scenario(void)
     return strcmp(scenario, "texrewrite") == 0 || strcmp(scenario, "texage") == 0;
 }
 
+/* texpalette, texncc: a table the texture's format reads changed at the same base, then one it
+ * does not read */
+static int table_scenario(void)
+{
+    return strcmp(scenario, "texpalette") == 0 || strcmp(scenario, "texncc") == 0;
+}
+
+#define REG_NCC 0xC9u /* nccTable0[0] (0xC9 to 0xD4); nccTable1 is 0xD5 to 0xE0 */
+
+/* NCC table registers [lo, hi) given random values through the card's own register writes, an
+ * I/Q entry's top bit clear (stored, not taken as a palette write) */
+static void write_ncc(uint32_t lo, uint32_t hi)
+{
+    for (uint32_t r = lo; r < hi; r++)
+        tmu_reg_write(REG_NCC + r, rnd() & 0x7FFFFFFFu);
+}
+
+/* all 256 palette entries given random values: a write to an I/Q register of NCC table 0 with
+ * its top bit set, the entry's index from bits 24 to 30 and the register's parity */
+static void write_palette(void)
+{
+    for (uint32_t i = 0; i < 256; i++)
+        tmu_reg_write(REG_NCC + 4u + (i & 1u),
+                      0x80000000u | (i >> 1) << 24 | (rnd() & 0xFFFFFFu));
+}
+
 static void replay_one(void)
 {
     struct vdraw_batch *b = vdraw_queue_pop();
@@ -1596,7 +1626,7 @@ static void *tex_thread(void *arg)
     int w, h;
     unsigned long st[2] = {0, 0};
     (void)arg;
-    if (rewrite_scenario()) {
+    if (rewrite_scenario() || table_scenario()) {
         for (int k = 0; k < 3; k++) {
             if (k == 1 && strcmp(scenario, "texage") == 0)
                 gpu_texture_age(3ull << 31);
@@ -1664,6 +1694,37 @@ static int tex_main(void)
         frame(3);
         tmu_snapshot(&snaps[2]);
         level0_samples(want[2]);
+    } else if (table_scenario()) {
+        /* a format 5 (palette) or 1 (NCC table 0) texture written once; frame 2 changes the
+         * table it reads, at the same base with no texture write; frame 3 the tables it does
+         * not read (the NCC tables for the palette; NCC table 1 and the palette for NCC 0) */
+        int pal = strcmp(scenario, "texpalette") == 0;
+        tex_format = pal ? 5 : 1;
+        tex_regs(0, 8);
+        lcg = 11;
+        write_ncc(0, 24);
+        write_palette();
+        upload(-1);
+        reseed_tex();
+        frame(1);
+        tmu_snapshot(&snaps[0]);
+        level0_samples(want[0]);
+        if (pal)
+            write_palette();
+        else
+            write_ncc(0, 12);
+        frame(2);
+        tmu_snapshot(&snaps[1]);
+        level0_samples(want[1]);
+        if (pal) {
+            write_ncc(0, 24);
+        } else {
+            write_ncc(12, 24);
+            write_palette();
+        }
+        frame(3);
+        tmu_snapshot(&snaps[2]);
+        level0_samples(want[2]);
     } else if (strcmp(scenario, "texlevels") == 0) {
         tex_format = 10;
         tex_regs(0, 8);
@@ -1688,6 +1749,8 @@ static int tex_main(void)
         tex_format = atoi(scenario + strlen("texdecode"));
         tex_regs(0, 8);
         lcg = 7;
+        write_ncc(0, 24); /* the tables formats 1, 9 (NCC) and 5, 6, 7, 14, 15 (palette) read */
+        write_palette();
         upload(0);
         reseed_tex();
         upload(1);
@@ -1703,7 +1766,7 @@ static int tex_main(void)
         return 2;
     pthread_join(th, NULL);
     gpu_close();
-    if (rewrite_scenario()) {
+    if (rewrite_scenario() || table_scenario()) {
         for (int k = 0; k < 3; k++)
             printf("phase%d %lu %zu %zu\n", k + 1, phase_stats[k][0],
                    diff_texels(phase_px[k], want[k], LEVEL_TEXELS),
