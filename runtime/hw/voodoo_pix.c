@@ -601,16 +601,17 @@ static struct crgba crgb888(uint32_t c)
     return v;
 }
 
-static int draw(struct pctx *c, const struct pix_in *in);
+static int draw(struct pctx *c, const struct pix_in *in, const struct tmu_taps *taps);
 
 int pix_draw(const struct pix_in *in)
 {
-    return draw(&p, in);
+    return draw(&p, in, NULL);
 }
 
 /* A shadow draw has a context of its own, so it never stops the run, never moves the card's
  * rotating stipple and reads nothing live: everything comes from t. */
-int pix_draw_hd(const struct pix_hd *t, const struct pix_in *in, int sub)
+int pix_draw_hd_taps(const struct pix_hd *t, const struct pix_in *in, int sub,
+                     const struct tmu_taps *taps)
 {
     struct pctx c;
     if (!t->mem || !t->n)
@@ -622,10 +623,63 @@ int pix_draw_hd(const struct pix_hd *t, const struct pix_in *in, int sub)
     c.hd_n = t->n;
     c.hd_sub = (uint32_t)sub;
     c.hd_mem = t->mem;
-    return draw(&c, in);
+    return draw(&c, in, taps && taps->n ? taps : NULL);
 }
 
-static int draw(struct pctx *c, const struct pix_in *in)
+int pix_draw_hd(const struct pix_hd *t, const struct pix_in *in, int sub)
+{
+    return pix_draw_hd_taps(t, in, sub, NULL);
+}
+
+/* The smooth texture filter's key-aware bilinear (a shadow draw only, pix_draw_hd_taps): each
+ * tap through combine_color (which holds the chroma key and the alpha mask) and the alpha test,
+ * exactly as the card would take that texel point-sampled; a tap they discard gives nothing.
+ * The card's discard is all or nothing for the colour, the depth and the aux write alike, so it
+ * stays so here: the sample is drawn when the kept taps weigh at least half (the filtered
+ * coverage thresholded at 0.5 per sample, at the shadow's S x S samples a pixel), which moves
+ * the keyed edge from the texel grid to where the filtered texture crosses half. Its colour is
+ * the kept taps' mean by weight, the RGB weighted by the tap's alpha too when the blend scales
+ * the source by its alpha (source factor 1 or 15: premultiplied, so a near-transparent tap's
+ * RGB does not tint the edge), the alpha by weight alone. Integer, rounded to nearest: the
+ * shader's combine_taps (runtime/ui/gpu/shaders.c) is the same arithmetic. 0 for a discard. */
+static int combine_taps(const struct pctx *c, const struct pix_in *in, struct crgba iter,
+                        uint32_t alpha, const struct tmu_taps *tp, struct crgba *out)
+{
+    struct crgba col[4];
+    int ok[4];
+    int32_t cov = 0, wsum = 0, r = 0, g = 0, b = 0, a = 0;
+    uint32_t sf = rbit(alpha, 8, 4);
+    int pm = (alpha & 0x10u) && (sf == 1 || sf == 15);
+    for (int i = 0; i < 4; i++) {
+        struct crgba tx = {tp->c[i][3], tp->c[i][0], tp->c[i][1], tp->c[i][2]};
+        ok[i] = combine_color(c, in, iter, tx, &col[i]) &&
+                (!(alpha & 1u) || alpha_test(alpha, col[i].a, (int32_t)rbit(alpha, 24, 8)));
+        if (ok[i])
+            cov += tp->w[i];
+    }
+    if (cov < 128)
+        return 0;
+    for (int i = 0; i < 4; i++)
+        if (ok[i] && pm)
+            wsum += tp->w[i] * col[i].a;
+    if (!wsum) /* not premultiplied, or every kept tap of alpha 0 */
+        pm = 0;
+    for (int i = 0; i < 4; i++) {
+        int32_t wc;
+        if (!ok[i])
+            continue;
+        wc = pm ? tp->w[i] * col[i].a : tp->w[i];
+        if (!pm)
+            wsum += wc;
+        r += wc * col[i].r, g += wc * col[i].g, b += wc * col[i].b;
+        a += tp->w[i] * col[i].a;
+    }
+    out->r = (r + wsum / 2) / wsum, out->g = (g + wsum / 2) / wsum;
+    out->b = (b + wsum / 2) / wsum, out->a = (a + cov / 2) / cov;
+    return 1;
+}
+
+static int draw(struct pctx *c, const struct pix_in *in, const struct tmu_taps *taps)
 {
     uint32_t fbz = reg(c, R_FBZMODE), fbzcp = reg(c, R_FBZCOLORPATH);
     uint32_t alpha = reg(c, R_ALPHAMODE), fog = reg(c, R_FOGMODE);
@@ -653,12 +707,17 @@ static int draw(struct pctx *c, const struct pix_in *in)
         if (!depth_test(fbz, destdepth, source))
             return 0;
     }
-    /* the colour and alpha combine (with chroma key and the alpha mask inside it) */
-    if (!combine_color(c, in, iter, texel, &color))
-        return 0;
-    /* the alpha test */
-    if ((alpha & 1u) && !alpha_test(alpha, color.a, (int32_t)rbit(alpha, 24, 8)))
-        return 0;
+    if (taps) { /* the smooth texture filter's taps: the combine and the tests per tap */
+        if (!combine_taps(c, in, iter, alpha, taps, &color))
+            return 0;
+    } else {
+        /* the colour and alpha combine (with chroma key and the alpha mask inside it) */
+        if (!combine_color(c, in, iter, texel, &color))
+            return 0;
+        /* the alpha test */
+        if ((alpha & 1u) && !alpha_test(alpha, color.a, (int32_t)rbit(alpha, 24, 8)))
+            return 0;
+    }
     /* fog */
     prefog = color;
     if (fog & 1u)

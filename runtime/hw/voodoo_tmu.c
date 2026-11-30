@@ -24,6 +24,9 @@
  * memory: the card's own draw passes the live ones, the shadow renderer a draw's copy and its
  * own memory, sharing every rule. Every texture-memory write bumps a generation and is sent
  * as a VD_TEX_WRITE event, so consumers can keep a copy of the memory and know when it moved.
+ * For the shadow renderer's smooth texture filter (display only, tmu_texel_taps) a texel the
+ * card would point-sample is fetched by the bilinear path and handed back as its four combined
+ * taps; the card's own draw never takes that path.
  */
 #include <math.h>
 #include <string.h>
@@ -664,17 +667,29 @@ static uint32_t combine_texture(uint32_t mode, uint32_t c_local, uint32_t c_othe
     return argb((uint32_t)bl[0], (uint32_t)bl[1], (uint32_t)bl[2], (uint32_t)bl[3]);
 }
 
+static void put_rgba(uint8_t rgba[4], uint32_t argb_value)
+{
+    rgba[0] = (uint8_t)(argb_value >> 16); /* r */
+    rgba[1] = (uint8_t)(argb_value >> 8);  /* g */
+    rgba[2] = (uint8_t)argb_value;         /* b */
+    rgba[3] = (uint8_t)(argb_value >> 24); /* a */
+}
+
 /* The texel the triangle fill asks for: fetched and decoded per the format, point or bilinear
  * filtered, and run through the texture combine. Returns -1 when a texel it needs was never
  * written since reset (the pixel's content is then unknown). rgba is [r, g, b, a]. x and y are
- * the pixel's screen column and frame-buffer row, for the per-pixel LOD dither. */
+ * the pixel's screen column and frame-buffer row, for the per-pixel LOD dither. With taps (the
+ * smooth texture filter, display only: tmu_texel_taps), a texel the card would point-sample is
+ * fetched by the bilinear path and returned as its four combined taps and their weights. */
 static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[4], int32_t x,
-                 int32_t y)
+                 int32_t y, struct tmu_taps *taps)
 {
     struct layout l;
     uint32_t mode = src->s->texmode, texbase, raw;
     int32_t s, tc, lod, ilod, smax, tmax;
-    int point, known = 1;
+    int point, known = 1, smooth = 0;
+    if (taps)
+        taps->n = 0;
     if (src->s->trexinit1 & TREXINIT1_SEND_CONFIG) { /* tmu_config_send */
         rgba[0] = rgba[1] = rgba[3] = 0;
         rgba[2] = TMU_CONFIG_WORD;
@@ -682,6 +697,8 @@ static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[
     }
     layout(src->s, &l);
     texel_setup(src->s, it, &l, x, y, &s, &tc, &lod, &ilod, &point);
+    if (point && taps) /* the renderer's copy of the filter bits, never the card's */
+        point = 0, smooth = 1;
     texbase = l.lodoffset[ilod];
     smax = (int32_t)(l.wmask >> ilod);
     tmax = (int32_t)(l.hmask >> ilod);
@@ -728,6 +745,28 @@ static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[
         t1 &= tmax;
         tc *= smax + 1;
         t1 *= smax + 1;
+        if (smooth) {
+            /* the four taps, each combined; weights from the 4-bit fractions, so they sum to
+             * 256; the nearest tap (the texel point sampling takes) decides whether the
+             * sample is known */
+            uint32_t u = sfrac >> 4, v = tfrac >> 4, c[4];
+            int k[4] = {1, 1, 1, 1}, near = (v >= 8 ? 2 : 0) + (u >= 8 ? 1 : 0);
+            c[0] = lookup_texel(src, field(mode, 8, 4), texbase, s, tc, &k[0]);
+            c[1] = lookup_texel(src, field(mode, 8, 4), texbase, s1, tc, &k[1]);
+            c[2] = lookup_texel(src, field(mode, 8, 4), texbase, s, t1, &k[2]);
+            c[3] = lookup_texel(src, field(mode, 8, 4), texbase, s1, t1, &k[3]);
+            if (!k[near])
+                return -1;
+            taps->w[0] = (uint16_t)((16u - u) * (16u - v));
+            taps->w[1] = (uint16_t)(u * (16u - v));
+            taps->w[2] = (uint16_t)((16u - u) * v);
+            taps->w[3] = (uint16_t)(u * v);
+            for (int i = 0; i < 4; i++)
+                put_rgba(taps->c[i], combine_texture(mode, c[i], 0, &l, lod));
+            taps->n = 4;
+            memcpy(rgba, taps->c[near], 4);
+            return 0;
+        }
         c0 = lookup_texel(src, field(mode, 8, 4), texbase, s, tc, &known);
         c1 = lookup_texel(src, field(mode, 8, 4), texbase, s1, tc, &known);
         c2 = lookup_texel(src, field(mode, 8, 4), texbase, s, t1, &known);
@@ -736,25 +775,29 @@ static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[
     }
     if (!known)
         return -1;
-    raw = combine_texture(mode, raw, 0, &l, lod);
-    rgba[0] = (uint8_t)(raw >> 16); /* r */
-    rgba[1] = (uint8_t)(raw >> 8);  /* g */
-    rgba[2] = (uint8_t)raw;         /* b */
-    rgba[3] = (uint8_t)(raw >> 24); /* a */
+    put_rgba(rgba, combine_texture(mode, raw, 0, &l, lod));
     return 0;
 }
 
 int tmu_texel(const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y)
 {
     struct src src = {&t.live, t.mem, t.known};
-    return texel(&src, it, rgba, x, y);
+    return texel(&src, it, rgba, x, y, NULL);
 }
 
 int tmu_texel_hd(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
                  const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y)
 {
     struct src src = {s, mem, known};
-    return texel(&src, it, rgba, x, y);
+    return texel(&src, it, rgba, x, y, NULL);
+}
+
+int tmu_texel_taps(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
+                   const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y,
+                   struct tmu_taps *taps)
+{
+    struct src src = {s, mem, known};
+    return texel(&src, it, rgba, x, y, taps);
 }
 
 /* A whole mip level of the texture a snapshot describes, point-fetched texel by texel by the

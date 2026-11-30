@@ -27,6 +27,10 @@
  * (texcache.h), fetched texel by texel with texelFetch so the card's own addressing, its 4-bit
  * bilinear weights and its rounding are reproduced exactly. The LOD dither is not applied (a
  * display-only renderer, as the brief rules); the base LOD is the scale's (tmu_iter_start_hd).
+ * Under the smooth texture filter (u_smooth, voodoo_texfilter) a texel the card would
+ * point-sample is taken as its four bilinear taps instead (texel fills g_tap and g_w), and
+ * combine_taps replaces combine_color and the alpha test: voodoo_tmu.c's tmu_texel_taps and
+ * voodoo_pix.c's combine_taps, in the same integers.
  * Integer arithmetic throughout, as the card's: only the iterated values are floats (their
  * floor is the card's integer), and the S/T/W divide, which the CPU renderer does in double.
  *
@@ -64,7 +68,12 @@ static const char FS[] =
     "uniform sampler2D u_dst, u_dstaux;\n"
     "uniform uint u_fbz, u_cp, u_alpha, u_fog, u_zacolor, u_color0, u_color1, u_chromakey;\n"
     "uniform uint u_fogcolor, u_stipple;\n"
-    "uniform int u_textured, u_texon, u_sendcfg;\n"
+    "uniform int u_textured, u_texon, u_sendcfg, u_smooth;\n"
+    /* the smooth texture filter's taps (texel() fills them where the card would point-sample;
+     * voodoo_tmu.c's tmu_texel_taps): each combined, and their 4-bit weights summing to 256 */
+    "bool g_taps = false;\n"
+    "ivec4 g_tap[4];\n"
+    "int g_w[4];\n"
     "uniform uint u_texmode;\n"
     "uniform int u_lodbase, u_lodmin, u_lodmax, u_lodbias;\n"
     "uniform uint u_lodmask;\n"
@@ -224,6 +233,8 @@ static const char FS[] =
     "    int ilod = lod >> 8;\n"
     "    ilod += int((~u_lodmask >> uint(ilod)) & 1u);\n"
     "    bool point = (lod == u_lodmin && !bit(m, 2)) || (lod != u_lodmin && !bit(m, 1));\n"
+    "    bool taps = point && u_smooth != 0;\n"
+    "    if (taps) point = false;\n"
     /* the cached levels are the card's LOD range; a level past it (an lodmax field past 8) the
      * card's own model does not define */
     "    ilod = clamp(ilod, u_level0, u_level1);\n"
@@ -256,8 +267,22 @@ static const char FS[] =
     "        }\n"
     "        t &= tmax;\n"
     "        t1 &= tmax;\n"
-    "        raw = bilinear(fetch(s, t, ilod), fetch(s1, t, ilod), fetch(s, t1, ilod),\n"
-    "                       fetch(s1, t1, ilod), sf, tf);\n"
+    "        ivec4 c00 = fetch(s, t, ilod), c01 = fetch(s1, t, ilod), c10 = fetch(s, t1, ilod);\n"
+    "        ivec4 c11 = fetch(s1, t1, ilod);\n"
+    "        if (taps) {\n"
+    "            int u = sf >> 4, v = tf >> 4;\n"
+    "            g_tap[0] = combine_texture(c00, lod);\n"
+    "            g_tap[1] = combine_texture(c01, lod);\n"
+    "            g_tap[2] = combine_texture(c10, lod);\n"
+    "            g_tap[3] = combine_texture(c11, lod);\n"
+    "            g_w[0] = (16 - u) * (16 - v);\n"
+    "            g_w[1] = u * (16 - v);\n"
+    "            g_w[2] = (16 - u) * v;\n"
+    "            g_w[3] = u * v;\n"
+    "            g_taps = true;\n"
+    "            return g_tap[(v >= 8 ? 2 : 0) + (u >= 8 ? 1 : 0)];\n"
+    "        }\n"
+    "        raw = bilinear(c00, c01, c10, c11, sf, tf);\n"
     "    }\n"
     "    return combine_texture(raw, lod);\n"
     "}\n"
@@ -328,6 +353,37 @@ static const char FS[] =
     "    return fn == 1 ? a < ref : fn == 2 ? a == ref : fn == 3 ? a <= ref : fn == 4 ? a > ref\n"
     "         : fn == 5 ? a != ref : fn == 6 ? a >= ref : fn == 7;\n"
     "}\n"
+    /* the smooth texture filter's key-aware bilinear (voodoo_pix.c's combine_taps, the same
+     * integer arithmetic): every tap through combine_color and the alpha test, the discarded
+     * ones left out, the sample drawn when the kept taps weigh at least 128 of 256, its colour
+     * their mean by weight (the RGB also by alpha under a source-alpha or saturate blend) */
+    "bool combine_taps(ivec4 iter, int z12, float wf, out ivec4 outc) {\n"
+    "    ivec4 col[4];\n"
+    "    bool ok[4];\n"
+    "    int cov = 0, wsum = 0, sf = fld(u_alpha, 8, 4);\n"
+    "    bool pm = bit(u_alpha, 4) && (sf == 1 || sf == 15);\n"
+    "    ivec4 acc = ivec4(0);\n"
+    "    outc = ivec4(0);\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        ok[i] = combine_color(iter, g_tap[i], z12, wf, col[i]) &&\n"
+    "                (!bit(u_alpha, 0) || alpha_test(col[i].a, fld(u_alpha, 24, 8)));\n"
+    "        if (ok[i]) cov += g_w[i];\n"
+    "    }\n"
+    "    if (cov < 128) return false;\n"
+    "    for (int i = 0; i < 4; i++)\n"
+    "        if (ok[i] && pm) wsum += g_w[i] * col[i].a;\n"
+    "    if (wsum == 0) pm = false;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        if (!ok[i]) continue;\n"
+    "        int wc = pm ? g_w[i] * col[i].a : g_w[i];\n"
+    "        if (!pm) wsum += wc;\n"
+    "        acc.rgb += wc * col[i].rgb;\n"
+    "        acc.a += g_w[i] * col[i].a;\n"
+    "    }\n"
+    "    outc.rgb = (acc.rgb + wsum / 2) / wsum;\n"
+    "    outc.a = (acc.a + cov / 2) / cov;\n"
+    "    return true;\n"
+    "}\n"
     /* apply_fogging (the Voodoo 1's: no fog dither, no zones) */
     "ivec4 apply_fog(ivec4 color, int wfl, int z12, float wf, int itera) {\n"
     "    uint fog = u_fog;\n"
@@ -378,8 +434,12 @@ static const char FS[] =
     "    if (u_fast == 0 && bit(u_fbz, 4) && !depth_test(destdepth, zsrc)) discard;\n"
     "    ivec4 tx = u_textured != 0 ? texel() : ivec4(0);\n"
     "    ivec4 color;\n"
-    "    if (!combine_color(iter, tx, z12, wf, color)) discard;\n"
-    "    if (bit(u_alpha, 0) && !alpha_test(color.a, fld(u_alpha, 24, 8))) discard;\n"
+    "    if (g_taps) {\n"
+    "        if (!combine_taps(iter, z12, wf, color)) discard;\n"
+    "    } else {\n"
+    "        if (!combine_color(iter, tx, z12, wf, color)) discard;\n"
+    "        if (bit(u_alpha, 0) && !alpha_test(color.a, fld(u_alpha, 24, 8))) discard;\n"
+    "    }\n"
     "    ivec4 prefog = color;\n"
     "    if (bit(u_fog, 0)) color = apply_fog(color, wfl, z12, wf, iter.a);\n"
     "    if (u_fast == 0 && bit(u_alpha, 4)) {\n"
@@ -441,7 +501,8 @@ static const char *const NAMES[U_COUNT] = {
     "u_textured",  "u_texon",      "u_sendcfg",   "u_texmode",    "u_lodbase",  "u_lodmin",
     "u_lodmax",    "u_lodbias",    "u_lodmask",   "u_wmask",      "u_hmask",    "u_detailmax",
     "u_detailbias", "u_detailscale", "u_level0",  "u_level1",     "u_tex",      "u_fogtab",
-    "u_hasaux",    "u_dstread",    "u_dst",       "u_dstaux",   "u_fast",     "u_vtx",
+    "u_hasaux",    "u_dstread",    "u_dst",       "u_dstaux",   "u_fast",     "u_smooth",
+    "u_vtx",
 };
 
 static const char *const LFB_NAMES[B_COUNT] = {"u_size", "u_scale", "u_aux", "u_src", "u_rect"};

@@ -739,6 +739,9 @@ static void set_modes(const struct pix_modes *m, int textured, GLuint tex)
     gl.Uniform1ui(g.loc[U_STIPPLE], m->stipple);
     gl.Uniform1i(g.loc[U_TEXTURED], textured != 0);
     gl.Uniform1i(g.loc[U_TEXON], tex != 0);
+    /* the smooth texture filter: the renderer's copy of the filter bits only (shaders.c's
+     * texel and combine_taps), as the CPU renderer's (voodoo_hd.c) */
+    gl.Uniform1i(g.loc[U_SMOOTH], textured && voodoo_texfilter() == VHD_TEX_SMOOTH);
     gl.ActiveTexture(GL_TEXTURE0);
     gl.BindTexture(GL_TEXTURE_2D, tex ? tex : g.notex); /* the shader reads it only if tex */
     gl.ActiveTexture(GL_TEXTURE1);

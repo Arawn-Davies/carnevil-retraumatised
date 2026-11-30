@@ -13,7 +13,9 @@
  *     and target), which reads and writes these samples, never dithers and never stops the
  *     run, and samples textures a mipmap level finer per doubling (voodoo_tmu.c's
  *     tmu_iter_start_hd and tmu_texel_hd, on the event's TMU snapshot and this renderer's own
- *     copy of the texture memory, kept by the VD_TEX_WRITE events);
+ *     copy of the texture memory, kept by the VD_TEX_WRITE events); under the smooth texture
+ *     filter (voodoo_texfilter, display only) a texture the card point-samples is sampled
+ *     bilinearly and key-aware instead (tmu_texel_taps, pix_draw_hd_taps);
  *   - an LFB write through the pipeline is that pixel through pix_draw_hd in every sample.
  *
  * The shadow is indexed by the card's own pixel index, sample k of pixel p at p * S*S + k
@@ -49,6 +51,7 @@ static _Atomic int requested;
 static int applied;            /* the last VD_RESEED's (machine thread) */
 static _Atomic int hd_failed;  /* the render thread found no memory for the shadow */
 static _Atomic int gpu_showing; /* the GPU backend hands the window frames (render thread) */
+static _Atomic int texfilter;   /* VHD_TEX_AUTHENTIC or VHD_TEX_SMOOTH (any thread sets it) */
 
 /* The renderer's own state, built from events only (render thread). */
 static struct {
@@ -72,6 +75,21 @@ int vhd_shows(void)
 void vhd_gpu_shows(int on)
 {
     atomic_store_explicit(&gpu_showing, on != 0, memory_order_relaxed);
+}
+
+/* The texture filter is display only: it reaches the renderers' own copies of each draw (the
+ * event's TMU snapshot as sampled here, the GPU's uniforms), never the card's registers, so a
+ * change takes effect at the next triangle drawn and the machine never sees it. */
+void voodoo_texfilter_set(int filter)
+{
+    atomic_store_explicit(&texfilter, filter == VHD_TEX_SMOOTH ? VHD_TEX_SMOOTH
+                                                               : VHD_TEX_AUTHENTIC,
+                          memory_order_relaxed);
+}
+
+int voodoo_texfilter(void)
+{
+    return atomic_load_explicit(&texfilter, memory_order_relaxed);
 }
 
 /* The request is a release store, read with acquire (vhd_apply, voodoo_hd_requested), so what
@@ -238,6 +256,7 @@ static void hd_triangle(const struct vdraw_tri *t)
     double ox = (double)(t->ax >> 4), oy = (double)(t->ay >> 4);
     struct pix_hd target = {&t->m, t->rgb_base, t->aux_base, t->rowpixels, r.sh,
                             (uint32_t)(S * S)};
+    struct tmu_taps taps, *tp = voodoo_texfilter() == VHD_TEX_SMOOTH ? &taps : NULL;
     for (int32_t Y = Y1; Y < Y3; Y++) {
         float fy = ((float)Y + 0.5f) / (float)S, sx = v1[0] + (fy - v1[1]) * t->d13, ex;
         int32_t a, b, y = (int32_t)floorf((float)Y / (float)S), row, sy;
@@ -288,7 +307,7 @@ static void hd_triangle(const struct vdraw_tri *t)
             if (t->textured) {
                 uint8_t rgba[4];
                 int known =
-                    tmu_texel_hd(&t->tmu, r.tex, r.tex_known, &it, rgba, x, row) == 0;
+                    tmu_texel_taps(&t->tmu, r.tex, r.tex_known, &it, rgba, x, row, tp) == 0;
                 tmu_iter_step(&it);
                 if (!known)
                     continue;
@@ -296,7 +315,7 @@ static void hd_triangle(const struct vdraw_tri *t)
                 in.texel[3] = rgba[3];
                 in.has_texel = 1;
             }
-            pix_draw_hd(&target, &in, sy * S + (X - x * S));
+            pix_draw_hd_taps(&target, &in, sy * S + (X - x * S), t->textured ? tp : NULL);
         }
     }
 }

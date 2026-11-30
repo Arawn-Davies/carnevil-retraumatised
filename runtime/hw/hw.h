@@ -131,6 +131,18 @@ int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h);
 int vhd_shows(void);
 void vhd_gpu_shows(int on);
 void vhd_apply(void);
+/* The ENHANCED renderers' texture filter (display only: the CPU one here and the GPU backend;
+ * the card's own picture and everything the machine does never read it). VHD_TEX_AUTHENTIC
+ * samples every texture as the card does. VHD_TEX_SMOOTH samples the textures the card
+ * point-samples bilinearly instead, key-aware: the four taps each go through the combine, the
+ * chroma key, the alpha mask and the alpha test, the taps those would discard give no colour,
+ * and the sample is drawn where the kept taps weigh at least half (tmu_texel_taps,
+ * pix_draw_hd_taps). voodoo_texfilter_set: from any thread (the window's menu, at the start
+ * CARNEVIL_TEXTURE_FILTER); voodoo_texfilter: read by the render thread once a triangle. */
+#define VHD_TEX_AUTHENTIC 0
+#define VHD_TEX_SMOOTH 1
+void voodoo_texfilter_set(int filter);
+int voodoo_texfilter(void);
 /* Inside the model: the clut and the pens (voodoo_screen.c). vscr_reset: the power-on clut.
  * vscr_clut_write: a clutData write. vscr_vblank: the card's retrace, at card time `at`.
  * vscr_shown_clut: the clut as last latched with the shown pens (for a VD_RESEED). */
@@ -325,6 +337,24 @@ struct pix_hd {
     uint32_t n;
 };
 int pix_draw_hd(const struct pix_hd *t, const struct pix_in *in, int sub);
+/* The four bilinear taps of a sample the smooth texture filter takes (tmu_texel_taps): n is 0
+ * when there are none (the texel is the one returned, as tmu_texel_hd's), else 4, c[i] tap i's
+ * [r, g, b, a] after the texture combine (taps (s, t), (s + 1, t), (s, t + 1), (s + 1, t + 1))
+ * and w[i] its weight, the card's 4-bit bilinear fractions per axis, so the four sum to 256. */
+struct tmu_taps {
+    int n;
+    uint8_t c[4][4];
+    uint16_t w[4];
+};
+/* pix_draw_hd_taps: pix_draw_hd with the texel given as taps (taps NULL or taps->n 0: the
+ * texel in in->texel, pix_draw_hd's draw). With taps, the combine, the chroma key, the alpha
+ * mask and the alpha test run on each tap; a tap any of them discards is left out; the sample
+ * is discarded when the taps kept weigh under 128 of the 256, and otherwise its colour is the
+ * kept taps' combined colours averaged by weight (the RGB also by alpha when the blend's source
+ * factor is the source alpha or saturate: premultiplied), the alpha by weight, and the pipeline
+ * goes on to fog, the blend and the writes as for any pixel. */
+int pix_draw_hd_taps(const struct pix_hd *t, const struct pix_in *in, int sub,
+                     const struct tmu_taps *taps);
 /* vfb_pix_setup points the pipeline at the current draw buffer (voodoo_fb.c), for a test that
  * drives pix_draw directly (tests/harness/hw_driver.c). */
 void vfb_pix_setup(void);
@@ -412,6 +442,17 @@ void tmu_iter_start_hd(struct tmu_iter *it, const struct tmu_snapshot *s, double
                        int scale);
 int tmu_texel_hd(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
                  const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y);
+/* tmu_texel_taps: tmu_texel_hd for the smooth texture filter (VHD_TEX_SMOOTH). Where the card
+ * would point-sample (its min or mag filter off for the LOD), the sample is fetched bilinearly
+ * instead, by the card's own bilinear addressing, clamp and wrap, and returned as its four
+ * taps in *taps, each through the texture combine (rgba then holds the nearest tap, the texel
+ * the card would have point-sampled); a texel the card filters itself, or the configuration
+ * word, is tmu_texel_hd's, with taps->n 0. -1 when the texel the card would sample (the
+ * nearest tap) was never written since reset; the other taps are read as the memory holds
+ * them, as the GPU's cached levels hold them. */
+int tmu_texel_taps(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
+                   const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y,
+                   struct tmu_taps *taps);
 /* tmu_decode_level: mip level `lod` (0 to 8) of the texture snapshot s describes, from the
  * texture memory tex and its written-since-reset bitmap known (a consumer's copy, ruling R11;
  * no live state is read, so any thread may call it on its own copy), as [r, g, b, a] bytes row

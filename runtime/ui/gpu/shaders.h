@@ -70,7 +70,9 @@ enum sh_uniform {
     U_DSTAUX,   /* sampler2D, unit 3: the destination aux value (depth or alpha) */
     U_FAST,     /* int: GL does the depth test (depth attachment) and the blend; the shader
                  * skips both and writes the depth test's source as gl_FragDepth */
-    U_VTX,      /* vec4[9]: the vertices (SH_*, three vec4 a vertex, gl_VertexID's) */
+    U_SMOOTH,   /* int: the smooth texture filter (voodoo_texfilter): a texel the card would
+                 * point-sample is taken as four key-aware bilinear taps (combine_taps) */
+    U_VTX,     /* vec4[9]: the vertices (SH_*, three vec4 a vertex, gl_VertexID's) */
     U_COUNT
 };
 
