@@ -1,6 +1,6 @@
 # Getting started
 
-From your own disk image and romset you can extract the game's files, run the analysis tools, translate the game's code to C, build it, and play it in a window on macOS with sound and a light gun on the mouse or a game controller. The first level plays through; the [roadmap](roadmap.md) has the status and the known problems.
+From your own disk image and romset you can extract the game's files, run the analysis tools, translate the game's code to C, build it, and play it in a window on macOS with sound and a light gun on the mouse or a game controller. Levels 1 and 2 play through; the [roadmap](roadmap.md) has the status and the known problems.
 
 ## What you need
 
@@ -107,7 +107,7 @@ What a run prints: the game's own console lines, from the `Mother GOOSE - R5000`
 
 Game time is not real time: run headless (without `--window`) the program runs as fast as it can, so its wall-clock time has nothing to do with the game's ([analysis/runtime.md](analysis/runtime.md), "The clock"). With `--window` it is paced to the board's speed (below).
 
-Exit status 2 means a problem with your files, named in one line on stderr. Exit status 3, with a line starting `carnevil: stop:`, means the game asked for something the port does not model yet, such as a hardware access or a loader service attract mode never uses; the message names it. The port never guesses an answer, so a stop is possible whenever the game goes somewhere that has not been checked yet. Attract mode and the first level have been; later levels may meet one.
+Exit status 2 means a problem with your files, named in one line on stderr. Exit status 3, with a line starting `carnevil: stop:`, means the game asked for something the port does not model yet, such as a hardware access or a loader service attract mode never uses; the message names it. The port never guesses an answer, so a stop is possible whenever the game goes somewhere that has not been checked yet. Attract mode and levels 1 and 2 have been; later levels may meet one.
 
 How long attract mode runs: with a blank NVRAM and no input, 1,800 seconds of game time (half an hour, about two minutes on a Mac) run without a stop, which is as far as it has been measured (2026-11-20; `tests/test_boot.py` checks it). So a run without `--seconds` or `--frames` stays in attract mode at least that long, and then until you interrupt it (below) or until it meets something the port does not model, which stops it with its message. What it does past 1,800 seconds has not been tried. The sound board's exchange is modelled as MAME showed it over 600 seconds of attract mode, in which the sequence of sound commands repeats from about 132 seconds on; the port's 1,800 seconds sent no command outside it.
 
@@ -129,10 +129,10 @@ $CARNEVIL_WORK/build/$(uname -s)-$(uname -m)/carnevil --disk work/carnevil.raw \
     --overlay work/run/carnevil.overlay --nvram work/run/carnevil.nvram --window --scale 3
 ```
 
-The game runs in the window at the arcade board's speed, with the sound board's output through SDL audio. The picture is drawn nearest-neighbour, scaled by a whole factor into a 4:3 rectangle centred on black, as an arcade monitor shows it. The options:
+The game runs in the window at the arcade board's speed, with the sound board's output through SDL audio. The picture is drawn into the largest 4:3 rectangle that fits the window, centred on black, as an arcade monitor shows it; how it is stretched (sharp, smooth or CRT) is set in the options menu below. The options:
 
 - `--window`: open the window. A program built without `WINDOW=1` refuses this in one line, naming the build that gives a window.
-- `--scale N`: the window is N times a 4:3 box (the default is 2). The picture inside is still scaled only by whole factors to fit, so the window may show black bars.
+- `--scale N`: the window is N times a 4:3 box (the default is 2). The picture inside fills the largest 4:3 rectangle that fits, so a window of another shape shows black bars.
 - `--fullscreen`: a full-screen window.
 - `--unpaced`: run as fast as the machine can, as a headless run does, but still show the picture (for seeing the attract loop quickly, not at the board's speed).
 
@@ -178,7 +178,7 @@ A controller is optional and picked up when it is plugged in; the mouse keeps wo
   Each figure is from one to three runs on the branch that added the GPU renderer (the CPU renderers' partly under SDL's dummy video driver, the GPU renderers' with a real window, hidden). The unpaced *4X* figure is the CPU renderer's own limit (about 6 ms of CPU a frame on its thread, which the machine waits for when it runs ahead); at the board's speed, as you play, *4X* measured 7.4 ms at the 99th percentile with 3 frames over. *GPU NATIVE*'s cost depends on the window's size and was measured only at a hidden window's. The full set of figures, the method and the machine thread's share are in [the GPU renderer's measured costs](analysis/gpu-renderer.md).
 - *Full screen* and *quit*.
 
-Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011), `CARNEVIL_CHEATS` (any of `health`, `ammo`, `reload`, comma-separated: those cheats on), `CARNEVIL_DITHER_FILTER=0` (filter off), `CARNEVIL_SCALING=sharp|smooth|crt`, `CARNEVIL_TEXTURE_FILTER=authentic|smooth`, `CARNEVIL_RENDER=accurate|2x|4x|gpu2x|gpu4x|gpunative`. `CARNEVIL_SNAP_DIR=DIR` saves every 270th frame the window shows, as `DIR/NNNNN.ppm`. `CARNEVIL_FRAME_STATS=1` prints the frame-time summary above on stderr at the end of a run.
+Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011), `CARNEVIL_CHEATS` (any of `health`, `ammo`, `reload`, comma-separated: those cheats on), `CARNEVIL_DITHER_FILTER=0` (filter off), `CARNEVIL_SCALING=sharp|smooth|crt`, `CARNEVIL_TEXTURE_FILTER=authentic|smooth`, `CARNEVIL_RENDER=accurate|2x|4x|gpu2x|gpu4x|gpunative`. `CARNEVIL_SNAP_DIR=DIR` saves every 270th frame the window shows, as `DIR/NNNNN.ppm`. `CARNEVIL_FRAME_STATS=1` prints the frame-time summary above on stderr at the end of a run. `CARNEVIL_WINDOW_HIDDEN=1` (for tests) makes the window hidden, and on macOS keeps the program out of the Dock.
 
 The boot screen shows the port's build where the board's serial number and manufacture date were: `CARNEVIL V1.0.4`, `COMMIT` and the short commit hash, and `BUILD DATE`. `make carnevil CARNEVIL_VERSION=…` sets the version shown.
 
@@ -186,7 +186,7 @@ Pacing maps the game's clock onto real time: when the machine gets more than 100
 
 Closing the window, or *quit* in the menu, ends the run the same clean way a signal does — the NVRAM is saved, the overlay flushed, the trace closed — but with exit status 0 (an interactive window's quit is not an error). In `--window` mode `Ctrl-C` (and `SIGTERM`, `SIGHUP`) also end it with status 0, for the same reason; headless they still exit 130.
 
-**Known problems.** The audio is quieter than MAME's (turn the volume up). Under WSL2 (WSLg) it can crackle: WSLg's audio goes to Windows over remote desktop, which is jittery. The program keeps about 100 ms of sound queued before it plays (`CARNEVIL_AUDIO_LATENCY_MS` changes it), which helps but does not cure it. The music can stop before Evil Marie in Rickety Town, and the second level may not finish loading.
+**Known problems.** The audio is quieter than MAME's (turn the volume up). Under WSL2 (WSLg) it can crackle: WSLg's audio goes to Windows over remote desktop, which is jittery. The program keeps about 100 ms of sound queued before it plays (`CARNEVIL_AUDIO_LATENCY_MS` changes it), which helps but does not cure it. The third level's load hangs: its sound plays but its picture never comes up. (The music stopping before Evil Marie in Rickety Town has not been seen in recent runs.)
 
 **Diagnostics.** These print to stderr and change nothing in the game:
 

@@ -19,6 +19,10 @@
 #   make run         $(BUILD)/carnevil --disk $(DISK) --seconds $(SECONDS), and --overlay,
 #                    --nvram and --trace when OVERLAY, NVRAM or TRACE is set
 #   make test        the unit tests
+#   make test-parallel
+#                    the same tests, one process per test module, TEST_JOBS at a time
+#                    (default: the CPU count) through tools/run_tests.py, with each module's
+#                    output in module order and a summary of every module's counts
 #
 # Generated C and objects never go in this repository: by default they are on the share.
 
@@ -113,7 +117,7 @@ SECONDS ?= 150
 GENERATED_SRCS := $(sort $(wildcard $(GENERATED)/funcs_*.c)) $(GENERATED)/func_table.c
 GENERATED_OBJS := $(patsubst $(GENERATED)/%.c,$(BUILD)/generated/%.o,$(GENERATED_SRCS))
 
-.PHONY: recomp linkcheck smoke replay carnevil carnevil-ubsan run test sdl
+.PHONY: recomp linkcheck smoke replay carnevil carnevil-ubsan run test test-parallel sdl
 .DELETE_ON_ERROR:
 
 recomp:
@@ -165,6 +169,9 @@ run: carnevil
 
 test:
 	cd "$(ROOT)" && $(PYTHON) -W error -m unittest
+
+test-parallel:
+	cd "$(ROOT)" && $(PYTHON) tools/run_tests.py $(if $(TEST_JOBS),-j $(TEST_JOBS))
 
 $(BUILD)/game_stub: $(GENERATED_OBJS) $(CORE_OBJS) $(BUILD)/runtime/stub/stub.o
 	$(CC) $^ -lm -o $@

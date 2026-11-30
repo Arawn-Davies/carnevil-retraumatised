@@ -328,44 +328,39 @@ static void pause_snap_held(const char *tag)
     free(copy);
 }
 
-/* A circle outline (midpoint algorithm), for the reticle. Renderer/output pixels, UI thread. */
-static void draw_circle(int cx, int cy, int r)
-{
-    int x = r, y = 0, err = 1 - r;
-    while (x >= y) {
-        SDL_Point pts[8] = {
-            {cx + x, cy + y}, {cx + y, cy + x}, {cx - y, cy + x}, {cx - x, cy + y},
-            {cx - x, cy - y}, {cx - y, cy - x}, {cx + y, cy - x}, {cx + x, cy - y},
-        };
-        SDL_RenderDrawPoints(w.ren, pts, 8);
-        y++;
-        if (err < 0) {
-            err += 2 * y + 1;
-        } else {
-            x--;
-            err += 2 * (y - x) + 1;
-        }
-    }
-}
-
 /* Our own gun reticle, drawn over the picture every frame at the mouse/aim position -- the game's
  * own in-level reticle is rarely on screen, so without this the user never sees a crosshair. Mapped
  * into the same 4:3 picture rect present() draws the frame into, so it sits where the gun aims.
  * Hidden when the aim is off the picture (letterbox / reload) or while paused. */
 static int gun_trig; /* forward: the trigger state, so the crosshair can flash on fire */
 
-/* One crosshair arm as a filled bar, drawn twice: a dark outline pass then the colour pass, so the
- * reticle reads on any background (bright sky, dark tunnel). */
-static void reticle_bar(int x, int y, int bw, int bh, int t)
+/* The crosshair is a small pixel-art sight drawn in the game's own pixels, like the sight a home
+ * light-gun port draws: a solid plus one game pixel thick, a one-pixel black outline so it reads on
+ * any background, and the outline's dark pixel in the middle marking the exact aim point. A
+ * game pixel is the picture's own scale (dst->h / 256 window pixels), so the sight is as crisp and
+ * blocky as the rest of the picture. RETICLE[] is the colour mask, 7 x 7 game pixels; the outline
+ * is every pixel next to the mask (8-neighbourhood) that is not in it. */
+#define RETICLE_N 7
+static const char *const RETICLE[RETICLE_N] = {
+    "...X...",
+    "...X...",
+    "...X...",
+    "XXX.XXX",
+    "...X...",
+    "...X...",
+    "...X...",
+};
+
+static int reticle_on(int x, int y)
 {
-    SDL_Rect r = {x - t, y - t, bw + 2 * t, bh + 2 * t};
-    SDL_RenderFillRect(w.ren, &r);
+    return x >= 0 && y >= 0 && x < RETICLE_N && y < RETICLE_N && RETICLE[y][x] == 'X';
 }
 
 static void draw_reticle(const SDL_Rect *dst)
 {
     static const Uint8 IDLE[3][3] = {{255, 255, 255}, {60, 255, 90}, {255, 50, 50}};
-    int cx, cy, r, gap, arm, th, o, pass;
+    SDL_Rect cells[(RETICLE_N + 2) * (RETICLE_N + 2)];
+    int cx, cy, u, x0, y0, n, pass;
     Uint8 ir, ig, ib, fr, fg, fb;
     if (!aim_visible || paused || xhair_style == 3)
         return;
@@ -376,37 +371,38 @@ static void draw_reticle(const SDL_Rect *dst)
     else                  { fr = 255; fg = 70;  fb = 40; } /* else hot red-orange */
     cx = dst->x + (int)(aim_fx * dst->w + 0.5);
     cy = dst->y + (int)(aim_fy * dst->h + 0.5);
-    r = dst->h / 22;
-    if (r < 8)
-        r = 8;
-    gap = r / 3;                 /* open centre so the target stays visible */
-    arm = r;                     /* arm length beyond the gap */
-    th = dst->h / 300;           /* line thickness scales with the window */
-    if (th < 1)
-        th = 1;
+    u = dst->h / 256; /* one game pixel */
+    if (u < 2)
+        u = 2;
+    /* the sight's centre pixel sits on the aim point */
+    x0 = cx - (RETICLE_N / 2) * u - u / 2;
+    y0 = cy - (RETICLE_N / 2) * u - u / 2;
     SDL_SetRenderDrawBlendMode(w.ren, SDL_BLENDMODE_BLEND);
     for (pass = 0; pass < 2; pass++) {
-        o = pass == 0 ? th : 0;  /* pass 0: black outline, one thickness wider */
+        n = 0;
+        for (int y = -1; y <= RETICLE_N; y++)
+            for (int x = -1; x <= RETICLE_N; x++) {
+                int in = reticle_on(x, y), edge = 0;
+                if (pass == 0 && !in)
+                    for (int dy = -1; dy <= 1 && !edge; dy++)
+                        for (int dx = -1; dx <= 1 && !edge; dx++)
+                            edge = reticle_on(x + dx, y + dy);
+                if (pass == 0 ? edge : in) {
+                    cells[n].x = x0 + x * u;
+                    cells[n].y = y0 + y * u;
+                    cells[n].w = u;
+                    cells[n].h = u;
+                    n++;
+                }
+            }
         if (pass == 0)
-            SDL_SetRenderDrawColor(w.ren, 0, 0, 0, 200);
+            SDL_SetRenderDrawColor(w.ren, 0, 0, 0, 230);
         else if (fire_held) /* firing while held -- not strobing with the auto-fire phase */
             SDL_SetRenderDrawColor(w.ren, fr, fg, fb, 255);
         else
-            SDL_SetRenderDrawColor(w.ren, ir, ig, ib, 240);
-        /* four arms */
-        reticle_bar(cx - gap - arm, cy - th / 2, arm, th, o);
-        reticle_bar(cx + gap + 1, cy - th / 2, arm, th, o);
-        reticle_bar(cx - th / 2, cy - gap - arm, th, arm, o);
-        reticle_bar(cx - th / 2, cy + gap + 1, th, arm, o);
-        /* centre dot */
-        reticle_bar(cx - th / 2, cy - th / 2, th, th, o);
+            SDL_SetRenderDrawColor(w.ren, ir, ig, ib, 255);
+        SDL_RenderFillRects(w.ren, cells, n);
     }
-    /* thin outer ring, tinted, for the classic light-gun look */
-    if (fire_held)
-        SDL_SetRenderDrawColor(w.ren, fr, fg, fb, 150);
-    else
-        SDL_SetRenderDrawColor(w.ren, ir, ig, ib, 110);
-    draw_circle(cx, cy, r + arm / 2);
 }
 
 /* A minimal "paused" glyph (two bars, top-left) while Esc has released the mouse. No font here, so

@@ -784,7 +784,7 @@ Both sets hold no dropped drawing and differ by at most that one step; everythin
 
 The port's own 150 s run (not a replay: the game drives the card) is checked by how many of its
 frames occur among MAME's (`test_run_frames_occur_in_mame`): after 10 s, 88% of the frames it
-writes have a SHA-256 MAME produced (the port's timing is not yet instruction-weighted, so not
+writes have a SHA-256 MAME produced (the port's timing was not yet instruction-weighted when this was measured, so not
 every frame lands on a MAME frame boundary). Its trace shows zero dropped triangles, fastfills
 or LFB words over the whole run (`test_no_drops_in_attract`).
 
