@@ -730,7 +730,8 @@ class GpuFrameTest(unittest.TestCase):
     oracle), through windowed --unpaced runs on the same fresh seed files (overlay and NVRAM
     created by each run), snapshots from CARNEVIL_SNAP_DIR."""
 
-    def window_run(self, d, name, seconds, env):
+    def window_run(self, d, name, seconds, env, trace=None):
+        """The run's snapshot folder; trace: a --trace file for it too."""
         exe = window_program()
         raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
         w = os.path.join(d, name)
@@ -738,9 +739,22 @@ class GpuFrameTest(unittest.TestCase):
         os.makedirs(snap)
         gl_run(self, exe, ["--disk", raw, "--sound-rom", rom, "--seconds", str(seconds),
                            "--quiet", "--window", "--unpaced", "--overlay", w + "/ov",
-                           "--nvram", w + "/nv"],
+                           "--nvram", w + "/nv"] + (["--trace", trace] if trace else []),
                dict(env, CARNEVIL_SNAP_DIR=snap), 1800, name)
         return snap
+
+    def headless_trace(self, d, seconds):
+        """A headless run's trace bytes (the windowed runs' disk and sound ROM, fresh files)."""
+        exe = window_program()
+        raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
+        h = os.path.join(d, "headless")
+        os.makedirs(h)
+        res = subprocess.run([exe, "--disk", raw, "--sound-rom", rom, "--seconds", str(seconds),
+                              "--quiet", "--overlay", h + "/ov", "--nvram", h + "/nv",
+                              "--trace", h + "/t"], capture_output=True, text=True, timeout=1800)
+        self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+        with open(h + "/t", "rb") as f:
+            return f.read()
 
     @requires_file("carnevil.raw")
     @requires_file("sound102.u95")
@@ -792,13 +806,19 @@ class GpuFrameTest(unittest.TestCase):
         there; the window's drop of older frames (ui.h) acts on a switch the other way, from
         the card's picture to the GPU's. CARNEVIL_SNAP_RESIZE=1 snaps each frame whose size
         differs from the last one taken, so a 1x frame let in would add a snapshot that is
-        not an every-270th one."""
+        not an every-270th one. The run's trace is a headless run's, byte for byte (design
+        decision 1 across mid-run switches: vhd_apply's copy of the card, the sink swap and the
+        drain change nothing the guest does; final review, T2 minor 5)."""
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
+        trace = os.path.join(d, "switch.trace")
         snap = self.window_run(d, "switch", 36, {"CARNEVIL_RENDER": "gpu2x",
                                                  "CARNEVIL_RENDER_SCRIPT":
                                                      "gpu2x@0,gpu4x@15,accurate@30",
-                                                 "CARNEVIL_SNAP_RESIZE": "1"})
+                                                 "CARNEVIL_SNAP_RESIZE": "1"}, trace)
+        with open(trace, "rb") as f:
+            self.assertEqual(f.read(), self.headless_trace(d, 36),
+                             "the trace differs from a headless run's")
         shots = sorted((int(n[:5]), ppm_pixels(os.path.join(snap, n))[:2])
                        for n in os.listdir(snap))
         start = next((i for i, (_, size) in enumerate(shots) if size == (798, 512)), None)
