@@ -171,7 +171,7 @@ A controller is optional and picked up when it is plugged in; the mouse keeps wo
   | *2X* | 7.3 to 7.5 ms | 3 |
   | *4X* | 30 to 37 ms | 179 to 195 |
   | *GPU 2X* | 7.3 to 8.0 ms | 3 |
-  | *GPU 4X* | 7.0 ms | 3 |
+  | *GPU 4X* | 7.0 ms (17 ms, 28 over at an earlier commit) | 3 |
   | *GPU NATIVE* | 7.0 ms | 3 |
 
   Each figure is from one to three runs on the branch that added the GPU renderer (the CPU renderers' partly under SDL's dummy video driver, the GPU renderers' with a real window, hidden). The unpaced *4X* figure is the CPU renderer's own limit (about 6 ms of CPU a frame on its thread, which the machine waits for when it runs ahead); at the board's speed, as you play, *4X* measured 7.4 ms at the 99th percentile with 3 frames over. *GPU NATIVE*'s cost depends on the window's size and was measured only at a hidden window's. The full set of figures, the method and the machine thread's share are in [the GPU renderer's measured costs](analysis/gpu-renderer.md).

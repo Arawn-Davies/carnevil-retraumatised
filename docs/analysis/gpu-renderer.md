@@ -34,9 +34,9 @@ The first *Accurate* run was the first run after a build and is an outlier: two 
 What the table says:
 
 - Wall time is 18 to 19 seconds for 75 seconds of game time (about 4 times faster than the board) for every renderer except CPU 4X. The pre-GPU build took 19, 25 and 43 seconds for accurate, 2X and 4X on 2026-11-29, 4X being the one that stuttered.
-- The three GPU renderers cost the machine thread what CPU 2X does: p99 about 7 ms, 3 frames over, and no more wall time than accurate within the run-to-run spread (about 0.5 s).
+- The three GPU renderers cost the machine thread what CPU 2X does: p99 about 7 ms and 3 frames over. Single-run wall times are 18.5, 19.0 and 18.6 s against accurate's 18.1 s; no run-to-run spread was measured for wall time.
 - CPU 4X is the one that does not keep up: its render thread needs about 6 ms of CPU a frame, and the machine, running unpaced, waits for it through the bounded queue of finished frames (no drawn triangle is dropped). Paced, as the game is played, it measured p99 7.4 ms with 3 frames over (task 2's run), so it does not stutter in play; unpaced it shows as 179 frames over.
-- GPU 4X was 17 ms at p99 with 28 frames over on the branch while it was being built (task 6's runs). This run gives 7.0 ms and 3. The difference was not investigated; the figure to rely on is the one recorded with the command above. GPU NATIVE's cost depends on the window's size, which a hidden window does not vary: this is its cost at the hidden window's size only, not at full screen.
+- GPU 4X was p99 17.0 ms with 28 frames over (p50 4.43 ms) at Task 6's commit (`7ddaa7c`, on the branch while it was being built). This run, at `6b65fde`, gives p99 7.0 ms, 3 over, p50 2.84 ms. The cause of the change was not investigated. Likely, unverified: at Task 6's commit the render thread ran a per-pixel colour-table loop over the whole frame on the CPU (largest at 4X), which Task 7 (`f8b6c53`) replaced with a GPU pass; the machine thread waits on the 8-frame queue, so a slower render thread showed up as over-budget frames on the machine thread. The figure to rely on is the one recorded with the command above. GPU NATIVE's cost depends on the window's size, which a hidden window does not vary: this is its cost at the hidden window's size only, not at full screen.
 
 ## The machine thread's share
 
@@ -55,13 +55,13 @@ The machine thread is the thread whose stack contains `machine_thread`. For it, 
 
 The share with the GPU on is 1.6 points above accurate's, inside the 5% the plan asked for. The largest functions on the machine thread are the same in both (`adsp2115_run`, the sound DSP; `vfb_lfb_write`; `execute_step`, the interpreter), and the one extra entry with the GPU on is `vdraw_batch_sink`, the packing of draw events into a batch: 169 samples, 4.3% of the thread. Taking the sample slows the program (p50 frame time about 5 ms during these runs), so the frame statistics of the sampled runs are not used; only the shares are.
 
-For the GPU 2X run, the render thread (the thread that makes the OpenGL calls) was busy 41% of its samples, and the GPU draw calls themselves (`glDrawArrays` and the like) were 32 samples out of about 3,900: most of that thread's time is the read-back of the shown picture and waiting for the GL driver, not drawing.
+For the GPU 2X run, the render thread (the thread that makes the OpenGL calls) was busy 41% of its samples, by the same rule (leaf not a wait function).
 
 ## What it means for the PlayStation 4
 
 The PS4 build runs on eight 1.6 GHz Jaguar cores and a Radeon GPU with Mesa's OpenGL ([roadmap](../roadmap.md)). What the measurements show about it:
 
-- The game's recompiled code (and the interpreter for what is not recompiled), the DSP and the software Voodoo are the same at every renderer: they run on the machine thread, whose share changed by 1.6 points with the GPU on. The GPU renderer takes the enhanced picture off the CPU entirely; the CPU's only extra work is emitting the draw events (about 4% of the machine thread here).
-- So the Jaguar CPU has to do what it does at the accurate picture: the software Voodoo, the DSP and the recompiled game, and nothing for the enhanced picture. How fast that is on the Jaguar has not been measured; this M1 Pro run takes 18 s of wall time for 75 s of game, about 4 times faster than the board, from a core much faster than a Jaguar's.
+- The game's recompiled code (and the interpreter for what is not recompiled), the DSP and the software Voodoo are the same at every renderer: they run on the machine thread, whose share changed by 1.6 points with the GPU on. - The GPU renderer does not take the enhanced picture off the CPU entirely. The machine thread's extra is small (+1.6 points; `vdraw_batch_sink` 4.3% of the thread), but the render thread still uses CPU for GL submission and the read-back: 41% busy here. That CPU time counts on the Jaguar, which has eight cores shared with the machine thread, the DSP's audio and the system.
+- So the machine thread's work on the Jaguar is what it is at the accurate picture: the software Voodoo, the DSP and the recompiled game, plus emitting the draw events. How fast that is on the Jaguar has not been measured; this M1 Pro run takes 18 s of wall time for 75 s of game, about 4 times faster than the board, from a core much faster than a Jaguar's.
 - The CPU 4X renderer is not a candidate for the PS4: it needs about 6 ms of CPU a frame on its own thread on an M1 Pro, on top of the machine's. The GPU renderers move that work to the Radeon.
 - Not measured, and open: the GPU renderers on Mesa's Radeon driver; the read-back of the shown picture (the render thread is not the machine thread, but a read-back stalls it); the machine thread's frame time on the Jaguar.
