@@ -19,6 +19,12 @@
  *   swap  seed's frame, then a new clut latched (VD_CLUT), the buffers swapped (VD_SWAP) and
  *         the frame showing buffer 1; prints `front N` too, the pixels where the CPU frame is
  *         not buffer 0 through the new clut
+ *   restage  (SCALE 4, the open's) a reseed at 4x with a row pitch of 256 and 128 rows a
+ *         buffer, then the usual layout at 2x (512, 256 rows): the same 1024 x 512 targets,
+ *         four times the 1x LFB staging;
+ *         then raw LFB writes past the first layout's staging, compared as fill and seed are,
+ *         and `staging P R LP LR`: the pitch and rows the staging was made for, and the
+ *         layout's (gpu_lfb_staging), which must agree
  *   cpuswitch  the CPU renderer at 2x asked for (voodoo_render_request(0, 2)); the GPU turned
  *         on and then off by a CPU reseed; then a fill and a frame at a row pitch whose
  *         targets cannot be made. The backend is off, so it must do nothing: prints only
@@ -105,6 +111,8 @@ static uint32_t shown;           /* the buffer the frames show (frame) */
 static const char *scenario;
 static int scale;
 static uint32_t rowpix = ROWPIX; /* the row pitch the fills and frames name */
+static uint32_t seed_rowpix = ROWPIX, seed_bufpix = BUFPIX; /* the layout reseed names */
+static uint32_t staging[4];      /* restage: gpu_lfb_staging after the replay */
 static uint32_t *cpu_px, *gpu_px;
 static int cpu_w, cpu_h, cpu_n, gpu_w, gpu_h, gpu_n = -1;
 
@@ -149,17 +157,43 @@ static void reseed(int gpu)
     e.u.reseed.scale = scale;
     e.u.reseed.gpu = gpu;
     e.u.reseed.fb = fb;
-    e.u.reseed.aux_lo = 2 * BUFPIX;
-    e.u.reseed.aux_hi = 3 * BUFPIX;
+    e.u.reseed.aux_lo = 2 * seed_bufpix;
+    e.u.reseed.aux_hi = 3 * seed_bufpix;
     e.u.reseed.tex = tex;
     e.u.reseed.tex_known = known;
     memcpy(e.u.reseed.clut, clut, sizeof clut);
     e.u.reseed.rgb_base[0] = 0;
-    e.u.reseed.rgb_base[1] = BUFPIX;
+    e.u.reseed.rgb_base[1] = seed_bufpix;
     e.u.reseed.rgb_base[2] = VFB_NO_BUFFER;
-    e.u.reseed.bufpixels = BUFPIX;
-    e.u.reseed.rowpixels = ROWPIX;
+    e.u.reseed.bufpixels = seed_bufpix;
+    e.u.reseed.rowpixels = seed_rowpix;
     emit(&e);
+}
+
+static void lfb_raw(uint32_t p, int depth, uint32_t v);
+
+/* restage's reseeds (the backend opened at 4x, so its trial targets are 2048 x 1024): 4x at a
+ * row pitch of 256 and 128 rows a buffer, 1024 x 512 targets, then 2x at 512, 256 rows: the
+ * same 1024 x 512 targets from four times the 1x LFB staging (final review, T6 minor 2: the
+ * staging was kept with the targets) */
+static void reseed_restage(int gpu)
+{
+    int s = scale;
+    scale = 4, seed_rowpix = 256, seed_bufpix = 32768;
+    reseed(gpu);
+    scale = 2, seed_rowpix = ROWPIX, seed_bufpix = BUFPIX;
+    reseed(gpu);
+    scale = s;
+}
+
+/* restage's raw LFB writes, every one past the small layout's staging: colour in buffer 0
+ * (the last visible pixel, and one inside), its last pixel in buffer 1, a depth in the aux */
+static void restage_writes(void)
+{
+    lfb_raw(255u * ROWPIX + 399u, 0, 0x40C020);
+    lfb_raw(200u * ROWPIX + 10u, 0, 0xE01080);
+    lfb_raw(2u * BUFPIX - 1u, 0, 0x102030);
+    lfb_raw(2u * BUFPIX + 255u * ROWPIX + 300u, 1, 0x4321);
 }
 
 static void fill(int32_t l, int32_t r, int32_t t, int32_t b, uint32_t fbz, uint32_t yorigin,
@@ -215,12 +249,17 @@ static void scene_lfb(void);
 /* The scenario's frame (number 1), for the CPU renderer (gpu 0) or the GPU backend. */
 static void scene(int gpu)
 {
-    reseed(gpu);
+    if (strcmp(scenario, "restage") == 0)
+        reseed_restage(gpu);
+    else
+        reseed(gpu);
     shown = 0;
     if (strcmp(scenario, "fill") == 0) {
         fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x600u, 0, 0x336699);
     } else if (strcmp(scenario, "lfb") == 0) {
         scene_lfb();
+    } else if (strcmp(scenario, "restage") == 0) {
+        restage_writes();
     } else {
         fill(10, 50, 20, 60, 0x200u, 0, 0xC08040);
         fill(100, 180, 5, 40, 0x20200u, 255, 0x20E0A0); /* rows 216..250 */
@@ -1428,6 +1467,7 @@ static void *render_thread(void *arg)
     frame(2);
     replay_all(gpu_replay);
     gpu_n = gpu_frame(gpu_px, CAP, &gpu_w, &gpu_h);
+    gpu_lfb_staging(staging);
     return NULL;
 }
 
@@ -1769,7 +1809,8 @@ int main(int argc, char **argv)
         else
             build_texdraw();
     }
-    if (strcmp(scenario, "seed") == 0 || strcmp(scenario, "swap") == 0)
+    if (strcmp(scenario, "seed") == 0 || strcmp(scenario, "swap") == 0 ||
+        strcmp(scenario, "restage") == 0)
         for (uint32_t p = 0; p < VFB_PIXELS; p++)
             fb[p] = (uint16_t)((p * 2654435761u) >> 13);
     cpu_px = calloc(CAP, sizeof *cpu_px);
@@ -1806,6 +1847,9 @@ int main(int argc, char **argv)
     printf("cpu %d %d %d\n", cpu_w, cpu_h, cpu_n);
     printf("gpu %d %d %d\n", gpu_w, gpu_h, gpu_n);
     printf("pen 0x%06X\n", (unsigned)cpu_px[0]);
+    if (strcmp(scenario, "restage") == 0)
+        printf("staging %u %u %u %u\n", (unsigned)staging[0], (unsigned)staging[1],
+               (unsigned)staging[2], (unsigned)staging[3]);
     if (cpu_n < 0 || gpu_n < 0 || cpu_w != gpu_w || cpu_h != gpu_h) {
         printf("mismatch -1\n");
         return 0;

@@ -179,6 +179,7 @@ static struct {
      * [y0, y1) in card pixels (empty: x0 >= x1), and what draws them */
     uint32_t *lst[3];
     float *lsta;
+    uint32_t lpitch, lrows; /* the row pitch and rows the staging (and lcol, laux) was made for */
     int ldirty[4][4];
     GLuint lprog, lcol, laux;
     GLint lloc[B_COUNT];
@@ -237,6 +238,20 @@ static void drop_tex(GLuint *t)
     *t = 0;
 }
 
+/* The raw LFB staging and its 1x textures (lcol, laux) dropped. */
+static void drop_staging(void)
+{
+    drop_tex(&g.lcol);
+    drop_tex(&g.laux);
+    for (int i = 0; i < 3; i++) {
+        free(g.lst[i]);
+        g.lst[i] = NULL;
+    }
+    free(g.lsta);
+    g.lsta = NULL;
+    g.lpitch = g.lrows = 0;
+}
+
 static void drop_targets(void)
 {
     for (int i = 0; i < 4; i++) {
@@ -249,16 +264,9 @@ static void drop_targets(void)
     drop_tex(&g.dcol);
     drop_tex(&g.daux);
     drop_tex(&g.depth);
-    drop_tex(&g.lcol);
-    drop_tex(&g.laux);
+    drop_staging();
     free(g.stage);
     g.stage = NULL;
-    for (int i = 0; i < 3; i++) {
-        free(g.lst[i]);
-        g.lst[i] = NULL;
-    }
-    free(g.lsta);
-    g.lsta = NULL;
     g.tw = g.th = 0;
 }
 
@@ -341,11 +349,9 @@ static int build_targets(int scale, int clear, char *err, size_t errlen)
     static const GLfloat zero[4] = {0, 0, 0, 0};
     uint32_t rows = g.rowpixels ? (g.bufpixels + g.rowpixels - 1) / g.rowpixels : 0;
     int tw = (int)(g.rowpixels * (uint32_t)scale), th = (int)(rows * (uint32_t)scale);
+    int same = tw == g.tw && th == g.th && g.col[0].fbo;
     g.rows = rows;
-    if (tw == g.tw && th == g.th && g.col[0].fbo) {
-        if (!clear)
-            return 0;
-    } else {
+    if (!same) {
         drop_targets();
         if (!tw || !th)
             return 0; /* no layout yet: nothing is drawn until one comes */
@@ -375,18 +381,28 @@ static int build_targets(int scale, int clear, char *err, size_t errlen)
             g.dcol = make_tex(tw, th, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
             g.daux = make_tex(tw, th, GL_R32F, GL_RED, GL_FLOAT);
         }
+    }
+    if (!g.lsta || g.lpitch != g.rowpixels || g.lrows != rows) {
+        /* the 1x staging is the layout's row pitch by its rows, which the targets' size does not
+         * fix: 4x at a pitch of 256 and 2x at 512 make the same targets from four times the
+         * staging (final review, T6 minor 2), so it is made again on its own size */
+        drop_staging();
         g.lcol = make_tex((int)g.rowpixels, (int)rows, GL_RGBA8, GL_BGRA,
                           GL_UNSIGNED_INT_8_8_8_8_REV);
         g.laux = make_tex((int)g.rowpixels, (int)rows, GL_RG32F, GL_RG, GL_FLOAT);
         for (int i = 0; i < 3; i++)
             g.lst[i] = malloc((size_t)g.rowpixels * rows * sizeof *g.lst[i]);
         g.lsta = malloc((size_t)g.rowpixels * rows * 2 * sizeof *g.lsta);
+        g.lpitch = g.rowpixels, g.lrows = rows;
         if (!g.lst[0] || !g.lst[1] || !g.lst[2] || !g.lsta) {
             snprintf(err, errlen, "no memory for the LFB staging of %u x %u", g.rowpixels, rows);
             drop_targets();
             return -1;
         }
+        lfb_reset();
     }
+    if (same && !clear)
+        return 0;
     lfb_reset();
     g.ndirty = 0, g.dirty_all = 1; /* cleared below: the next read waits for it */
     gl.Disable(GL_SCISSOR_TEST);
@@ -997,7 +1013,8 @@ static void lfb_pipeline(const struct vdraw_lfb *l)
 static void lfb_raw(const struct vdraw_lfb *l)
 {
     uint64_t span = (uint64_t)g.rowpixels * g.rows, off;
-    int k = -1;    if (!g.on || !g.tw || !g.lsta)
+    int k = -1;
+    if (!g.on || !g.tw || !g.lsta)
         return;
     if (l->has_color) {
         for (int i = 0; i < 3; i++)
@@ -1379,6 +1396,12 @@ int gpu_aux_probe(uint16_t *out, int cap, int *w, int *h)
     for (size_t k = 0; k < n; k++)
         out[k] = (uint16_t)v[k];
     return 0;
+}
+
+void gpu_lfb_staging(uint32_t out[4])
+{
+    out[0] = g.lpitch, out[1] = g.lrows;
+    out[2] = g.rowpixels, out[3] = g.rows;
 }
 
 int gpu_drawing(void)

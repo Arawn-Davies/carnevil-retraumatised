@@ -187,6 +187,20 @@ class GpuReadbackTest(unittest.TestCase):
                 self.assertEqual(out["mismatch"], "0")
                 self.assertGreater(int(out["front"]), 1000)  # buffer 0 would differ
 
+    def test_reseed_same_targets_new_staging(self):
+        """A reseed from 4x at a row pitch of 256 to 2x at 512 (gpu_driver's restage): the same
+        1024 x 512 targets, but four times the 1x raw LFB staging. The staging is made again for
+        the new pitch and rows (final review, T6 minor 2: it was kept with the targets, and the
+        next raw LFB write past its end was a heap overflow on the render thread), and raw
+        writes past the old staging's end read back equal to the CPU renderer's exactly."""
+        out = run_driver(self, "restage", 4)  # opened at 4x: trial targets of another size
+        pitch, rows, lpitch, lrows = map(int, out["staging"].split())
+        self.assertEqual((lpitch, lrows), (512, 256))
+        self.assertEqual((pitch, rows), (lpitch, lrows), "the staging is not the layout's")
+        self.assertEqual(out["cpu"], "800 512 1")
+        self.assertEqual(out["gpu"], out["cpu"])
+        self.assertEqual(out["mismatch"], "0")
+
     def test_force_fail_says_one_line(self):
         """Review Focus 2 without game data (final review, Important 2): CARNEVIL_GPU_FORCE_FAIL=1
         fails gpu_open before any GL call, so this runs with no GL context at all, and its reason

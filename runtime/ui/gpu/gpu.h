@@ -109,5 +109,8 @@ void gpu_draw_paths(unsigned long out[2]);
 /* A test hook (render thread): the texture cache's generation moved on by `writes`, as if that
  * many texture writes had landed outside every cached texture (texcache_age). */
 void gpu_texture_age(uint64_t writes);
+/* A test hook (render thread): the row pitch and rows the raw LFB staging was made for (out[0],
+ * out[1]; 0 with none) and the layout's (out[2], out[3]), which it must hold. */
+void gpu_lfb_staging(uint32_t out[4]);
 
 #endif
