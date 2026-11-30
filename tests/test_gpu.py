@@ -19,7 +19,8 @@ The checks:
 - GpuBlendDepthTest (the same driver, its blend, depth and lfb scenarios): blending, the depth
   test, the depth and alpha writes (the aux target read back), clipping and the write masks as
   stacks of triangles against the CPU renderer's, and the LFB writes pixel for pixel, with the
-  destination read both ways the backend has (texture barrier, copy).
+  destination read both ways the backend has (texture barrier, copy). CARNEVIL_GPU_HEAVY_TESTS=0
+  skips it (the macOS CI job: about 210 s on Apple's software renderer; Linux CI runs it).
 - GpuTextureFilterTest (the same driver, tris and its sprites scenario, under
   CARNEVIL_TEXTURE_FILTER=smooth and authentic): the smooth texture filter's key-aware bilinear
   on point-sampled textures, GPU against CPU, chroma-keyed, alpha-tested and blended edges.
@@ -471,6 +472,15 @@ def dst_reads(exact=True):
     return (("default", dict(base)), ("copy", dict(base, CARNEVIL_GPU_DSTREAD="copy")))
 
 
+# CARNEVIL_GPU_HEAVY_TESTS=0 (the macOS CI job) skips GpuBlendDepthTest: about 210 s of its 230
+# s test_gpu on a runner with no GPU, where Apple's software renderer draws every stack on the
+# runner's CPUs. The Linux CI job runs it on every change (llvmpipe, CARNEVIL_REQUIRE_GL=1, so
+# a GL skip there fails), and a local run on a real GPU runs it unless the variable is set.
+HEAVY = os.environ.get("CARNEVIL_GPU_HEAVY_TESTS") != "0"
+
+
+@unittest.skipUnless(HEAVY, "CARNEVIL_GPU_HEAVY_TESTS=0: the blend and depth stacks run on the "
+                            "Linux CI job")
 class GpuBlendDepthTest(unittest.TestCase):
     """Blending, the depth test, the depth and alpha writes, clipping and the colour write mask
     (runtime/ui/gpu/shaders.c's last stages, gpu.c's draw state) against the CPU ENHANCED

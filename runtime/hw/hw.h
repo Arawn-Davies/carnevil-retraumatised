@@ -689,6 +689,11 @@ int         dcs_host_irq2(void);
  * dcs_pcm_rate: the stereo-frame output rate in Hz, reconciled to the core's hardware timer factor
  * (clk / (2*(TSCALE+1)*(TCOUNT+1))), defaulting to the external nominal 31250 Hz when unconfigured.
  * dcs_pcm_reset: empty the ring and zero its counters (also run by dcs_mem_reset).
+ * dcs_pcm_set_full_hook: fn(arg) is called on the PRODUCER's thread when a frame finds the ring
+ * full, before it would be dropped; if fn drained the ring the frame is kept. Only for a consumer
+ * that runs on the producer's thread (a --wav run's capture, which drains on the machine thread):
+ * the sound board streams before the card's first retrace, the capture's only other drain, and
+ * would otherwise overrun the ring at the start of every run. NULL removes it (the default).
  * dcs_sport_feed: feed one SPORT word as the core's callback would (harness only; the live run
  * reaches the handler through the core). The producer side (push) is reached only this way or
  * through the core -- never exposed directly -- keeping the single-producer discipline. */
@@ -700,6 +705,7 @@ size_t   dcs_pcm_drain(int16_t *out, size_t max_frames);
 void     dcs_pcm_stats(uint64_t *produced, uint64_t *dropped, uint32_t *high_water);
 uint32_t dcs_pcm_rate(void);
 void     dcs_pcm_reset(void);
+void     dcs_pcm_set_full_hook(void (*fn)(void *arg), void *arg);
 void     dcs_sport_feed(int port, uint32_t word);
 
 /* --- the SDRC ASIC and the DCS2 bank/RAM mapping: the board's memory system (dcs.c) -------
