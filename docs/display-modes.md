@@ -48,20 +48,29 @@ Each image changes one option from the defaults: texture filter smooth, texture 
 
 - **Texture upscale** (off, 2x, 4x): each texture is upscaled once, when it enters the texture cache, by an edge-directed pixel-art upscaler. It is this project's own code, modelled on xBR level 2's corner rules, with a colour-aware bilinear base so gradients stay smooth. Keyed and transparent texels never mix with the rest. Both enhanced renderers use the same function.
 
-| Backdrop upscale on | Everything on |
+| Backdrop upscale sharp | Backdrop upscale smooth |
 |---|---|
-| ![BACKDROP UPSCALE on](images/display-modes/14_native_backdrop_on.jpg) | ![smooth, texture upscale 4x, backdrop upscale on](images/display-modes/15_native_everything.jpg) |
+| ![BACKDROP UPSCALE sharp](images/display-modes/14_native_backdrop_on.jpg) | ![BACKDROP UPSCALE smooth](images/display-modes/16_native_backdrop_smooth.jpg) |
 
-- **Backdrop upscale** (off, on): the level's backdrop is not textured at all. The game writes it into the frame buffer as about 205,000 raw pixels a frame, at the card's 400 by 256, so the texture options cannot reach it. The GPU renderer upscales that layer in a shader with the same kind of edge-directed filter. It is GPU only.
-- **Everything on:** texture filter smooth, texture upscale 4x and backdrop upscale on.
+- **Backdrop upscale** (off, sharp, smooth): the level's backdrop is not textured at all. The game writes it into the frame buffer as about 205,000 raw pixels a frame, at the card's 400 by 256, so the texture options cannot reach it. The GPU renderer upscales that layer in a shader with the same kind of edge-directed filter. It is GPU only.
+  - *Sharp* is that filter alone. The backdrop art is itself 16-bit: about a quarter of neighbouring pixels sit one colour step apart, and *sharp* enlarges that rounding faithfully, so the stone reads as grain.
+  - *Smooth* first evens out those one-step differences by the dither filter's rule (only steps within its threshold, so real edges stay), then takes only stronger steps as edges. In this frame that cuts the corners drawn as edges from 9,270 to 3,261 and keeps 95% of the strong ones.
+
+![Everything on: texture filter smooth, texture upscale 4x, backdrop upscale smooth](images/display-modes/15_native_everything.jpg)
+
+- **Everything on:** texture filter smooth, texture upscale 4x and backdrop upscale smooth (the less grainy of the two backdrop settings).
 
 ### 1:1 crops
 
-| | Off (defaults) | Texture upscale 4x | Backdrop upscale on | Everything on |
+| | Off (defaults) | Texture upscale 4x | Backdrop upscale sharp | Everything on |
 |---|---|---|---|---|
 | Model | ![](images/display-modes/crop_off_model.png) | ![](images/display-modes/crop_tex4_model.png) | ![](images/display-modes/crop_bd_model.png) | ![](images/display-modes/crop_both_model.png) |
 | Backdrop | ![](images/display-modes/crop_off_backdrop.png) | ![](images/display-modes/crop_tex4_backdrop.png) | ![](images/display-modes/crop_bd_backdrop.png) | ![](images/display-modes/crop_both_backdrop.png) |
 | HUD | ![](images/display-modes/crop_off_hud.png) | ![](images/display-modes/crop_tex4_hud.png) | ![](images/display-modes/crop_bd_hud.png) | ![](images/display-modes/crop_both_hud.png) |
+
+The backdrop under *smooth*, 1:1, against *sharp* above:
+
+![Backdrop upscale smooth, backdrop crop](images/display-modes/crop_bdsmooth_backdrop.png)
 
 Both upscalers give a slightly painted look, so they are off by default.
 
@@ -70,6 +79,6 @@ Both upscalers give a slightly painted look, so they are off by default.
 Measured over 68 s at GPU NATIVE x7 on an Apple M1 Pro:
 - **Paced play:** no option changes the frame times (p99 about 21 ms with each).
 - **Texture upscale 4x:** 56 textures upscaled, 424 ms in all. The largest single texture took about 70 ms on the render thread, the first time it was used, so a level's start can hitch once.
-- **Backdrop upscale:** about 3 ms a frame on the render thread at x7, and about 0.2 ms at GPU 4X.
+- **Backdrop upscale:** about 3 ms a frame on the render thread at x7, and about 0.2 ms at GPU 4X. *Smooth* costs about 0.3 ms a frame more than *sharp* at x7 (an unpaced run took 35 s against 34 s), with the same paced frame times.
 
 For every renderer's own frame and wall times, see [the GPU renderer's measured costs](analysis/gpu-renderer.md).

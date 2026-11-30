@@ -117,7 +117,7 @@ largest 4:3 rectangle that fits, centred on black; how it is drawn is set in the
 The options menu pauses the game. It holds free play, auto-fire and its rate, the crosshair,
 pad aim speed, cheats (max health, infinite ammo, auto-reload), the dither filter, scaling
 (sharp, smooth, CRT), the enhanced renderers' texture filter (smooth or authentic), texture
-upscale (off, 2x, 4x) and backdrop upscale (off, on), the renderer (accurate; 2x or 4x on the
+upscale (off, 2x, 4x) and backdrop upscale (off, sharp, smooth), the renderer (accurate; 2x or 4x on the
 CPU; 2x, 4x or the window's own resolution on the GPU), full screen and quit
 ([what each looks like](docs/display-modes.md)). `--scale N`, `--fullscreen` and `--unpaced` adjust the window. `make sdl`
 downloads one pinned SDL2 release from libsdl.org and checks its SHA-256; without `WINDOW=1` the
