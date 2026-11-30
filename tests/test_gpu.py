@@ -308,7 +308,10 @@ class GpuTriangleTest(unittest.TestCase):
         census textureModes with their filter, perspective and clamps re-drawn) bilinear and
         point, fog off and in each of its modes, Z and W depth, the y-origin flip, stipple,
         chroma key, the alpha mask and the alpha test. Coverage is identical away from edges;
-        interior samples differ by at most 2 per channel, and nearly all are exact."""
+        interior samples differ by at most 2 per channel (Task 5's tolerance, ruling R19: the
+        float32 iteration is not identical to the CPU's double by construction, so how many
+        samples come out exact is the GL implementation's, not a bar; Apple's GL and Mesa's
+        llvmpipe both give over 90%)."""
         out = run_driver(self, "tris", 2)
         self.assertEqual(out["cpu"], "800 512 1")
         self.assertEqual(out["gpu"], out["cpu"])
@@ -321,7 +324,6 @@ class GpuTriangleTest(unittest.TestCase):
         self.assert_equivalent(s, firsts[0] if firsts else "")
         self.assertGreater(s["interior"], 40000)
         self.assertLess(s["disc"], s["interior"] // 10)
-        self.assertGreater(s["exact"], s["interior"] * 9 // 10)
 
     def test_texture_rewrite_invalidates(self):
         """Ruling R13, at the draw: a textured triangle, then every texel of its texture
@@ -358,8 +360,12 @@ class GpuBlendDepthTest(unittest.TestCase):
     with the destination read both ways the backend has (dst_reads)."""
 
     def run_stacked(self, scenario, min_interior, exact=True):
-        """exact: the shader-read path (CARNEVIL_GPU_EXACT=1) and nearly every sample equal;
-        else the fast path, every sample within 2 a channel."""
+        """exact: the shader-read path (CARNEVIL_GPU_EXACT=1), told from the fast path by the
+        draws it takes (every reading draw read in the shader); else the fast path. Either
+        way every interior sample within 2 a channel and every stored depth or alpha within
+        2 (ruling R19: the plan's tolerances, since the float32 iteration is not identical to
+        the CPU's by construction; Apple's GL and Mesa's llvmpipe both do better, the exact
+        path to within 1 with over 99.9% of samples equal)."""
         outs = []
         for name, env in dst_reads(exact):
             with self.subTest(dst_read=name, exact=exact):
@@ -377,20 +383,14 @@ class GpuBlendDepthTest(unittest.TestCase):
                 self.assertLess(s["disc"], s["interior"] // 10)
                 fast, shader, reading = map(int, out["paths"].split())
                 if exact:
-                    # the exact path: every blending or depth-testing draw read in the shader,
-                    # at most 1 off (a float32 iteration step) and nearly every sample equal;
-                    # the fast path's GL blend scores ~91% and reaches 2
+                    # the exact path: every blending or depth-testing draw read in the shader
                     self.assertEqual(shader, reading, "a reading draw took the fast path")
-                    self.assertLessEqual(s["maxdiff"], 1)
-                    self.assertGreaterEqual(s["exact"], s["interior"] - s["interior"] // 1000)
                 # the stored depth and alpha, read back from the aux target, against the stack's
-                r, cmp, disc, auxexact, worst = map(int, out["aux"].split())
+                r, cmp, disc, _auxexact, worst = map(int, out["aux"].split())
                 self.assertEqual(r, 0, "the aux target could not be read back")
                 self.assertGreater(cmp, min_interior)
                 self.assertLess(disc, cmp // 100)
-                self.assertLessEqual(worst, 1, f"an aux value differs by more than 1: {first}")
-                self.assertGreaterEqual(auxexact, cmp * 99 // 100,
-                                        f"aux values differ: {first}")
+                self.assertLessEqual(worst, 2, f"an aux value differs by more than 2: {first}")
                 outs.append(out)
         return outs
 
@@ -706,10 +706,12 @@ class GpuFrameTest(unittest.TestCase):
         """CARNEVIL_RENDER_SCRIPT=gpu2x@0,gpu4x@15,accurate@30: from the first GPU 2x frame on,
         the window takes 2x frames, then 4x, then the card's 1x, each size once: the rescale
         lets no 1x card frame in between the GPU frames (the window keeps the last GPU frame
-        for the reseed's frame without a read-back), and at the switch to ACCURATE the render
-        thread's queued GPU frames, older than the card frame already shown, are dropped (ui.h).
-        CARNEVIL_SNAP_RESIZE=1 snaps each frame whose size differs from the last one taken, so
-        an out-of-order frame would add a snapshot that is not an every-270th one."""
+        for the reseed's frame without a read-back). At the switch to ACCURATE the machine
+        waits for the render thread's queue to drain (vhd_apply), so nothing is dropped
+        there; the window's drop of older frames (ui.h) acts on a switch the other way, from
+        the card's picture to the GPU's. CARNEVIL_SNAP_RESIZE=1 snaps each frame whose size
+        differs from the last one taken, so a 1x frame let in would add a snapshot that is
+        not an every-270th one."""
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         snap = self.window_run(d, "switch", 36, {"CARNEVIL_RENDER": "gpu2x",

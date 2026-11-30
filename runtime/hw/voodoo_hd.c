@@ -74,6 +74,9 @@ void vhd_gpu_shows(int on)
     atomic_store_explicit(&gpu_showing, on != 0, memory_order_relaxed);
 }
 
+/* The request is a release store, read with acquire (vhd_apply, voodoo_hd_requested), so what
+ * the asking thread did before it (the window's gpu_open, for one) is visible to the machine
+ * thread that takes it. */
 void voodoo_render_request(int gpu, int s)
 {
     int want;
@@ -81,7 +84,7 @@ void voodoo_render_request(int gpu, int s)
         want = s >= 1 && s <= 8 ? (s | GPU_BIT) : 0;
     else
         want = s == 2 || s == 4 ? s : 0;
-    atomic_store_explicit(&requested, want, memory_order_relaxed);
+    atomic_store_explicit(&requested, want, memory_order_release);
 }
 
 void voodoo_hd_request(int s)
@@ -91,7 +94,7 @@ void voodoo_hd_request(int s)
 
 int voodoo_hd_requested(void)
 {
-    int want = atomic_load_explicit(&requested, memory_order_relaxed);
+    int want = atomic_load_explicit(&requested, memory_order_acquire);
     return want & GPU_BIT ? 0 : want;
 }
 
@@ -340,7 +343,7 @@ void vhd_replay(const struct vdraw_batch *b)
  * shows the card's picture again. */
 void vhd_apply(void)
 {
-    int want = atomic_load_explicit(&requested, memory_order_relaxed);
+    int want = atomic_load_explicit(&requested, memory_order_acquire);
     struct vdraw_event e;
     struct vdraw_reseed *rs = &e.u.reseed;
     uint16_t *fb = NULL;

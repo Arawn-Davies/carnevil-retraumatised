@@ -35,13 +35,15 @@ jobs:
         with:
           python-version: "3.12"
       # Linux only: Xvfb and Mesa's DRI drivers (llvmpipe) for the GL tests, glxinfo to log
-      # the renderer, and the X11 headers SDL2's own configure needs to build its X11 driver
+      # the renderer, and the headers SDL2's own configure needs to build its X11 driver with
+      # OpenGL/GLX (X11 and Xext; GL/gl.h and GL/glx.h from libgl-dev: without them SDL builds
+      # and every GL test skips with "SDL not configured with OpenGL/GLX support")
       - name: GL for the GPU tests (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            xvfb xauth mesa-utils libgl1-mesa-dri libx11-dev libxext-dev
+            xvfb xauth mesa-utils libgl1-mesa-dri libgl-dev libx11-dev libxext-dev
           xvfb-run -a -s "-screen 0 1280x1024x24" glxinfo -B
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
