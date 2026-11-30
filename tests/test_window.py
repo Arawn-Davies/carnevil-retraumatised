@@ -35,13 +35,15 @@ FUNCTIONS = os.path.join(REPO, "config", "game.functions.toml")
 # a persistent cache for the (slow) SDL2 build, the recompile and the WINDOW=1 program
 WIN_CACHE = os.environ.get("CARNEVIL_WINDOW_BUILD") or \
     os.path.join(tempfile.gettempdir(), "carnevil-window")
-DUMMY = dict(os.environ, SDL_VIDEODRIVER="dummy")  # no real window opens
+# no real window opens; the enhanced renderers' texture filter pinned to the card's own sampling
+# (CARNEVIL_TEXTURE_FILTER=authentic), so the renderer comparisons built on these run on it
+DUMMY = dict(os.environ, SDL_VIDEODRIVER="dummy", CARNEVIL_TEXTURE_FILTER="authentic")
 BOGUS_DRIVER = "carnevil_no_such_driver"           # an SDL driver that cannot start
 # the platform's own video driver (the GPU backend needs a real GL context, which the dummy
 # driver cannot make), with the window hidden (CARNEVIL_WINDOW_HIDDEN=1: never shown, no Dock
 # icon), so no test run shows anything on the user's screen
 HIDDEN = dict({k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"},
-              CARNEVIL_WINDOW_HIDDEN="1")
+              CARNEVIL_WINDOW_HIDDEN="1", CARNEVIL_TEXTURE_FILTER="authentic")
 SHOWN = "CARNEVIL_WINDOW_HIDDEN: the window was shown"  # window.c's line if hidden ever broke
 FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accurate picture$",
                       re.M)

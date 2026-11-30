@@ -20,6 +20,11 @@ The checks:
   test, the depth and alpha writes (the aux target read back), clipping and the write masks as
   stacks of triangles against the CPU renderer's, and the LFB writes pixel for pixel, with the
   destination read both ways the backend has (texture barrier, copy).
+- GpuTextureFilterTest (the same driver, tris and its sprites scenario, under
+  CARNEVIL_TEXTURE_FILTER=smooth and authentic): the smooth texture filter's key-aware bilinear
+  on point-sampled textures, GPU against CPU, chroma-keyed, alpha-tested and blended edges.
+  Every other test here runs the authentic filter (gpu_driver's default; GL_ENV pins it for the
+  program's runs). TextureFilterTraceTest (game data): smooth leaves the trace a headless run's.
 - GpuLfbMovieTest (game data): the attract movie's raw LFB frame at 30 s, GPU 2x against CPU
   2x, byte for byte above the coin line.
 - GpuCompareToolTest (no game data): tools/gpu_compare.py's scores and exit status on
@@ -55,8 +60,11 @@ FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accur
 # the GL tests' environment: the platform's own video driver, never the dummy one
 # and the program's window made hidden (CARNEVIL_WINDOW_HIDDEN=1, window.c), so no test run
 # shows a window on the user's screen
+# (CARNEVIL_TEXTURE_FILTER=authentic: the equivalence tests compare the renderers on the card's
+# own sampling; GpuTextureFilterTest sets smooth where it means to)
 GL_ENV = dict({k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"},
-              CARNEVIL_WINDOW_HIDDEN="1")
+              CARNEVIL_WINDOW_HIDDEN="1", CARNEVIL_TEXTURE_FILTER="authentic")
+SMOOTH = {"CARNEVIL_TEXTURE_FILTER": "smooth"}
 SHOWN = "CARNEVIL_WINDOW_HIDDEN: the window was shown"  # window.c's line if hidden ever broke
 _GL_NAMED = []  # the GL implementation has been written to stderr this run (run_driver)
 
@@ -684,6 +692,127 @@ class GpuLiveTraceTest(unittest.TestCase):
             trace_headless = f.read()
         with open(g + "/t", "rb") as f:
             self.assertEqual(f.read(), trace_headless)
+
+
+class GpuTextureFilterTest(unittest.TestCase):
+    """The smooth texture filter (CARNEVIL_TEXTURE_FILTER=smooth, voodoo_texfilter): where the
+    card point-samples, both ENHANCED renderers take the four bilinear taps, run each through
+    the combine, the chroma key, the alpha mask and the alpha test, leave out the ones those
+    discard, draw the sample where the kept taps weigh at least half and give it their mean
+    colour (premultiplied by alpha under a source-alpha blend). The GPU against the CPU, the
+    oracle, at Task 5's tolerances (GpuTriangleTest, GpuBlendDepthTest), on gpu_driver's tris
+    and its sprites scenario (chroma-keyed, alpha-tested and alpha-blended point-sampled
+    sprites, magnified and turned, as the HUD draws them)."""
+
+    assert_equivalent = GpuTriangleTest.assert_equivalent
+    assert_equivalent_quad_lod = GpuTriangleTest.assert_equivalent_quad_lod
+
+    def test_smooth_tris_match_cpu(self):
+        """tris under smooth: its point-sampled triangles (random chroma keys, alpha masks and
+        alpha tests among them) taken as taps by both renderers, the bilinear ones as before;
+        coverage identical away from edges and discontinuities (the 0.5 coverage threshold is
+        one), interior samples within 2."""
+        out = run_driver(self, "tris", 2, SMOOTH)
+        self.assertEqual(out["cpu"], "800 512 1")
+        self.assertEqual(out["gpu"], out["cpu"])
+        self.assertGreater(int(out["features"].split()[1]), 0, "no point-sampled triangle")
+        s = tri_stats(out["all"])
+        firsts = [ln.split(" ", 2) for ln in out["stdout"].splitlines() if ln.startswith("first ")]
+        if out["quadlod"].split()[0] == "1":
+            self.assert_equivalent_quad_lod(out, firsts)
+        else:
+            self.assert_equivalent(s, " ".join(firsts[0][1:]) if firsts else "")
+        self.assertGreater(s["interior"], 40000)
+        self.assertLess(s["disc"], s["interior"] // 10)
+
+    def run_sprites(self, scale, env):
+        """sprites at scale under env, both draw paths (the exact shader read and the default
+        fast path): the GPU within the tolerances of the CPU, every kind present, and no drawn
+        sample of a keyed or alpha-tested sprite any colour but the sprite's own (`fringe`:
+        neither renderer lets a discarded tap's colour into the edge). The CPU-against-
+        authentic `reshaped` count, which the caller checks."""
+        outs = []
+        for exact in (True, False):
+            with self.subTest(scale=scale, exact=exact, **env):
+                out = run_driver(self, "sprites", scale,
+                                 dict(env, **({"CARNEVIL_GPU_EXACT": "1"} if exact else {})))
+                self.assertEqual(out["cpu"], f"{400 * scale} {256 * scale} 1")
+                self.assertEqual(out["gpu"], out["cpu"])
+                s = tri_stats(out["all"])
+                firsts = [ln for ln in out["stdout"].splitlines() if ln.startswith("first ")]
+                first = firsts[0] if firsts else ""
+                self.assertEqual(s["replica"], 0, "the driver's stack replica disagrees")
+                self.assertEqual(s["covbad"], 0, f"coverage differs: {first}")
+                self.assertEqual(s["bad"], 0, f"an interior sample differs by more than 2: {first}")
+                self.assertLessEqual(s["maxdiff"], 2)
+                self.assertGreater(s["interior"], 15000 * scale * scale)
+                self.assertLess(s["disc"], s["interior"] // 10)
+                self.assertEqual(out["spritecover"], "16 16 16 16")
+                self.assertEqual(out["fringe"], "0 0", "a keyed or tested tap's colour leaked")
+                outs.append(out)
+        return outs
+
+    def test_smooth_sprite_edges_match_cpu(self):
+        """sprites under smooth at 2x and 4x: the chroma-keyed edge (kinds 0 and 3), the
+        alpha-tested one (1) and the blended one (2) the same on the GPU as on the CPU; the keyed
+        and tested edges moved off the texel staircase (`reshaped`, samples whose coverage
+        differs from the authentic filter's, over 100 a scale step) with no fringe."""
+        for scale in (2, 4):
+            for out in self.run_sprites(scale, SMOOTH):
+                self.assertGreater(int(out["reshaped"]), 100 * scale)
+
+    def test_authentic_sprites_unchanged(self):
+        """sprites under the authentic filter (the default of gpu_driver, as of every other
+        equivalence test): the GPU matches the CPU as for any point-sampled draw, and nothing is
+        reshaped."""
+        for out in self.run_sprites(2, {"CARNEVIL_TEXTURE_FILTER": "authentic"}):
+            self.assertEqual(out["reshaped"], "0")
+
+
+class TextureFilterTraceTest(unittest.TestCase):
+    @requires_file("carnevil.raw")
+    def test_smooth_same_trace(self):
+        """CARNEVIL_TEXTURE_FILTER=smooth is display only: 20 s --window --unpaced runs with it
+        on, the CPU ENHANCED renderer at 4x (CARNEVIL_RENDER=4x, the dummy video driver) and
+        the GPU backend at 4x (gpu4x, the platform's own driver, hidden), write the same trace
+        bytes as a 20 s headless run (CARNEVIL_GUN_NOCALIB=1, as the other trace tests). The
+        filter lives in the renderers' own copies of each draw (voodoo_hd.c, gpu.c), never in
+        the card's registers. The attract mode draws no point-sampled texture (none in its
+        first 180 s: those are the HUD's, in play), so this guards the plumbing, the option
+        read and the renderers' state; the sampling itself is GpuTextureFilterTest's.
+        The GPU run skips with "no GL context" when the backend cannot start."""
+        exe = window_program()
+        raw = work_path("carnevil.raw")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        base = ["--disk", raw, "--seconds", "20", "--quiet"]
+        h = os.path.join(d, "h")
+        os.makedirs(h)
+        r1 = subprocess.run([exe, *base, "--overlay", h + "/ov", "--nvram", h + "/nv",
+                             "--trace", h + "/t"], capture_output=True, text=True, timeout=1200)
+        self.assertEqual(r1.returncode, 0, r1.stderr[-2000:])
+        with open(h + "/t", "rb") as f:
+            trace_headless = f.read()
+        for mode, env in (("4x", DUMMY), ("gpu4x", GL_ENV)):
+            with self.subTest(mode=mode):
+                w = os.path.join(d, mode)
+                os.makedirs(w)
+                try:
+                    r2 = subprocess.run([exe, *base, "--window", "--unpaced", "--overlay",
+                                         w + "/ov", "--nvram", w + "/nv", "--trace", w + "/t"],
+                                        capture_output=True, text=True, timeout=1200,
+                                        env=dict(env, CARNEVIL_GUN_NOCALIB="1",
+                                                 CARNEVIL_RENDER=mode, **SMOOTH))
+                except subprocess.TimeoutExpired:
+                    if mode != "gpu4x":
+                        raise
+                    no_gl(self, f"no GL context: the windowed {mode} run did not finish")
+                self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
+                self.assertNotIn(SHOWN, r2.stderr)
+                if "GPU renderer unavailable" in r2.stderr:
+                    no_gl(self, "no GL context: " + r2.stderr.strip().splitlines()[-1])
+                with open(w + "/t", "rb") as f:
+                    self.assertEqual(f.read(), trace_headless)
 
 
 COMPARE = os.path.join(REPO, "tools", "gpu_compare.py")
