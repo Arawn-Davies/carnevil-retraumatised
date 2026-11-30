@@ -19,10 +19,22 @@
  *   swap  seed's frame, then a new clut latched (VD_CLUT), the buffers swapped (VD_SWAP) and
  *         the frame showing buffer 1; prints `front N` too, the pixels where the CPU frame is
  *         not buffer 0 through the new clut
+ *   restage  (SCALE 4, the open's) a reseed at 4x with a row pitch of 256 and 128 rows a
+ *         buffer, then the usual layout at 2x (512, 256 rows): the same 1024 x 512 targets,
+ *         four times the 1x LFB staging;
+ *         then raw LFB writes past the first layout's staging, compared as fill and seed are,
+ *         and `staging P R LP LR`: the pitch and rows the staging was made for, and the
+ *         layout's (gpu_lfb_staging), which must agree
  *   cpuswitch  the CPU renderer at 2x asked for (voodoo_render_request(0, 2)); the GPU turned
  *         on and then off by a CPU reseed; then a fill and a frame at a row pitch whose
  *         targets cannot be made. The backend is off, so it must do nothing: prints only
  *         `requested S`, the renderer then asked for (2: still the CPU's)
+ *   forcefail  gpu_open under CARNEVIL_GPU_FORCE_FAIL, as the window opens it. With =1 the open
+ *         fails before any GL call (so this needs no GL context) and its reason is said in the
+ *         fallback line (gpu_say_unavailable, as window.c's gpu_ready says it): prints `open -1`.
+ *         With =late the open succeeds and the render thread gives up at its first batch
+ *         (gpu.c's fail: the line, the accurate picture asked for, the next batch ignored):
+ *         prints `open 0`, `failed F` and `requested S` (the CPU 2x asked for before: 0 after)
  *   texdecodeF  the texture cache (texcache.c, through the gpu_texture_probe hook): a 256 x 256
  *         texture of format F with its nine mip levels, uploaded through the TMU's own texture
  *         writes (tmu_tex_write), even rows before the GPU reseed (seeded from its copy of the
@@ -37,6 +49,10 @@
  *   texage  texrewrite, with the cache's generation moved on 3 * 2^31 writes (gpu_texture_age)
  *         between frame 1's get and frame 2's batch: the same output (a wrapped generation must
  *         not hide the rewrite)
+ *   texpalette, texncc  a format 5 (palette) or format 1 (NCC table 0) texture, its tables
+ *         random, cached for frame 1; frame 2 changes the table it reads (the palette; NCC
+ *         table 0) with no texture write, the base the same; frame 3 changes only the tables it
+ *         does not read. Prints `phaseK B NEW OLD` as texrewrite
  *   texlru  600 one-texel textures at distinct bases asked for in turn (`filled B E`, builds
  *         and entries held), then the first again (`first B E`), then the last (`last B E`)
  *   texlevels  one texture under several tLOD words (LEVEL_TLODS): per word `levels TLOD R LO
@@ -99,6 +115,8 @@ static uint32_t shown;           /* the buffer the frames show (frame) */
 static const char *scenario;
 static int scale;
 static uint32_t rowpix = ROWPIX; /* the row pitch the fills and frames name */
+static uint32_t seed_rowpix = ROWPIX, seed_bufpix = BUFPIX; /* the layout reseed names */
+static uint32_t staging[4];      /* restage: gpu_lfb_staging after the replay */
 static uint32_t *cpu_px, *gpu_px;
 static int cpu_w, cpu_h, cpu_n, gpu_w, gpu_h, gpu_n = -1;
 
@@ -143,17 +161,43 @@ static void reseed(int gpu)
     e.u.reseed.scale = scale;
     e.u.reseed.gpu = gpu;
     e.u.reseed.fb = fb;
-    e.u.reseed.aux_lo = 2 * BUFPIX;
-    e.u.reseed.aux_hi = 3 * BUFPIX;
+    e.u.reseed.aux_lo = 2 * seed_bufpix;
+    e.u.reseed.aux_hi = 3 * seed_bufpix;
     e.u.reseed.tex = tex;
     e.u.reseed.tex_known = known;
     memcpy(e.u.reseed.clut, clut, sizeof clut);
     e.u.reseed.rgb_base[0] = 0;
-    e.u.reseed.rgb_base[1] = BUFPIX;
+    e.u.reseed.rgb_base[1] = seed_bufpix;
     e.u.reseed.rgb_base[2] = VFB_NO_BUFFER;
-    e.u.reseed.bufpixels = BUFPIX;
-    e.u.reseed.rowpixels = ROWPIX;
+    e.u.reseed.bufpixels = seed_bufpix;
+    e.u.reseed.rowpixels = seed_rowpix;
     emit(&e);
+}
+
+static void lfb_raw(uint32_t p, int depth, uint32_t v);
+
+/* restage's reseeds (the backend opened at 4x, so its trial targets are 2048 x 1024): 4x at a
+ * row pitch of 256 and 128 rows a buffer, 1024 x 512 targets, then 2x at 512, 256 rows: the
+ * same 1024 x 512 targets from four times the 1x LFB staging (final review, T6 minor 2: the
+ * staging was kept with the targets) */
+static void reseed_restage(int gpu)
+{
+    int s = scale;
+    scale = 4, seed_rowpix = 256, seed_bufpix = 32768;
+    reseed(gpu);
+    scale = 2, seed_rowpix = ROWPIX, seed_bufpix = BUFPIX;
+    reseed(gpu);
+    scale = s;
+}
+
+/* restage's raw LFB writes, every one past the small layout's staging: colour in buffer 0
+ * (the last visible pixel, and one inside), its last pixel in buffer 1, a depth in the aux */
+static void restage_writes(void)
+{
+    lfb_raw(255u * ROWPIX + 399u, 0, 0x40C020);
+    lfb_raw(200u * ROWPIX + 10u, 0, 0xE01080);
+    lfb_raw(2u * BUFPIX - 1u, 0, 0x102030);
+    lfb_raw(2u * BUFPIX + 255u * ROWPIX + 300u, 1, 0x4321);
 }
 
 static void fill(int32_t l, int32_t r, int32_t t, int32_t b, uint32_t fbz, uint32_t yorigin,
@@ -209,12 +253,17 @@ static void scene_lfb(void);
 /* The scenario's frame (number 1), for the CPU renderer (gpu 0) or the GPU backend. */
 static void scene(int gpu)
 {
-    reseed(gpu);
+    if (strcmp(scenario, "restage") == 0)
+        reseed_restage(gpu);
+    else
+        reseed(gpu);
     shown = 0;
     if (strcmp(scenario, "fill") == 0) {
         fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x600u, 0, 0x336699);
     } else if (strcmp(scenario, "lfb") == 0) {
         scene_lfb();
+    } else if (strcmp(scenario, "restage") == 0) {
+        restage_writes();
     } else {
         fill(10, 50, 20, 60, 0x200u, 0, 0xC08040);
         fill(100, 180, 5, 40, 0x20200u, 255, 0x20E0A0); /* rows 216..250 */
@@ -1422,6 +1471,7 @@ static void *render_thread(void *arg)
     frame(2);
     replay_all(gpu_replay);
     gpu_n = gpu_frame(gpu_px, CAP, &gpu_w, &gpu_h);
+    gpu_lfb_staging(staging);
     return NULL;
 }
 
@@ -1526,6 +1576,32 @@ static int rewrite_scenario(void)
     return strcmp(scenario, "texrewrite") == 0 || strcmp(scenario, "texage") == 0;
 }
 
+/* texpalette, texncc: a table the texture's format reads changed at the same base, then one it
+ * does not read */
+static int table_scenario(void)
+{
+    return strcmp(scenario, "texpalette") == 0 || strcmp(scenario, "texncc") == 0;
+}
+
+#define REG_NCC 0xC9u /* nccTable0[0] (0xC9 to 0xD4); nccTable1 is 0xD5 to 0xE0 */
+
+/* NCC table registers [lo, hi) given random values through the card's own register writes, an
+ * I/Q entry's top bit clear (stored, not taken as a palette write) */
+static void write_ncc(uint32_t lo, uint32_t hi)
+{
+    for (uint32_t r = lo; r < hi; r++)
+        tmu_reg_write(REG_NCC + r, rnd() & 0x7FFFFFFFu);
+}
+
+/* all 256 palette entries given random values: a write to an I/Q register of NCC table 0 with
+ * its top bit set, the entry's index from bits 24 to 30 and the register's parity */
+static void write_palette(void)
+{
+    for (uint32_t i = 0; i < 256; i++)
+        tmu_reg_write(REG_NCC + 4u + (i & 1u),
+                      0x80000000u | (i >> 1) << 24 | (rnd() & 0xFFFFFFu));
+}
+
 static void replay_one(void)
 {
     struct vdraw_batch *b = vdraw_queue_pop();
@@ -1550,7 +1626,7 @@ static void *tex_thread(void *arg)
     int w, h;
     unsigned long st[2] = {0, 0};
     (void)arg;
-    if (rewrite_scenario()) {
+    if (rewrite_scenario() || table_scenario()) {
         for (int k = 0; k < 3; k++) {
             if (k == 1 && strcmp(scenario, "texage") == 0)
                 gpu_texture_age(3ull << 31);
@@ -1618,6 +1694,37 @@ static int tex_main(void)
         frame(3);
         tmu_snapshot(&snaps[2]);
         level0_samples(want[2]);
+    } else if (table_scenario()) {
+        /* a format 5 (palette) or 1 (NCC table 0) texture written once; frame 2 changes the
+         * table it reads, at the same base with no texture write; frame 3 the tables it does
+         * not read (the NCC tables for the palette; NCC table 1 and the palette for NCC 0) */
+        int pal = strcmp(scenario, "texpalette") == 0;
+        tex_format = pal ? 5 : 1;
+        tex_regs(0, 8);
+        lcg = 11;
+        write_ncc(0, 24);
+        write_palette();
+        upload(-1);
+        reseed_tex();
+        frame(1);
+        tmu_snapshot(&snaps[0]);
+        level0_samples(want[0]);
+        if (pal)
+            write_palette();
+        else
+            write_ncc(0, 12);
+        frame(2);
+        tmu_snapshot(&snaps[1]);
+        level0_samples(want[1]);
+        if (pal) {
+            write_ncc(0, 24);
+        } else {
+            write_ncc(12, 24);
+            write_palette();
+        }
+        frame(3);
+        tmu_snapshot(&snaps[2]);
+        level0_samples(want[2]);
     } else if (strcmp(scenario, "texlevels") == 0) {
         tex_format = 10;
         tex_regs(0, 8);
@@ -1642,6 +1749,8 @@ static int tex_main(void)
         tex_format = atoi(scenario + strlen("texdecode"));
         tex_regs(0, 8);
         lcg = 7;
+        write_ncc(0, 24); /* the tables formats 1, 9 (NCC) and 5, 6, 7, 14, 15 (palette) read */
+        write_palette();
         upload(0);
         reseed_tex();
         upload(1);
@@ -1657,7 +1766,7 @@ static int tex_main(void)
         return 2;
     pthread_join(th, NULL);
     gpu_close();
-    if (rewrite_scenario()) {
+    if (rewrite_scenario() || table_scenario()) {
         for (int k = 0; k < 3; k++)
             printf("phase%d %lu %zu %zu\n", k + 1, phase_stats[k][0],
                    diff_texels(phase_px[k], want[k], LEVEL_TEXELS),
@@ -1682,6 +1791,38 @@ static int tex_main(void)
     return 0;
 }
 
+/* --- the open-time and late fallbacks ------------------------------------------------------- */
+
+static void *late_thread(void *arg)
+{
+    (void)arg;
+    reseed(1);
+    frame(1);
+    frame(2);
+    replay_all(gpu_replay);
+    return NULL;
+}
+
+static int forcefail_main(void)
+{
+    char err[512];
+    pthread_t th;
+    if (gpu_open(scale, err, sizeof err) != 0) {
+        gpu_say_unavailable(err); /* as window.c's gpu_ready says it */
+        printf("open -1\n");
+        return 0;
+    }
+    printf("open 0\n");
+    voodoo_render_request(0, 2); /* the CPU 2x asked for: the give-up must ask for accurate */
+    if (pthread_create(&th, NULL, late_thread, NULL) != 0)
+        return 2;
+    pthread_join(th, NULL);
+    printf("failed %d\n", gpu_failed());
+    printf("requested %d\n", voodoo_hd_requested());
+    gpu_close();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     char err[512];
@@ -1692,13 +1833,17 @@ int main(int argc, char **argv)
                       strcmp(argv[1], "cpuswitch") != 0 && strncmp(argv[1], "tex", 3) != 0 &&
                       strcmp(argv[1], "tris") != 0 && strcmp(argv[1], "blend") != 0 &&
                       strcmp(argv[1], "depth") != 0 && strcmp(argv[1], "lfb") != 0 &&
-                      strcmp(argv[1], "census") != 0)) {
-        fprintf(stderr, "usage: gpu_driver fill|seed|swap|lfb|cpuswitch|tris|texdraw|blend|depth|"
-                        "texdecodeF|texrewrite|texage|texlru|texlevels SCALE\n");
+                      strcmp(argv[1], "census") != 0 && strcmp(argv[1], "forcefail") != 0 &&
+                      strcmp(argv[1], "restage") != 0)) {
+        fprintf(stderr, "usage: gpu_driver fill|seed|swap|lfb|restage|cpuswitch|forcefail|tris|"
+                        "texdraw|blend|depth|texdecodeF|texrewrite|texage|texpalette|texncc|"
+                        "texlru|texlevels SCALE\n");
         return 2;
     }
     scenario = argv[1];
     scale = atoi(argv[2]);
+    if (strcmp(scenario, "forcefail") == 0)
+        return forcefail_main();
     if (strncmp(scenario, "tex", 3) == 0 && !tris_scenario())
         return tex_main();
     for (uint32_t i = 0; i < 33; i++) { /* a curve, so the pens are not the identity */
@@ -1727,7 +1872,8 @@ int main(int argc, char **argv)
         else
             build_texdraw();
     }
-    if (strcmp(scenario, "seed") == 0 || strcmp(scenario, "swap") == 0)
+    if (strcmp(scenario, "seed") == 0 || strcmp(scenario, "swap") == 0 ||
+        strcmp(scenario, "restage") == 0)
         for (uint32_t p = 0; p < VFB_PIXELS; p++)
             fb[p] = (uint16_t)((p * 2654435761u) >> 13);
     cpu_px = calloc(CAP, sizeof *cpu_px);
@@ -1764,6 +1910,9 @@ int main(int argc, char **argv)
     printf("cpu %d %d %d\n", cpu_w, cpu_h, cpu_n);
     printf("gpu %d %d %d\n", gpu_w, gpu_h, gpu_n);
     printf("pen 0x%06X\n", (unsigned)cpu_px[0]);
+    if (strcmp(scenario, "restage") == 0)
+        printf("staging %u %u %u %u\n", (unsigned)staging[0], (unsigned)staging[1],
+               (unsigned)staging[2], (unsigned)staging[3]);
     if (cpu_n < 0 || gpu_n < 0 || cpu_w != gpu_w || cpu_h != gpu_h) {
         printf("mismatch -1\n");
         return 0;

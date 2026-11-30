@@ -12,7 +12,8 @@
  * on black, as an arcade monitor shows it; SDL's own vsync is left off, since pace.c sets the
  * speed. SDL's signal handlers are turned off (SDL_HINT_NO_SIGNAL_HANDLERS): carnevil.c owns
  * the signals, and the window's close button (and macOS Cmd-Q) come through as SDL_QUIT events,
- * not signals. Escape does NOT quit -- it toggles a paused state that releases the mouse grab and
+ * not signals (the close button also as the window's SDL_WINDOWEVENT_CLOSE, the only event it
+ * sends once the GPU backend's GL window exists). Escape does NOT quit -- it toggles a paused state that releases the mouse grab and
  * freezes the simulation (the machine thread waits on ui_paused()).
  *
  * The mouse is an absolute light gun: a move maps the window pixel inside the 4:3 picture to the
@@ -668,7 +669,7 @@ static int gpu_ready(int mode)
         return 0;
     if (gpu_open(mode_scale(mode), err, sizeof err) == 0)
         return 1;
-    fprintf(stderr, "carnevil: GPU renderer unavailable: %s; using the accurate picture\n", err);
+    gpu_say_unavailable(err);
     atomic_store_explicit(&gpu_unavailable, 1, memory_order_relaxed);
     return 0;
 }
@@ -1487,6 +1488,31 @@ static int menu_input(const SDL_Event *e)
     return 0;
 }
 
+/* Validation of the close button (CARNEVIL_CLOSE_TEST=SECONDS, test-only): that many seconds of
+ * wall time into ui_loop, the window's own SDL_WINDOWEVENT_CLOSE is pushed once, as a click on
+ * the close button sends it. (SDL adds SDL_QUIT for it only when the window is the last one, and
+ * the GPU backend's hidden GL window, gl.c, is another; the synthetic event never adds it.) */
+static void close_test_step(void)
+{
+    static int armed = -1;
+    static Uint32 at;
+    const char *s;
+    SDL_Event ev;
+    if (armed < 0) {
+        s = getenv("CARNEVIL_CLOSE_TEST");
+        armed = s != NULL;
+        at = SDL_GetTicks() + (s ? (Uint32)(atof(s) * 1000.0) : 0);
+    }
+    if (!armed || !SDL_TICKS_PASSED(SDL_GetTicks(), at))
+        return;
+    armed = 0;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_WINDOWEVENT;
+    ev.window.event = SDL_WINDOWEVENT_CLOSE;
+    ev.window.windowID = SDL_GetWindowID(w.win);
+    SDL_PushEvent(&ev);
+}
+
 int ui_loop(void)
 {
     int sweep = getenv("CARNEVIL_GUN_SWEEP") ? 1 : 0, sweep_tick = 0;
@@ -1498,6 +1524,7 @@ int ui_loop(void)
             sweep_tick = 0;
             gun_sweep_step();
         }
+        close_test_step();
         kb_tick();
         if (!atomic_load_explicit(&paused, memory_order_relaxed)) {
             pad_tick();  /* fold controller aim/fire into the gun (skipped while paused) */
@@ -1505,7 +1532,12 @@ int ui_loop(void)
         }
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) {
-                quit = 1; /* close button, or Cmd-Q on macOS: the only way the window exits */
+                quit = 1; /* close button, or Cmd-Q on macOS */
+            } else if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE &&
+                       e.window.windowID == SDL_GetWindowID(w.win)) {
+                /* the close button, the same clean end: SDL adds SDL_QUIT for it only when this
+                 * is its last window, and the GPU backend's hidden GL window (gl.c) is another */
+                quit = 1;
             } else if (e.type == SDL_WINDOWEVENT &&
                        e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                 if (!paused)

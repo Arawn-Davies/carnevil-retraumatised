@@ -45,6 +45,17 @@ HIDDEN = dict({k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"},
 SHOWN = "CARNEVIL_WINDOW_HIDDEN: the window was shown"  # window.c's line if hidden ever broke
 FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accurate picture$",
                       re.M)
+# CARNEVIL_REQUIRE_GL=1 (the Linux CI job, whose Xvfb and llvmpipe must give a GL context): a
+# GL test that finds no GL context fails instead of skipping (no_gl), so a runner that lost GL
+# cannot pass by skipping every GL test
+REQUIRE_GL = os.environ.get("CARNEVIL_REQUIRE_GL") == "1"
+
+
+def no_gl(test, reason):
+    """A GL test without a GL context: skip with reason, or fail under CARNEVIL_REQUIRE_GL=1."""
+    if REQUIRE_GL:
+        test.fail("CARNEVIL_REQUIRE_GL=1, but " + reason)
+    test.skipTest(reason)
 
 
 def read_ppm(path):
@@ -424,14 +435,44 @@ class WindowGpuMenuTest(unittest.TestCase):
                                  env=dict(base, CARNEVIL_SNAP_DIR=snap, CARNEVIL_GUN_SWEEP="1",
                                           **env))
         except subprocess.TimeoutExpired:
-            self.skipTest("no GL context: the windowed run did not finish in 900 s")
+            (no_gl if gl else type(self).skipTest)(self,"no GL context: the windowed run did not finish in 900 s")
         self.assertEqual(res.returncode, 0, res.stderr[-2000:])
         self.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
         return res, snap
 
     def skip_without_gl(self, res):
         if FALLBACK.search(res.stderr) and "CARNEVIL_GPU_FORCE_FAIL" not in res.stderr:
-            self.skipTest("no GL context: " + FALLBACK.search(res.stderr).group(0))
+            no_gl(self, "no GL context: " + FALLBACK.search(res.stderr).group(0))
+
+    def test_close_button_quits_with_gpu_open(self):
+        """The window's close button ends the run with the GPU backend open (final review,
+        Important 1): its hidden GL window (gl.c) is a second SDL window, so SDL sends only the
+        game window's SDL_WINDOWEVENT_CLOSE, never SDL_QUIT. CARNEVIL_CLOSE_TEST=3 pushes that
+        event 3 s into a paced CARNEVIL_RENDER=gpu2x run of 60 s on the hidden-window driver;
+        the run ends well before its 60 s with exit 0, the trace closed as by a quit ("window
+        closed") and the NVRAM saved."""
+        exe = window_program()
+        raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        t0 = time.monotonic()
+        try:
+            res = subprocess.run([exe, "--disk", raw, "--sound-rom", rom, "--seconds", "60",
+                                  "--quiet", "--window", "--overlay", d + "/ov", "--nvram",
+                                  d + "/nv", "--trace", d + "/t"], capture_output=True,
+                                 text=True, timeout=300,
+                                 env=dict(HIDDEN, CARNEVIL_RENDER="gpu2x",
+                                          CARNEVIL_CLOSE_TEST="3"))
+        except subprocess.TimeoutExpired:
+            no_gl(self, "no GL context: the windowed run did not finish in 300 s")
+        dt = time.monotonic() - t0
+        self.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
+        self.skip_without_gl(res)
+        self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+        trace = test_boot.Trace(d + "/t")
+        self.assertEqual(trace.end, "window closed", res.stderr[-2000:])
+        self.assertLess(dt, 30.0, f"the run took {dt:.1f} s: the close did not end it")
+        self.assertEqual(os.path.getsize(d + "/nv"), 0x8000)  # the CMOS was saved
 
     def test_pause_keeps_last_frame(self):
         """CARNEVIL_RENDER=gpu2x with CARNEVIL_KB_TEST's Esc pair (pause at ~1.8 s, resume at
@@ -501,7 +542,7 @@ class WindowGpuMenuTest(unittest.TestCase):
                                      "CARNEVIL_GPU_FORCE_FAIL": "late"}, 60)
         lines = FALLBACK.findall(res.stderr)
         if len(lines) == 1 and "CARNEVIL_GPU_FORCE_FAIL=late" not in lines[0]:
-            self.skipTest("no GL context: " + lines[0])
+            no_gl(self, "no GL context: " + lines[0])
         self.assertEqual(len(lines), 1, res.stderr[-2000:])
         self.assertIn("CARNEVIL_GPU_FORCE_FAIL=late", lines[0])
         self.assertEqual(self.menu_renderers(res), ["ACCURATE", "2X", "4X", "ACCURATE"],

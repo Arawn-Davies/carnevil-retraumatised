@@ -29,6 +29,7 @@ Findings about the game's files and binary, written as the work goes. They hold 
 - [Hardware usage](analysis/hardware-usage.md): which hardware the game and the loader touch, measured statically and in MAME.
 - [DCS sound board](analysis/dcs-board.md): the Midway DCS board (ADSP-2115) and its emulation adapted from MAME, each finding marked read, measured, adapted or inferred.
 - [DCS handshake](analysis/dcs-handshake.md): what the game says to the sound board and what it expects back, measured in MAME.
+- [The GPU renderer's measured costs](analysis/gpu-renderer.md): frame time and wall time of every renderer over 75 seconds of attract mode, the machine thread's share with the GPU on, and what it means for the PS4.
 
 ## Working documents
 
