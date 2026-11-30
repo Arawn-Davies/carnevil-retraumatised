@@ -702,6 +702,32 @@ class GpuFrameTest(unittest.TestCase):
 
     @requires_file("carnevil.raw")
     @requires_file("sound102.u95")
+    def test_switches_keep_frames_in_order(self):
+        """CARNEVIL_RENDER_SCRIPT=gpu2x@0,gpu4x@15,accurate@30: from the first GPU 2x frame on,
+        the window takes 2x frames, then 4x, then the card's 1x, each size once: the rescale
+        lets no 1x card frame in between the GPU frames (the window keeps the last GPU frame
+        for the reseed's frame without a read-back), and at the switch to ACCURATE the render
+        thread's queued GPU frames, older than the card frame already shown, are dropped (ui.h).
+        CARNEVIL_SNAP_RESIZE=1 snaps each frame whose size differs from the last one taken, so
+        an out-of-order frame would add a snapshot that is not an every-270th one."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        snap = self.window_run(d, "switch", 36, {"CARNEVIL_RENDER": "gpu2x",
+                                                 "CARNEVIL_RENDER_SCRIPT":
+                                                     "gpu2x@0,gpu4x@15,accurate@30",
+                                                 "CARNEVIL_SNAP_RESIZE": "1"})
+        shots = sorted((int(n[:5]), ppm_pixels(os.path.join(snap, n))[:2])
+                       for n in os.listdir(snap))
+        start = next((i for i, (_, size) in enumerate(shots) if size == (798, 512)), None)
+        self.assertIsNotNone(start, shots)
+        shots = shots[start:]
+        runs = [size for i, (_, size) in enumerate(shots) if i == 0 or size != shots[i - 1][1]]
+        self.assertEqual(runs, [(798, 512), (1596, 1024), (399, 256)], shots)
+        resized = [n for n, _ in shots if n % 270]
+        self.assertLessEqual(len(resized), 3, shots)
+
+    @requires_file("carnevil.raw")
+    @requires_file("sound102.u95")
     def test_attract_frames_match_cpu(self):
         """60 s of attract at 2x, GPU backend (default fast path) against the CPU ENHANCED
         renderer: every snapshot both runs hold (every 270th frame) scores PSNR >= 40 dB and has

@@ -65,6 +65,7 @@ static struct {
     uint32_t *buf; /* the latest frame, 0x00RRGGBB, buf_w by buf_h */
     int buf_w, buf_h;
     int have_frame;
+    int number;                /* the frame number buf holds (ui.h: older frames are dropped) */
     unsigned frame_seq;        /* ui_frame counts the frames it hands over (under the lock) */
     uint32_t *copy, *filtered; /* present()'s copy of buf and its dither-filtered version */
     int copy_n;                /* pixels both hold */
@@ -241,13 +242,22 @@ void ui_quit_request(void (*fn)(void))
     w.quit_fn = fn;
 }
 
-void ui_frame(const uint32_t *xrgb, int width, int height)
+/* Frames are kept in order and frozen by the pause (ui.h): the paused flag is read under the
+ * lock, and toggle_pause takes its "before" snapshot under the lock after setting it, so no
+ * frame lands between that snapshot and the pause. */
+int ui_frame(const uint32_t *xrgb, int number, int width, int height)
 {
     size_t n;
+    int took = 0;
     if (width <= 0 || height <= 0)
-        return;
+        return 0;
     n = (size_t)width * (size_t)height;
     SDL_LockMutex(w.lock);
+    if (atomic_load_explicit(&paused, memory_order_acquire) ||
+        (w.have_frame && number < w.number)) {
+        SDL_UnlockMutex(w.lock);
+        return 0;
+    }
     if (w.buf_w != width || w.buf_h != height || !w.buf) {
         uint32_t *p = realloc(w.buf, n * sizeof *p);
         if (p) {
@@ -259,9 +269,60 @@ void ui_frame(const uint32_t *xrgb, int width, int height)
     if (w.buf && w.buf_w == width && w.buf_h == height) {
         memcpy(w.buf, xrgb, n * sizeof *w.buf);
         w.have_frame = 1;
+        w.number = number;
         w.frame_seq++;
+        took = 1;
     }
     SDL_UnlockMutex(w.lock);
+    return took;
+}
+
+/* CARNEVIL_SNAP_DIR (a test's tool, with carnevil.c's snapshots): around the K-th Esc pause,
+ * DIR/pause-K-before.ppm is the frame the window holds as the pause begins, pause-K-held.ppm
+ * the one it holds as the pause ends (the picture under the menu), and pause-K-after.ppm the
+ * first new frame it shows after the resume. UI thread. */
+static int pause_k;              /* the pauses so far */
+static int pause_after;          /* the "after" snapshot is still due */
+static unsigned pause_after_seq; /* the frame_seq at the resume */
+
+static void pause_snap(const char *tag, const uint32_t *px, int pw, int ph)
+{
+    const char *dir = getenv("CARNEVIL_SNAP_DIR");
+    char path[1024];
+    FILE *fp;
+    if (!dir || !px || pw <= 0 || ph <= 0)
+        return;
+    snprintf(path, sizeof path, "%s/pause-%d-%s.ppm", dir, pause_k, tag);
+    fp = fopen(path, "wb");
+    if (!fp)
+        return;
+    fprintf(fp, "P6\n%d %d\n255\n", pw, ph);
+    for (size_t i = 0; i < (size_t)pw * (size_t)ph; i++) {
+        uint8_t rgb[3] = {(uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8), (uint8_t)px[i]};
+        fwrite(rgb, 1, 3, fp);
+    }
+    fclose(fp);
+}
+
+/* The frame the window holds, snapshotted (copied under the lock, written outside it). */
+static void pause_snap_held(const char *tag)
+{
+    uint32_t *copy = NULL;
+    int pw = 0, ph = 0;
+    if (!getenv("CARNEVIL_SNAP_DIR"))
+        return;
+    SDL_LockMutex(w.lock);
+    if (w.have_frame && w.buf) {
+        copy = malloc((size_t)w.buf_w * (size_t)w.buf_h * sizeof *copy);
+        if (copy) {
+            memcpy(copy, w.buf, (size_t)w.buf_w * (size_t)w.buf_h * sizeof *copy);
+            pw = w.buf_w;
+            ph = w.buf_h;
+        }
+    }
+    SDL_UnlockMutex(w.lock);
+    pause_snap(tag, copy, pw, ph);
+    free(copy);
 }
 
 /* A circle outline (midpoint algorithm), for the reticle. Renderer/output pixels, UI thread. */
@@ -449,16 +510,20 @@ enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_C
 
 /* RENDERER (display only): ACCURATE shows the card's own 16-bit, dithered frame; 2X and 4X the
  * ENHANCED shadow renderer's (runtime/hw/voodoo_hd.c), drawn at that many samples a pixel each
- * way in 24-bit colour with no dither, on the render thread. CARNEVIL_RENDER=accurate|2x|4x|
- * gpu2x|gpu4x|gpunative sets the start (default accurate). The GPU values send the draw events
- * down the queue to the GPU backend (gpu/gpu.h, opened by gpu_start below), which draws them
- * on the render thread and hands the window its frames there; where it cannot start it says so
- * in one line and the window shows the accurate picture. CARNEVIL_GPU_NULL=1 asks for the null
- * backend instead, which consumes and discards the batches. gpunative follows the window: its
- * scale is the largest from 1 to 8 whose frame (the card's visible size times the scale) fits
- * the window's pixels (its drawable, so a HiDPI window's own pixels), asked for again whenever
- * that changes. The menu steps through the first three. The machine takes a change at its next
- * frame. render_mode is UI thread only.
+ * way in 24-bit colour with no dither, on the render thread; GPU 2X, GPU 4X and GPU NATIVE the
+ * GPU backend's (gpu/gpu.h), the same pictures drawn by OpenGL on the render thread.
+ * CARNEVIL_RENDER=accurate|2x|4x|gpu2x|gpu4x|gpunative sets the start (default accurate). The
+ * GPU values send the draw events down the queue to the GPU backend, opened (gpu_ready below)
+ * when a GPU mode is first asked for, at the start or from the menu, on this (main) thread;
+ * where it cannot start it says so in one line and the window shows the accurate picture.
+ * CARNEVIL_GPU_NULL=1 asks for the null backend instead, which consumes and discards the
+ * batches. GPU NATIVE follows the window: its scale is the largest from 1 to 8 whose frame (the
+ * card's visible size times the scale) fits the window's pixels (its drawable, so a HiDPI
+ * window's own pixels), asked for again whenever that changes. The menu steps through all six,
+ * or the first three once the GPU backend could not start or has failed (gpu_failed: a late
+ * failure on the render thread), and always shows the mode in force: a GPU mode the backend
+ * fell back from shows as ACCURATE. The machine takes a change at its next frame. render_mode
+ * is UI thread only.
  *
  * CARNEVIL_RENDER_SCRIPT=mode@seconds[,mode@seconds...] (a test's and a measurement's tool):
  * each mode, one of the CARNEVIL_RENDER values, is asked for at that many seconds of game time
@@ -472,6 +537,8 @@ enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_C
 #define NATIVE_MAX 8
 static const char *const RENDER_NAMES[RENDER_COUNT] = {"ACCURATE", "2X",    "4X",
                                                        "GPU2X",    "GPU4X", "GPUNATIVE"};
+static const char *const RENDER_LABELS[RENDER_COUNT] = {"ACCURATE", "2X",     "4X",
+                                                        "GPU 2X",   "GPU 4X", "GPU NATIVE"};
 static const int RENDER_SCALE[RENDER_COUNT] = {0, 2, 4, 2, 4, 1};
 static int render_mode = -1;
 static _Atomic int native_scale = 1;  /* gpunative's scale (written by the UI thread) */
@@ -481,8 +548,14 @@ static struct { int mode; uint64_t at_ns; } rscript[SCRIPT_MAX];
 static int rscript_n;                 /* parsed in ui_open, before the machine thread starts */
 static int rscript_next;              /* the next entry to apply (machine thread) */
 static _Atomic int rscript_applied = -1; /* the mode the script last asked for, for the menu */
-static int gpu_unavailable;           /* gpu_start could not open the backend (set before the
-                                       * machine thread starts) */
+static _Atomic int gpu_unavailable;   /* the backend could not open (written by the UI thread,
+                                       * read by the machine thread's ui_render_tick) */
+
+/* The GPU modes cannot be had: the backend could not open, or gave up on the render thread. */
+static int gpu_lost(void)
+{
+    return atomic_load_explicit(&gpu_unavailable, memory_order_relaxed) || gpu_failed();
+}
 
 static int mode_scale(int mode)
 {
@@ -551,16 +624,17 @@ void ui_render_tick(uint64_t game_ns, uint32_t vw, uint32_t vh)
                           memory_order_relaxed);
     while (rscript_next < rscript_n && rscript[rscript_next].at_ns <= game_ns) {
         int mode = rscript[rscript_next++].mode;
-        if (mode >= RENDER_MENU && gpu_unavailable)
-            mode = 0; /* as gpu_start falls back */
+        if (mode >= RENDER_MENU && gpu_lost())
+            mode = 0; /* as gpu_ready falls back */
         request_mode(mode);
         atomic_store_explicit(&rscript_applied, mode, memory_order_relaxed);
     }
 }
 
-/* Once a loop (UI thread): the script's last mode shown by the menu, and gpunative's scale
- * kept to the window: the largest from 1 to NATIVE_MAX whose frame fits the drawable, asked
- * for again when it changes while gpunative is the mode. */
+/* Once a loop (UI thread): the script's last mode shown by the menu, a GPU mode the backend
+ * gave up on (gpu_failed; it has asked the machine for the accurate picture) shown as ACCURATE,
+ * and gpunative's scale kept to the window: the largest from 1 to NATIVE_MAX whose frame fits
+ * the drawable, asked for again when it changes while gpunative is the mode. */
 static void render_follow(void)
 {
     int m = atomic_exchange_explicit(&rscript_applied, -1, memory_order_relaxed), ow = 0, oh = 0;
@@ -568,6 +642,8 @@ static void render_follow(void)
     int vw = (int)(size >> 16), vh = (int)(size & 0xFFFFu), s = 1;
     if (m >= 0)
         render_mode = m;
+    if (render() >= RENDER_MENU && gpu_failed())
+        render_mode = 0; /* what the machine shows now */
     if (!vw || !vh || SDL_GetRendererOutputSize(w.ren, &ow, &oh) != 0)
         return;
     while (s < NATIVE_MAX && vw * (s + 1) <= ow && vh * (s + 1) <= oh)
@@ -579,30 +655,55 @@ static void render_follow(void)
         render_request();
 }
 
-/* ui_open, main thread, once SDL's video runs: a GPU renderer asked for opens the backend
- * (gpu/gpu.h: its hidden window and GL context, released for the render thread). If it cannot,
- * one line says why and the run starts on the accurate picture (design decision 6). With
- * CARNEVIL_GPU_NULL=1 nothing is opened: the batches still go down the queue and are consumed
- * and ignored (the null backend, ruling R4), and the accurate picture is shown. */
-static void gpu_start(void)
+/* Main thread: GPU mode `mode` can be shown. The backend (gpu/gpu.h: its hidden window and GL
+ * context, released for the render thread) is opened the first time, whether the render thread
+ * runs yet or not (gpu_open publishes the open to it); if it cannot be, one line says why, the
+ * GPU modes are given up (gpu_lost) and 0 says the accurate picture is to be shown (design
+ * decision 6). With CARNEVIL_GPU_NULL=1 nothing is opened: the batches still go down the queue
+ * and are consumed and ignored (the null backend, ruling R4), and the accurate picture is
+ * shown. */
+static int gpu_ready(int mode)
 {
     const char *null = getenv("CARNEVIL_GPU_NULL");
     char err[512];
+    if (null && strcmp(null, "1") == 0)
+        return 1;
+    if (gpu_lost())
+        return 0;
+    if (gpu_open(mode_scale(mode), err, sizeof err) == 0)
+        return 1;
+    fprintf(stderr, "carnevil: GPU renderer unavailable: %s; using the accurate picture\n", err);
+    atomic_store_explicit(&gpu_unavailable, 1, memory_order_relaxed);
+    return 0;
+}
+
+/* ui_open, main thread, once SDL's video runs: a GPU renderer asked for at the start (by
+ * CARNEVIL_RENDER or any CARNEVIL_RENDER_SCRIPT entry) opens the backend before the machine
+ * thread runs; if it cannot, the run starts on the accurate picture. */
+static void gpu_start(void)
+{
     int first = render() >= RENDER_MENU ? render() : -1; /* the first GPU mode asked for */
     for (int i = 0; first < 0 && i < rscript_n; i++)
         if (rscript[i].mode >= RENDER_MENU)
             first = rscript[i].mode;
-    if (first < 0 || (null && strcmp(null, "1") == 0))
-        return;
-    if (gpu_open(RENDER_SCALE[first], err, sizeof err) != 0) {
-        fprintf(stderr, "carnevil: GPU renderer unavailable: %s; using the accurate picture\n",
-                err);
-        gpu_unavailable = 1;
-        if (render() >= RENDER_MENU) {
-            render_mode = 0;
-            render_request();
-        }
+    if (first >= 0 && !gpu_ready(first) && render() >= RENDER_MENU) {
+        render_mode = 0;
+        render_request();
     }
+}
+
+/* The menu's RENDERER step (UI thread): the next or previous mode of the six, or of the three
+ * CPU ones once the GPU modes are lost; a GPU mode is shown only if the backend is ready for
+ * it, else ACCURATE is, the picture the fallback gives. */
+static void render_step(int fwd)
+{
+    int n = gpu_lost() ? RENDER_MENU : RENDER_COUNT;
+    int m = render() < n ? render() : 0;
+    m = (m + (fwd ? 1 : n - 1)) % n;
+    if (m >= RENDER_MENU && !gpu_ready(m))
+        m = 0;
+    render_mode = m;
+    render_request();
 }
 
 /* SCALING (display only): how the frame is stretched into the window's 4:3 picture.
@@ -672,7 +773,7 @@ static void menu_item_text(int i, char *buf, size_t n)
     case MI_CHEATS:     snprintf(buf, n, "CHEATS >"); break;
     case MI_DITHER:     snprintf(buf, n, "DITHER FILTER: %s", dither_filter_on() ? "ON" : "OFF"); break;
     case MI_SCALING:    snprintf(buf, n, "SCALING: < %s >", SCALE_NAMES[scaling()]); break;
-    case MI_RENDER:     snprintf(buf, n, "RENDERER: < %s >", RENDER_NAMES[render()]); break;
+    case MI_RENDER:     snprintf(buf, n, "RENDERER: < %s >", RENDER_LABELS[render()]); break;
     case MI_FULLSCREEN: snprintf(buf, n, "FULLSCREEN: %s", is_fullscreen() ? "ON" : "OFF"); break;
     default:            snprintf(buf, n, "QUIT"); break;
     }
@@ -789,6 +890,10 @@ static void present(void)
 
     if (fresh && w.copy_n == bw * bh) {
         const uint32_t *pix = w.copy;
+        if (pause_after && w.shown_seq != pause_after_seq) { /* the first frame after a resume */
+            pause_after = 0;
+            pause_snap("after", w.copy, bw, bh);
+        }
         /* the ENHANCED frames (wider than any card mode) carry no dither to filter */
         w.shown_dither = dither_filter_on() && bw <= 512;
         if (w.shown_dither) {
@@ -939,6 +1044,7 @@ static void gun_sweep_step(void)
 {
     static int phase;
     int ww = 0, wh = 0, unit, dw, dh, dx, dy, k;
+    const char *menu_test = getenv("CARNEVIL_MENU_TEST");
     SDL_Event ev;
     SDL_GetWindowSize(w.win, &ww, &wh);
     unit = ww / 4 < wh / 3 ? ww / 4 : wh / 3;
@@ -985,7 +1091,28 @@ static void gun_sweep_step(void)
      * aim at the centre, HOLD the left button ~1.2 s (auto-fire must produce repeated trigger edges
      * at gun_set_aim -- visible with CARNEVIL_GUN_DEBUG), release; then Esc opens the menu, Down
      * selects FREE PLAY, Enter turns it ON, Esc closes the menu (the run must keep going). Free
-     * play then pulses a coin every ~2 s (ioctl 0x6905 lines). */
+     * play then pulses a coin every ~2 s (ioctl 0x6905 lines).
+     * CARNEVIL_MENU_TEST=renderer (test_window.py's GPU menu tests) is another script: at 2 s
+     * Esc opens the menu, Up three times selects RENDERER, Right three times steps it (four
+     * with =renderer4), and Esc closes the menu; each step prints the item as above. */
+    if (menu_test && strncmp(menu_test, "renderer", 8) == 0) {
+        int rights = strcmp(menu_test, "renderer4") == 0 ? 4 : 3;
+        int p = phase - 20, end = 8 + 2 * rights, sym = 0;
+        if (p == 0 || p == end)
+            sym = SDLK_ESCAPE;
+        else if (p == 2 || p == 4 || p == 6)
+            sym = SDLK_UP;
+        else if (p >= 8 && p < end && p % 2 == 0)
+            sym = SDLK_RIGHT;
+        if (sym) {
+            memset(&ev, 0, sizeof ev);
+            ev.type = SDL_KEYDOWN;
+            ev.key.keysym.sym = sym;
+            SDL_PushEvent(&ev);
+        }
+        phase++;
+        return;
+    }
     if (getenv("CARNEVIL_MENU_TEST")) {
         static const struct { int phase, type, sym; } SCRIPT[] = {
             {3, SDL_MOUSEMOTION, 0},      {4, SDL_MOUSEBUTTONDOWN, 0}, {16, SDL_MOUSEBUTTONUP, 0},
@@ -1113,7 +1240,19 @@ static void kb_tick(void)
 static int toggle_pause(void)
 {
     int newp = !atomic_load_explicit(&paused, memory_order_relaxed);
+    if (!newp) /* the picture the pause held, before frames are taken again */
+        pause_snap_held("held");
     atomic_store_explicit(&paused, newp, memory_order_release);
+    if (newp) { /* frames are dropped from here on (ui_frame), so this is the paused picture */
+        pause_k++;
+        pause_after = 0;
+        pause_snap_held("before");
+    } else {
+        SDL_LockMutex(w.lock);
+        pause_after_seq = w.frame_seq;
+        SDL_UnlockMutex(w.lock);
+        pause_after = 1;
+    }
     set_mouse_grab(!newp);
     return newp;
 }
@@ -1277,10 +1416,7 @@ static void menu_change(int dir)
         break;
     case MI_DITHER: dither_on = !dither_filter_on(); break;
     case MI_SCALING: scale_mode = (scaling() + (fwd ? 1 : SCALE_COUNT - 1)) % SCALE_COUNT; break;
-    case MI_RENDER:
-        render_mode = render() >= RENDER_MENU ? 0 : (render() + (fwd ? 1 : 2)) % RENDER_MENU;
-        render_request();
-        break;
+    case MI_RENDER: render_step(fwd); break;
     case MI_FULLSCREEN:
         if (w.win && !win_hidden)
             SDL_SetWindowFullscreen(w.win, is_fullscreen() ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);

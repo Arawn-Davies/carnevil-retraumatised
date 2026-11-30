@@ -158,10 +158,25 @@ A controller is optional and picked up when it is plugged in; the mouse keeps wo
 - *Cheats*, a page of its own: *max health* (the health bar stays full), *infinite ammo* (the clip never empties) and *auto-reload* (an empty clip refills at once, without shooting off-screen). They act on both players, only while a player is in play.
 - *Dither filter* (on): smooths away the fine dot pattern of the card's 16-bit dither, which an arcade monitor blurred but a sharp screen shows as grain; edges and text stay sharp.
 - *Scaling*: *sharp* (nearest neighbour, the default), *smooth* (bilinear) or *CRT* (bilinear with dark scanlines between the card's rows).
-- *Renderer*: *accurate* (the card's own 400 by 256, 16-bit picture, the default) or *2X* / *4X*, the enhanced renderer: every triangle is drawn again at 2 or 4 samples a pixel each way, in 24-bit colour with no dither and textures sampled a mipmap level finer, for smooth edges and no grain. It costs CPU: on an M-series Mac the game runs about 3 times faster than real time at 2X and 1.7 times at 4X, so both keep pace. The game itself still runs on the accurate picture, so its behaviour, the frame dumps and the traces do not change.
+- *Renderer*: what the window shows. The game itself always runs on the accurate picture, so its behaviour, the frame dumps and the traces are the same with every renderer.
+  - *Accurate* (the default): the card's own 400 by 256, 16-bit picture.
+  - *2X* and *4X*, the enhanced renderer, on the CPU: every triangle is drawn again at 2 or 4 samples a pixel each way, in 24-bit colour with no dither and textures sampled a mipmap level finer, for smooth edges and no grain.
+  - *GPU 2X*, *GPU 4X* and *GPU NATIVE*: the same pictures drawn by the graphics card through OpenGL (3.3 core, or 4.1 core on macOS) instead of the CPU. *GPU NATIVE* draws at the largest whole scale, up to 8, whose frame fits the window's own pixels, and follows the window as it is resized or made full screen. The GPU picture is not bit-exact with the CPU's: over 60 seconds of attract mode at 2X, every frame compared scored at least 51.3 dB PSNR against the CPU renderer's, with under 0.2% of its pixels more than 8 apart in any channel (the edges of blended text; the attract movie's picture is identical). If OpenGL cannot be started, or fails later, one line says so (`carnevil: GPU renderer unavailable: <reason>; using the accurate picture`), the game carries on with the accurate picture, the menu shows *accurate*, and from then on it offers only the CPU renderers.
+
+  What they cost, measured on an Apple M1 Pro over 75 seconds of attract mode run as fast as possible (`--unpaced`, `CARNEVIL_FRAME_STATS=1`): the machine's time per frame, without pacing, against the board's frame of 18.5 ms. A frame over 18.5 ms is one a paced run has to catch up on, which shows as a stutter.
+
+  | Renderer | 99th percentile | Frames over 18.5 ms (of about 4,000) |
+  |---|---|---|
+  | *Accurate* | 6.5 ms | 3 |
+  | *2X* | 7.3 to 7.5 ms | 3 |
+  | *4X* | 37 ms | 180 to 195 |
+  | *GPU 2X* | 7.3 to 8.0 ms | 3 |
+  | *GPU 4X* | 17 ms | 28 |
+
+  Each figure is from one to three runs on the branch that added the GPU renderer (the CPU renderers' partly under SDL's dummy video driver, the GPU renderers' with a real window, hidden). The unpaced *4X* figure is the CPU renderer's own limit (about 6 ms of CPU a frame on its thread, which the machine waits for when it runs ahead); at the board's speed, as you play, *4X* measured 7.4 ms at the 99th percentile with 3 frames over. *GPU NATIVE*'s cost depends on the window's size and has not been measured.
 - *Full screen* and *quit*.
 
-Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011), `CARNEVIL_CHEATS` (any of `health`, `ammo`, `reload`, comma-separated: those cheats on), `CARNEVIL_DITHER_FILTER=0` (filter off), `CARNEVIL_SCALING=sharp|smooth|crt`, `CARNEVIL_RENDER=accurate|2x|4x`. `CARNEVIL_SNAP_DIR=DIR` saves every 270th frame the window shows, as `DIR/NNNNN.ppm`.
+Settings last for the session. Environment variables set their starting values: `CARNEVIL_FREEPLAY` (set: free play on), `CARNEVIL_AUTOFIRE=0` (auto-fire off), `CARNEVIL_PAD_SENS` (the stick's aim speed as a fraction of the picture per 4 ms tick, default 0.011), `CARNEVIL_CHEATS` (any of `health`, `ammo`, `reload`, comma-separated: those cheats on), `CARNEVIL_DITHER_FILTER=0` (filter off), `CARNEVIL_SCALING=sharp|smooth|crt`, `CARNEVIL_RENDER=accurate|2x|4x|gpu2x|gpu4x|gpunative`. `CARNEVIL_SNAP_DIR=DIR` saves every 270th frame the window shows, as `DIR/NNNNN.ppm`. `CARNEVIL_FRAME_STATS=1` prints the frame-time summary above on stderr at the end of a run.
 
 The boot screen shows the port's build where the board's serial number and manufacture date were: `CARNEVIL V1.0.4`, `COMMIT` and the short commit hash, and `BUILD DATE`. `make carnevil CARNEVIL_VERSION=…` sets the version shown.
 

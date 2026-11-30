@@ -108,6 +108,7 @@
  */
 #include "gpu.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,7 +138,6 @@ struct slot {               /* one read-back: the frame's pens, w x h, 0x00RRGGB
 
 static struct {
     struct gl_ctx ctx;
-    int opened;   /* gpu_open succeeded (main thread, before the render thread starts) */
     int bound;    /* the render thread holds the context */
     int failed;   /* the backend gave up (render thread) */
     int on;       /* a VD_RESEED for the GPU is in force */
@@ -184,6 +184,17 @@ static struct {
     GLint lloc[B_COUNT];
 } g;
 
+/* gpu_open finished (main thread, release; read with acquire before anything in g, so an open
+ * while the render thread runs, from the window's menu, hands it a complete g), and the
+ * backend gave up (render thread; gpu_failed reads it from the window's thread) */
+static _Atomic int opened;
+static _Atomic int gave_up;
+
+static int is_open(void)
+{
+    return atomic_load_explicit(&opened, memory_order_acquire);
+}
+
 /* --- failure ------------------------------------------------------------------------------ */
 
 /* Give up on the render thread (design decision 6): one line, the accurate picture asked for,
@@ -193,6 +204,7 @@ static void fail(const char *reason)
     if (g.failed)
         return;
     g.failed = 1;
+    atomic_store_explicit(&gave_up, 1, memory_order_relaxed);
     g.on = 0;
     fprintf(stderr, "carnevil: GPU renderer unavailable: %s; using the accurate picture\n",
             reason);
@@ -463,15 +475,19 @@ static void set_clut(const uint32_t clut[33])
     gl.BindTexture(GL_TEXTURE_2D, 0);
 }
 
-/* A VD_RESEED: on at its scale with its layout and memory, or off. */
+/* A VD_RESEED: on at its scale with its layout and memory, or off. Off, the machine shows the
+ * card's picture again; a rescale (on again at another scale) leaves vhd_gpu_shows as it was,
+ * so the window keeps the last GPU frame for the reseed's frame without a read-back rather
+ * than taking one 1x card frame (carnevil.c's render_batch). */
 static void reseed(const struct vdraw_reseed *rs)
 {
     char err[256];
     drop_reads();
-    vhd_gpu_shows(0);
     g.on = 0;
-    if (!rs->gpu || rs->scale < 1 || !rs->fb)
+    if (!rs->gpu || rs->scale < 1 || !rs->fb) {
+        vhd_gpu_shows(0);
         return;
+    }
     if (rs->scale > MAX_SCALE) {
         snprintf(err, sizeof err, "scale %d is past %d", rs->scale, MAX_SCALE);
         fail(err);
@@ -1163,7 +1179,7 @@ int gpu_open(int scale, char *err, size_t errlen)
         snprintf(err, errlen, "CARNEVIL_GPU_FORCE_FAIL=1");
         return -1;
     }
-    if (g.opened)
+    if (is_open())
         return 0;
     if (scale < 1 || scale > MAX_SCALE) {
         snprintf(err, errlen, "scale %d is not 1 to %d", scale, MAX_SCALE);
@@ -1196,8 +1212,8 @@ int gpu_open(int scale, char *err, size_t errlen)
     }
     gl.Finish();
     gl_release(&g.ctx); /* for the render thread (ruling R2) */
-    g.opened = 1;
     g.newest = 1;
+    atomic_store_explicit(&opened, 1, memory_order_release); /* last: g is complete */
     return 0;
 }
 
@@ -1206,9 +1222,14 @@ void gpu_replay(const struct vdraw_batch *b)
     struct vdraw_event e;
     size_t pos = 0;
     char err[256];
-    if (!g.opened || g.failed)
+    if (!is_open() || g.failed)
         return;
     if (!g.bound) {
+        const char *force = getenv("CARNEVIL_GPU_FORCE_FAIL");
+        if (force && strcmp(force, "late") == 0) {
+            fail("CARNEVIL_GPU_FORCE_FAIL=late"); /* a test's late GL failure (gpu.h) */
+            return;
+        }
         if (gl_bind(&g.ctx, err, sizeof err) != 0) {
             fail(err);
             return;
@@ -1259,7 +1280,7 @@ int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h)
     const uint32_t *px;
     size_t n;
     char err[256];
-    if (!g.opened || g.failed || !g.bound || !g.on)
+    if (!is_open() || g.failed || !g.bound || !g.on)
         return -1;
     s = &g.slot[g.newest ^ 1]; /* the frame before the newest: one behind */
     if (!s->pending)
@@ -1291,7 +1312,7 @@ int gpu_texture_probe(const struct tmu_snapshot *s, int lod, uint8_t *rgba, int 
     GLuint tex;
     GLint tw = 0, th = 0;
     stats[0] = stats[1] = 0;
-    if (!g.opened || g.failed || !g.bound || !g.on)
+    if (!is_open() || g.failed || !g.bound || !g.on)
         return -1;
     tex = texcache_get(s, s->tex_gen, NULL);
     texcache_stats(&stats[0], &stats[1]);
@@ -1317,7 +1338,7 @@ int gpu_texture_levels(const struct tmu_snapshot *s, int out[4])
     GLint base = -1, max = -1;
     char err[256];
     GLuint tex;
-    if (!g.opened || g.failed || !g.bound || !g.on)
+    if (!is_open() || g.failed || !g.bound || !g.on)
         return -1;
     gl.ActiveTexture(GL_TEXTURE0);
     tex = texcache_get(s, s->tex_gen, levels); /* as gpu_draw_triangle asks */
@@ -1336,7 +1357,7 @@ int gpu_aux_probe(uint16_t *out, int cap, int *w, int *h)
     const float *v = (const float *)(void *)g.stage;
     char err[256];
     size_t n;
-    if (!g.opened || g.failed || !g.bound || !g.on || !g.tw)
+    if (!is_open() || g.failed || !g.bound || !g.on || !g.tw)
         return -1;
     n = (size_t)g.tw * (size_t)g.th;
     *w = g.tw, *h = g.th;
@@ -1355,6 +1376,16 @@ int gpu_aux_probe(uint16_t *out, int cap, int *w, int *h)
     return 0;
 }
 
+int gpu_drawing(void)
+{
+    return is_open() && !g.failed && g.on;
+}
+
+int gpu_failed(void)
+{
+    return atomic_load_explicit(&gave_up, memory_order_relaxed);
+}
+
 void gpu_draw_paths(unsigned long out[2])
 {
     out[0] = g.paths[0], out[1] = g.paths[1];
@@ -1368,8 +1399,9 @@ void gpu_texture_age(uint64_t writes)
 void gpu_close(void)
 {
     char err[256];
-    if (!g.opened)
+    if (!is_open())
         return;
+    atomic_store_explicit(&opened, 0, memory_order_relaxed);
     if (gl_bind(&g.ctx, err, sizeof err) == 0) {
         texcache_close(); /* its textures, with the context current */
         drop_targets();

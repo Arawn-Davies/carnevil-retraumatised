@@ -24,7 +24,7 @@ The translated C is not a decompilation. It is not meant to be read: every line 
 The game's code expects an arcade board. It writes to hardware registers to draw triangles and talks to a sound board. For files, the disk, settings and most devices it calls a loader that the boot ROM leaves in memory, and that loader also handles the interrupts. A **runtime** stands in for all of that:
 
 - **Memory:** 8 MB of RAM laid out the way the game expects.
-- **Graphics:** the game's writes to the Voodoo 1's registers go to a software model of the card: its rasteriser, texture unit and frame buffer, built to draw what MAME's Voodoo draws, byte for byte. The finished frame goes to the window. Moving the drawing onto the GPU comes with phase 2, below.
+- **Graphics:** the game's writes to the Voodoo 1's registers go to a software model of the card: its rasteriser, texture unit and frame buffer, built to draw what MAME's Voodoo draws, byte for byte. That model is the machine's only frame buffer: the game reads it back, and the traces and frame dumps come from it. The finished frame goes to the window. For a sharper picture, the model also hands every draw it has decoded (a triangle with its gradients and modes, a fill, a frame-buffer write, a texture write) to a second renderer on a thread of its own, which draws the frame again at 2 or 4 samples a pixel, on the CPU or on the GPU through OpenGL, for the window only. Phase 2, below, takes the drawing further.
 - **The loader's services:** files, the disk, settings and device control. The port replaces each of the 29 services the game calls with native code, rather than running the loader on top of an emulated disk controller and system controller; the [M0 report](analysis/M0-report.md) sets out why. Every call into the loader reaches the runtime as one function call naming the service.
 - **Inputs:** the light guns, coin and start buttons, fed from a mouse or a game controller.
 - **Sound:** the DCS board has its own processor (an ADSP-2115) running its own program, which the game downloads from the disk. That processor is emulated: an interpreter adapted from MAME's runs the board's boot EPROM and the downloaded program, interleaved with the game on the same virtual clock. It is cheap next to the main CPU. Without the EPROM, a small stand-in answers the game's messages the way the board answered them in MAME, so the game takes the same path, but nothing is played.
@@ -66,7 +66,7 @@ flowchart LR
 | Which games | any game on the board | this one `GAME.EXE` revision (checked by SHA-256) |
 | The boot ROM and its loader | runs them on an emulated disk controller and system controller | skips them: the 29 loader services the game calls are native C |
 | Task switching | follows the emulated stack pointer | each game task on its own host thread, one running at a time |
-| Graphics | software Voodoo | software Voodoo now; phase 2 replaces the game's Glide routines with native GPU code |
+| Graphics | software Voodoo | software Voodoo for the game; the window's picture can be drawn again from its decoded draws, at 2x, 4x or the window's resolution, on the CPU or through OpenGL; phase 2's next step replaces the game's Glide routines with native GPU code |
 | Sound | the DSP emulated | the same: the DSP is still emulated, with code adapted from MAME |
 | Timing | cycle-accounted for every chip | a virtual clock charged by the generated code; measured against MAME where the game depends on it (disk reads, video timing, the sound board) |
 
@@ -78,7 +78,9 @@ MAME still matters here: it is the reference. Every model in the runtime was bui
 
 **Phase 1: replace the hardware at register level.** The runtime behaves like the chips. This needs no understanding of the game's own code, so it is the shortest path to a working port.
 
-**Phase 2: replace the graphics library at function level.** `GAME.EXE` contains a copy of 3dfx's Glide library. Once the port runs, those Glide routines can be swapped for native OpenGL versions one at a time. That is faster again and makes higher resolutions and widescreen possible.
+**Phase 2: native GPU graphics.** Its first part is done, and is display only: the GPU renderer. The software Voodoo still draws every frame the game sees, and at the points where it has decoded a draw it emits a draw event carrying the draw's whole state. A frame's events go, as one batch, to a render thread, which replays them into OpenGL render targets (one for each of the card's colour buffers, one for its depth or alpha buffer) at 2x, 4x or the window's own resolution, with one shader that implements the card's pixel pipeline, and reads the shown buffer back for the window. The CPU enhanced renderer takes the same events and is the reference the GPU's output is checked against. Nothing on this path writes back to the machine: a run with it on writes the same trace as a run without it. Where no OpenGL 3.3 (or, on macOS, 4.1) context can be made, the window says so in one line and shows the accurate picture.
+
+Its second part replaces the graphics library at function level. `GAME.EXE` contains a copy of 3dfx's Glide library. Those Glide routines can be swapped for native OpenGL versions one at a time, which takes the software Voodoo's drawing off the CPU as well. That is faster again and makes widescreen possible.
 
 ## Checking the work
 

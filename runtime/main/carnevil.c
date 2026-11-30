@@ -952,8 +952,10 @@ static void vdraw_count_begin(void)
 }
 
 /* CARNEVIL_SNAP_DIR=DIR (diagnostic): every 270th frame the window shows, as DIR/NNNNN.ppm,
- * exactly what it was handed (the card's frame from the machine thread, or the ENHANCED
- * renderer's from the render thread; each frame is shown by one of them). Two refinements, for
+ * exactly what it was handed and took (the card's frame from the machine thread, or the
+ * ENHANCED or GPU renderer's from the render thread; a frame the window drops, ui.h, is not
+ * snapped). window.c adds DIR/pause-K-before.ppm, -held.ppm and -after.ppm around the K-th
+ * Esc pause. Two refinements, for
  * the GPU tests (tests/test_gpu.py): CARNEVIL_SNAP_FRAMES=N[,N...] snaps those frames instead
  * of every 270th; CARNEVIL_SNAP_RESIZE=1 snaps as well every frame whose size differs from the
  * frame shown before it (the first frame after a rescale). These are read once at the start
@@ -1018,7 +1020,12 @@ static void snap_frame(int number, const uint32_t *xrgb, int w, int h)
  * too (gpu_replay; it does nothing unless it was opened and a GPU VD_RESEED is in force) and,
  * when it has a frame read back, hands that instead; whether it does is told to the machine
  * thread (vhd_gpu_shows), which shows the card's picture until then, and again if the backend
- * fails. With CARNEVIL_GPU_NULL=1 the backend is never opened: the null backend of ruling R4. */
+ * stops (it fails, or a reseed turns it off). The one frame a GPU reseed leaves without a
+ * read-back (a rescale) does not count as stopping: the window keeps the last GPU frame for it,
+ * rather than the machine slipping in one 1x card frame. With CARNEVIL_GPU_NULL=1 the backend
+ * is never opened: the null backend of ruling R4. The window drops a frame older than the one
+ * it holds (ui.h), so where the machine's picture and the render thread's queued frames
+ * overlap at a switch the picture never steps back. */
 static void render_batch(const struct vdraw_batch *b, void *arg)
 {
     int w = 0, h = 0, number;
@@ -1030,12 +1037,11 @@ static void render_batch(const struct vdraw_batch *b, void *arg)
     number = voodoo_screen_hd(hd_xrgb, (int)HD_MAX_PIXELS, &w, &h);
     if (number < 0) {
         number = gpu_frame(hd_xrgb, (int)HD_MAX_PIXELS, &w, &h);
-        vhd_gpu_shows(number >= 0);
+        if (number >= 0 || !gpu_drawing())
+            vhd_gpu_shows(number >= 0);
     }
-    if (number >= 0) {
-        ui_frame(hd_xrgb, w, h);
+    if (number >= 0 && ui_frame(hd_xrgb, number, w, h))
         snap_frame(number, hd_xrgb, w, h);
-    }
 }
 
 /* The card's once-per-frame hook in --window mode (machine thread, at the retrace): end the run
@@ -1061,10 +1067,8 @@ static void window_frame_tick(void *arg)
     }
     if (!vhd_shows()) { /* the card's own picture */
         number = voodoo_screen(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
-        if (number >= 0) {
-            ui_frame(win_xrgb, w, h);
+        if (number >= 0 && ui_frame(win_xrgb, number, w, h))
             snap_frame(number, win_xrgb, w, h);
-        }
     }
     inject_gun_calib();   /* keep the mouse aim landing the crosshair (game's NVRAM calib is unset) */
     apply_cheats(cheats); /* the options menu's CHEATS page */

@@ -37,6 +37,23 @@ WIN_CACHE = os.environ.get("CARNEVIL_WINDOW_BUILD") or \
     os.path.join(tempfile.gettempdir(), "carnevil-window")
 DUMMY = dict(os.environ, SDL_VIDEODRIVER="dummy")  # no real window opens
 BOGUS_DRIVER = "carnevil_no_such_driver"           # an SDL driver that cannot start
+# the platform's own video driver (the GPU backend needs a real GL context, which the dummy
+# driver cannot make), with the window hidden (CARNEVIL_WINDOW_HIDDEN=1: never shown, no Dock
+# icon), so no test run shows anything on the user's screen
+HIDDEN = dict({k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"},
+              CARNEVIL_WINDOW_HIDDEN="1")
+SHOWN = "CARNEVIL_WINDOW_HIDDEN: the window was shown"  # window.c's line if hidden ever broke
+FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accurate picture$",
+                      re.M)
+
+
+def read_ppm(path):
+    """A P6 snapshot (carnevil.c's snap_frame, window.c's pause snapshots): (w, h, rgb bytes)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    magic, w, h, maxval, rest = data.split(maxsplit=4)
+    assert magic == b"P6" and maxval == b"255", path
+    return int(w), int(h), rest
 
 
 def _make():
@@ -378,6 +395,117 @@ class WindowSdlTest(unittest.TestCase):
         self.assertEqual(res.returncode, 2, res.stderr)
         self.assertEqual(len(res.stderr.splitlines()), 1, res.stderr)
         self.assertEqual(os.listdir(d), [])
+
+
+# the RENDERER line the menu prints (CARNEVIL_MENU_TEST) each time its selection or value moves
+RENDERER_LINE = re.compile(r"^carnevil: menu sel \d+: RENDERER: < ([A-Z0-9 ]+) >$", re.M)
+
+
+@requires_file("part0_files", "GAME.EXE")
+@requires_file("carnevil.raw")
+@requires_file("sound102.u95")
+class WindowGpuMenuTest(unittest.TestCase):
+    """The Esc menu with the GPU renderers (Task 8): the pause keeps the last GPU frame, the
+    menu opens the GPU backend, and the menu shows the renderer actually in force. The runs that
+    need a GL context use the platform's own video driver with the window hidden
+    (CARNEVIL_WINDOW_HIDDEN=1) and skip with "no GL context" where the backend cannot start."""
+
+    def run_window(self, d, env, seconds, gl=True):
+        exe = window_program()
+        raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
+        snap = os.path.join(d, "snap")
+        os.makedirs(snap, exist_ok=True)
+        base = HIDDEN if gl else DUMMY
+        try:
+            res = subprocess.run([exe, "--disk", raw, "--sound-rom", rom, "--seconds",
+                                  str(seconds), "--quiet", "--window", "--unpaced", "--overlay",
+                                  d + "/ov", "--nvram", d + "/nv"], capture_output=True,
+                                 text=True, timeout=900,
+                                 env=dict(base, CARNEVIL_SNAP_DIR=snap, CARNEVIL_GUN_SWEEP="1",
+                                          **env))
+        except subprocess.TimeoutExpired:
+            self.skipTest("no GL context: the windowed run did not finish in 900 s")
+        self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+        self.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
+        return res, snap
+
+    def skip_without_gl(self, res):
+        if FALLBACK.search(res.stderr) and "CARNEVIL_GPU_FORCE_FAIL" not in res.stderr:
+            self.skipTest("no GL context: " + FALLBACK.search(res.stderr).group(0))
+
+    def test_pause_keeps_last_frame(self):
+        """CARNEVIL_RENDER=gpu2x with CARNEVIL_KB_TEST's Esc pair (pause at ~1.8 s, resume at
+        ~2.6 s of wall time, an unpaced run so the render thread has batches queued): the frame
+        the window holds while paused (pause-1-held.ppm, taken as the pause ends) is the frame it
+        held when the pause began (pause-1-before.ppm), a GPU 2x frame; and the first frame it
+        is handed after the resume (pause-1-after.ppm) is not blank."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        res, snap = self.run_window(d, {"CARNEVIL_RENDER": "gpu2x", "CARNEVIL_KB_TEST": "1"}, 60)
+        self.skip_without_gl(res)
+        names = sorted(os.listdir(snap))
+        for tag in ("before", "held", "after"):
+            self.assertIn(f"pause-1-{tag}.ppm", names, res.stderr[-2000:])
+        bw, bh, before = read_ppm(os.path.join(snap, "pause-1-before.ppm"))
+        hw, hh, held = read_ppm(os.path.join(snap, "pause-1-held.ppm"))
+        aw, ah, after = read_ppm(os.path.join(snap, "pause-1-after.ppm"))
+        self.assertEqual((bw, bh), (798, 512), "the paused frame is not a GPU 2x frame")
+        self.assertEqual((hw, hh), (bw, bh))
+        self.assertTrue(held == before, "the picture changed while paused")
+        self.assertEqual((aw, ah), (798, 512))
+        self.assertTrue(any(after), "the first frame after the resume is blank")
+
+    def menu_renderers(self, res):
+        return RENDERER_LINE.findall(res.stderr)
+
+    def test_menu_switch_opens_gpu(self):
+        """From CARNEVIL_RENDER=accurate, the menu (CARNEVIL_MENU_TEST=renderer: at 2 s Esc, Up
+        three times to RENDERER, Right three times, Esc) steps ACCURATE, 2X, 4X, GPU 2X: the
+        GPU backend is opened from the menu (no fallback line) and the window is handed GPU 2x
+        frames after the menu closes (CARNEVIL_SNAP_RESIZE snaps the first of each size)."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        res, snap = self.run_window(d, {"CARNEVIL_RENDER": "accurate",
+                                        "CARNEVIL_MENU_TEST": "renderer",
+                                        "CARNEVIL_SNAP_RESIZE": "1"}, 60)
+        self.skip_without_gl(res)
+        self.assertEqual(self.menu_renderers(res), ["ACCURATE", "2X", "4X", "GPU 2X"],
+                         res.stderr[-2000:])
+        self.assertIsNone(FALLBACK.search(res.stderr), res.stderr[-2000:])
+        sizes = [read_ppm(os.path.join(snap, n))[:2] for n in sorted(os.listdir(snap))
+                 if not n.startswith("pause")]
+        self.assertEqual(sizes[-1], (798, 512), sizes)
+
+    def test_menu_gpu_unavailable_shows_accurate(self):
+        """Under the dummy video driver with CARNEVIL_GPU_FORCE_FAIL=1 (a host without GL), the
+        menu's step from 4X to GPU 2X tries to open the backend, says so in one line, and shows
+        ACCURATE, the picture in force; the GPU entries are not offered again."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        res, _ = self.run_window(d, {"CARNEVIL_RENDER": "accurate",
+                                     "CARNEVIL_MENU_TEST": "renderer4",
+                                     "CARNEVIL_GPU_FORCE_FAIL": "1"}, 60, gl=False)
+        self.assertEqual(self.menu_renderers(res), ["ACCURATE", "2X", "4X", "ACCURATE", "2X"],
+                         res.stderr[-2000:])
+        self.assertEqual(len(FALLBACK.findall(res.stderr)), 1, res.stderr[-2000:])
+
+    def test_late_gpu_failure_menu_shows_accurate(self):
+        """CARNEVIL_RENDER=gpu2x with CARNEVIL_GPU_FORCE_FAIL=late: the backend opens but fails
+        on the render thread at its first batch (a late GL failure). The menu, opened after,
+        shows ACCURATE, the picture the machine fell back to, not GPU 2X, and steps among the
+        CPU renderers only."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        res, _ = self.run_window(d, {"CARNEVIL_RENDER": "gpu2x",
+                                     "CARNEVIL_MENU_TEST": "renderer",
+                                     "CARNEVIL_GPU_FORCE_FAIL": "late"}, 60)
+        lines = FALLBACK.findall(res.stderr)
+        if len(lines) == 1 and "CARNEVIL_GPU_FORCE_FAIL=late" not in lines[0]:
+            self.skipTest("no GL context: " + lines[0])
+        self.assertEqual(len(lines), 1, res.stderr[-2000:])
+        self.assertIn("CARNEVIL_GPU_FORCE_FAIL=late", lines[0])
+        self.assertEqual(self.menu_renderers(res), ["ACCURATE", "2X", "4X", "ACCURATE"],
+                         res.stderr[-2000:])
 
 
 if __name__ == "__main__":

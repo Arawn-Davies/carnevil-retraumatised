@@ -7,17 +7,23 @@
  * through gpu_texture_probe, below).
  *
  * Threads (ruling R2): gpu_open runs on the main thread, where SDL wants its windows made; it
- * creates a hidden window and a GL context and releases the context there. gpu_replay and
- * gpu_frame run on the render thread (vdraw_consumer_start), which makes the context current at
- * its first call and keeps it. If that, or anything later, fails, the backend prints one line,
- * `carnevil: GPU renderer unavailable: <reason>; using the accurate picture`, asks for the
- * accurate picture (voodoo_render_request(0, 0)) and from then on ignores its batches.
+ * creates a hidden window and a GL context and releases the context there. It may run before
+ * the render thread starts (a GPU renderer asked for at the start) or while it runs (the menu
+ * switching to one): the backend counts as open only once gpu_open has finished, published to
+ * the render thread through an atomic, and until then gpu_replay and gpu_frame do nothing.
+ * gpu_replay and gpu_frame run on the render thread (vdraw_consumer_start), which makes the
+ * context current at its first call after the open and keeps it. If that, or anything later,
+ * fails, the backend prints one line, `carnevil: GPU renderer unavailable: <reason>; using the
+ * accurate picture`, asks for the accurate picture (voodoo_render_request(0, 0)) and from then
+ * on ignores its batches; gpu_failed then says so to any thread (the window's menu).
  *
  *   gpu_open: the window, the context (GL 3.3 core; on macOS 4.1 core, forward-compatible), the
  *     function table (gl.h), and trial render targets at scale (the brief's three RGBA8 colour
  *     targets and the GL_R32F aux target), so an incomplete framebuffer is found here. 0, or -1
- *     with the reason in err. CARNEVIL_GPU_FORCE_FAIL=1 makes it fail (a test's stand-in for a
- *     host without GL). CARNEVIL_GPU_DSTREAD=copy makes a draw read its destination through a
+ *     with the reason in err; 0 at once when already open. CARNEVIL_GPU_FORCE_FAIL=1 makes it
+ *     fail (a test's stand-in for a host without GL); CARNEVIL_GPU_FORCE_FAIL=late lets it
+ *     succeed and makes the render thread fail at its first batch instead (a test's stand-in
+ *     for a late GL failure). CARNEVIL_GPU_DSTREAD=copy makes a draw read its destination through a
  *     copy even where the driver has a texture barrier (gpu.c; a test's way to cover both).
  *     CARNEVIL_GPU_EXACT=1 takes the exact shader-read path for every draw that blends or
  *     depth-tests, instead of GL's blend and depth test (gpu.c's fast path, ruling R16).
@@ -33,7 +39,12 @@
  *   gpu_frame: the frame read at the VD_FRAME before the last one (one frame behind, so the
  *     read-back never waits on the GPU), through that frame's clut as 8-bit pens (the rule of
  *     voodoo_screen_hd), as 0x00RRGGBB, w by h (scale times the visible size each way). Returns
- *     the frame's number, or -1 when there is none (off, failed, not visible, more than cap).
+ *     the frame's number, or -1 when there is none (off, failed, not visible, more than cap,
+ *     or none read yet since the last reseed).
+ *   gpu_drawing (render thread): 1 while the backend is open, has not failed, and a GPU
+ *     VD_RESEED is in force, so a gpu_frame of -1 is only a frame not read back yet (the one
+ *     after a reseed), not the backend stopping.
+ *   gpu_failed (any thread): 1 once the backend has given up on the render thread.
  *   gpu_close: everything released (the thread calling it must be the only one using the
  *     context; the program itself ends without it).
  */
@@ -56,6 +67,8 @@ void gpu_replay(const struct vdraw_batch *b);
 struct vdraw_tri;
 void gpu_draw_triangle(const struct vdraw_tri *t);
 int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h);
+int gpu_drawing(void);
+int gpu_failed(void);
 void gpu_close(void);
 
 /* A test hook (tests/harness/gpu_driver.c; render thread, after gpu_replay): the texture cache's

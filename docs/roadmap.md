@@ -1,6 +1,6 @@
 # Roadmap and status
 
-Last updated: 29 November 2026.
+Last updated: 30 November 2026.
 
 ## Where things stand
 
@@ -57,11 +57,18 @@ Known open problems, in the order they will be taken:
 - The DCS2 sound board itself: its ADSP-2115 DSP and SDRC, adapted from MAME's BSD-3 sources, run the cabinet's sound EPROM and the sound program the game downloads. The start-up exchange passes (`DCS2: 0223`), the game's banks download, and the music the game streams through the sound FIFO plays, through SDL audio or into a `--wav` file.
 - Disk timing measured against MAME: file reads cost the IDE drive's time through the loader's sector cache, and a reading task sleeps in the game's scheduler while the rest runs, so the Umlaut loading screen keeps animating and runs its full length (about 12 seconds, as in MAME).
 
+**The GPU renderer** (done, display only; the first part of phase 2 in [how it works](how-it-works.md#two-phases))
+
+- Draw events: the software Voodoo emits each draw it has decoded, and a frame's events go as one batch to a render thread, so the enhanced picture is no longer drawn on the machine's thread. That removed the stutter at 2X: the machine's 99th-percentile frame time at 2X went from 16.7 ms to 7.3 ms, against 6.5 ms with the accurate picture (75 s of unpaced attract on an Apple M1 Pro).
+- The CPU enhanced renderer (2X, 4X) moved onto those events with its output unchanged, byte for byte.
+- The GPU backend (`runtime/ui/gpu/`): the card's buffers as OpenGL render targets, a texture cache, the pixel pipeline as one shader, GL's own blending and depth test where they give the card's result to within 2 a channel, and the shown buffer read back through the card's colour table. GPU 2X, GPU 4X and GPU NATIVE (the window's own resolution) in the options menu; a one-line fallback to the accurate picture where OpenGL cannot start. Measured costs and the picture's agreement with the CPU renderer are in [getting started](getting-started.md#playing-it-in-a-window).
+- Open: GPU 4X still has 28 frames over the 18.5 ms frame budget in an unpaced 75 s run (CPU 4X: about 190); GPU NATIVE's cost is not measured; the picture is shown by reading it back from the GPU, not drawn straight to the window. In CI the GPU tests run on Linux under Mesa's software renderer (llvmpipe); on macOS runners they skip when no GL context can be made.
+
 **M6: Linux.** The same code built and tested on Linux x86-64, both native and under WSL2 on a Windows PC.
 
 **M7: PlayStation 4.** The PS4 Linux build and a performance pass on its slow processor. Full speed is the pass mark.
 
-**After M7:** replace the game's built-in Glide graphics library with native OpenGL routines, then higher resolutions and widescreen.
+**After M7:** replace the game's built-in Glide graphics library with native OpenGL routines (phase 2's second part), then widescreen.
 
 ## What has been learned so far
 

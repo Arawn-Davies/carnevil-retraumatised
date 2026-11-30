@@ -20,11 +20,13 @@ int ui_open(int scale, int fullscreen, char *err, size_t errlen)
     return -1;
 }
 
-void ui_frame(const uint32_t *xrgb, int w, int h)
+int ui_frame(const uint32_t *xrgb, int number, int w, int h)
 {
     (void)xrgb;
+    (void)number;
     (void)w;
     (void)h;
+    return 0;
 }
 
 int ui_loop(void)
@@ -95,6 +97,16 @@ int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h)
     (void)w;
     (void)h;
     return -1;
+}
+
+int gpu_drawing(void)
+{
+    return 0;
+}
+
+int gpu_failed(void)
+{
+    return 0;
 }
 
 void gpu_close(void)
