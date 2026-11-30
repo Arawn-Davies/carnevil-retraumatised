@@ -70,6 +70,10 @@ int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h);
 int gpu_drawing(void);
 int gpu_failed(void);
 void gpu_close(void);
+/* gpu_say_unavailable (any thread): the one fallback line on stderr ("carnevil: GPU renderer
+ * unavailable: REASON; using the accurate picture", design decision 6), for an open that failed
+ * (window.c, from gpu_open's err) and a render-thread failure (gpu.c) alike. */
+void gpu_say_unavailable(const char *reason);
 /* gpu_renderer (after gpu_open, before gpu_close): the context's GL_RENDERER string, "" while
  * the backend is not open. For a test to name the GL implementation it ran on. */
 const char *gpu_renderer(void);

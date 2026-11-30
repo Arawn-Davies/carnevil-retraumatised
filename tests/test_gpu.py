@@ -8,7 +8,9 @@ The checks:
   backend (on a second thread, as the program's render thread runs it) and compares the two
   frames pixel for pixel. It needs a real GL context, so it runs with the platform's own SDL
   video driver (a hidden window; the dummy driver cannot make GL contexts) and skips with
-  "no GL context" where none can be made, or where the driver does not answer in time.
+  "no GL context" where none can be made, or where the driver does not answer in time; under
+  CARNEVIL_REQUIRE_GL=1 (the Linux CI job) every such skip is a failure instead. Its forcefail
+  scenario checks the fallback line with no GL context at all.
 - GpuTextureTest (the same driver, its tex* scenarios): the texture cache's GL textures, read
   back, against the card's own texel samples (tmu_texel), and its invalidation and LRU bound.
 - GpuTriangleTest (the same driver, its tris and texdraw scenarios): triangles through the
@@ -41,7 +43,7 @@ import unittest
 from tests import charness
 from tests import test_loader
 from tests.gamedata import requires_file, work_path
-from tests.test_window import DUMMY, ensure_sdl, window_program
+from tests.test_window import DUMMY, REQUIRE_GL, ensure_sdl, no_gl, window_program
 
 REPO = charness.REPO
 GPU_DIR = os.path.join(REPO, "runtime", "ui", "gpu")
@@ -105,16 +107,22 @@ def build_gpu_driver():
 
 def run_driver(test, scenario, scale, env=None):
     """The driver's output lines as a dict (first word: the rest), or skip with no GL. env:
-    variables added to the GL tests' environment."""
-    exe = build_gpu_driver()
+    variables added to the GL tests' environment. Under CARNEVIL_REQUIRE_GL=1 (test_window's
+    no_gl) every "no GL context" fails instead, as does a driver that cannot be built."""
+    try:
+        exe = build_gpu_driver()
+    except unittest.SkipTest as e:
+        if REQUIRE_GL:
+            test.fail(f"CARNEVIL_REQUIRE_GL=1, but gpu_driver could not be built: {e}")
+        raise
     try:
         res = subprocess.run([exe, scenario, str(scale)], capture_output=True, text=True,
                              timeout=120,
                              env=dict(GL_ENV, **(env or {}), CARNEVIL_WINDOW_HIDDEN="1"))
     except subprocess.TimeoutExpired:
-        test.skipTest("no GL context: gpu_driver did not answer in 120 s")
+        no_gl(test, "no GL context: gpu_driver did not answer in 120 s")
     if res.returncode == 3:
-        test.skipTest(res.stdout.strip())
+        no_gl(test, res.stdout.strip())
     test.assertEqual(res.returncode, 0, res.stdout + res.stderr)
     out = {line.split(" ", 1)[0]: line.split(" ", 1)[1] if " " in line else ""
            for line in res.stdout.splitlines()}
@@ -178,6 +186,28 @@ class GpuReadbackTest(unittest.TestCase):
                 self.assertEqual(out["gpu"], out["cpu"])
                 self.assertEqual(out["mismatch"], "0")
                 self.assertGreater(int(out["front"]), 1000)  # buffer 0 would differ
+
+    def test_force_fail_says_one_line(self):
+        """Review Focus 2 without game data (final review, Important 2): CARNEVIL_GPU_FORCE_FAIL=1
+        fails gpu_open before any GL call, so this runs with no GL context at all, and its reason
+        comes out in exactly one fallback line naming it; CARNEVIL_GPU_FORCE_FAIL=late (GL
+        needed) opens, then the render thread gives up at its first batch: exactly one line
+        naming it, gpu_failed set, the accurate picture asked for, and the next batch silent."""
+        out = run_driver(self, "forcefail", 2, {"CARNEVIL_GPU_FORCE_FAIL": "1"})
+        lines = [ln for ln in out["stderr"].splitlines() if "GPU renderer" in ln]
+        self.assertEqual(out["open"], "-1")
+        self.assertEqual(len(lines), 1, out["stderr"])
+        self.assertRegex(lines[0], FALLBACK)
+        self.assertIn("CARNEVIL_GPU_FORCE_FAIL=1", lines[0])
+        out = run_driver(self, "forcefail", 2, {"CARNEVIL_GPU_FORCE_FAIL": "late"})
+        lines = [ln for ln in out["stderr"].splitlines() if "GPU renderer" in ln]
+        if out["open"] != "0":
+            no_gl(self, "no GL context: " + (lines[0] if lines else out["stderr"]))
+        self.assertEqual(len(lines), 1, out["stderr"])
+        self.assertRegex(lines[0], FALLBACK)
+        self.assertIn("CARNEVIL_GPU_FORCE_FAIL=late", lines[0])
+        self.assertEqual(out["failed"], "1")
+        self.assertEqual(out["requested"], "0")
 
     def test_gpu_off_leaves_cpu_renderer(self):
         """With the backend switched off by a CPU renderer's reseed, a layout change whose
@@ -541,11 +571,11 @@ class GpuLfbMovieTest(unittest.TestCase):
                     env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1", CARNEVIL_RENDER=mode,
                              CARNEVIL_SNAP_DIR=snap, **extra))
             except subprocess.TimeoutExpired:
-                self.skipTest(f"no GL context: the windowed {mode} run did not finish in 900 s")
+                no_gl(self, f"no GL context: the windowed {mode} run did not finish in 900 s")
             self.assertEqual(res.returncode, 0, res.stderr[-2000:])
             self.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
             if "GPU renderer unavailable" in res.stderr:
-                self.skipTest("no GL context: " + res.stderr.strip().splitlines()[-1])
+                no_gl(self, "no GL context: " + res.stderr.strip().splitlines()[-1])
             path = os.path.join(snap, MOVIE_FRAME)
             self.assertTrue(os.path.exists(path), f"{name}: no {MOVIE_FRAME}")
             with open(path, "rb") as f:
@@ -596,11 +626,11 @@ class GpuLiveTraceTest(unittest.TestCase):
                                 env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1",
                                          CARNEVIL_RENDER="gpu2x", CARNEVIL_SNAP_DIR=snap))
         except subprocess.TimeoutExpired:
-            self.skipTest("no GL context: the windowed gpu2x run did not finish in 600 s")
+            no_gl(self, "no GL context: the windowed gpu2x run did not finish in 600 s")
         self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
         self.assertNotIn(SHOWN, r2.stderr)  # CARNEVIL_WINDOW_HIDDEN held
         if "GPU renderer unavailable" in r2.stderr:
-            self.skipTest("no GL context: " + r2.stderr.strip().splitlines()[-1])
+            no_gl(self, "no GL context: " + r2.stderr.strip().splitlines()[-1])
         sizes = set()
         for name in os.listdir(snap):
             with open(os.path.join(snap, name), "rb") as f:
@@ -673,11 +703,11 @@ def gl_run(test, exe, args, env, timeout, what):
         res = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout,
                              env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1", **env))
     except subprocess.TimeoutExpired:
-        test.skipTest(f"no GL context: the windowed {what} run did not finish in {timeout} s")
+        no_gl(test, f"no GL context: the windowed {what} run did not finish in {timeout} s")
     test.assertEqual(res.returncode, 0, res.stderr[-2000:])
     test.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
     if "GPU renderer unavailable" in res.stderr:
-        test.skipTest("no GL context: " + res.stderr.strip().splitlines()[-1])
+        no_gl(test, "no GL context: " + res.stderr.strip().splitlines()[-1])
     return res
 
 

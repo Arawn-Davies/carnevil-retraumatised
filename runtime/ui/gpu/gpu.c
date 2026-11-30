@@ -197,6 +197,12 @@ static int is_open(void)
 
 /* --- failure ------------------------------------------------------------------------------ */
 
+void gpu_say_unavailable(const char *reason)
+{
+    fprintf(stderr, "carnevil: GPU renderer unavailable: %s; using the accurate picture\n",
+            reason);
+}
+
 /* Give up on the render thread (design decision 6): one line, the accurate picture asked for,
  * every later batch ignored. */
 static void fail(const char *reason)
@@ -206,8 +212,7 @@ static void fail(const char *reason)
     g.failed = 1;
     atomic_store_explicit(&gave_up, 1, memory_order_relaxed);
     g.on = 0;
-    fprintf(stderr, "carnevil: GPU renderer unavailable: %s; using the accurate picture\n",
-            reason);
+    gpu_say_unavailable(reason);
     vhd_gpu_shows(0);
     voodoo_render_request(0, 0);
 }

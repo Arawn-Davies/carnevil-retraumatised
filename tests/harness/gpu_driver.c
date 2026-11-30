@@ -23,6 +23,12 @@
  *         on and then off by a CPU reseed; then a fill and a frame at a row pitch whose
  *         targets cannot be made. The backend is off, so it must do nothing: prints only
  *         `requested S`, the renderer then asked for (2: still the CPU's)
+ *   forcefail  gpu_open under CARNEVIL_GPU_FORCE_FAIL, as the window opens it. With =1 the open
+ *         fails before any GL call (so this needs no GL context) and its reason is said in the
+ *         fallback line (gpu_say_unavailable, as window.c's gpu_ready says it): prints `open -1`.
+ *         With =late the open succeeds and the render thread gives up at its first batch
+ *         (gpu.c's fail: the line, the accurate picture asked for, the next batch ignored):
+ *         prints `open 0`, `failed F` and `requested S` (the CPU 2x asked for before: 0 after)
  *   texdecodeF  the texture cache (texcache.c, through the gpu_texture_probe hook): a 256 x 256
  *         texture of format F with its nine mip levels, uploaded through the TMU's own texture
  *         writes (tmu_tex_write), even rows before the GPU reseed (seeded from its copy of the
@@ -1682,6 +1688,38 @@ static int tex_main(void)
     return 0;
 }
 
+/* --- the open-time and late fallbacks ------------------------------------------------------- */
+
+static void *late_thread(void *arg)
+{
+    (void)arg;
+    reseed(1);
+    frame(1);
+    frame(2);
+    replay_all(gpu_replay);
+    return NULL;
+}
+
+static int forcefail_main(void)
+{
+    char err[512];
+    pthread_t th;
+    if (gpu_open(scale, err, sizeof err) != 0) {
+        gpu_say_unavailable(err); /* as window.c's gpu_ready says it */
+        printf("open -1\n");
+        return 0;
+    }
+    printf("open 0\n");
+    voodoo_render_request(0, 2); /* the CPU 2x asked for: the give-up must ask for accurate */
+    if (pthread_create(&th, NULL, late_thread, NULL) != 0)
+        return 2;
+    pthread_join(th, NULL);
+    printf("failed %d\n", gpu_failed());
+    printf("requested %d\n", voodoo_hd_requested());
+    gpu_close();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     char err[512];
@@ -1692,13 +1730,17 @@ int main(int argc, char **argv)
                       strcmp(argv[1], "cpuswitch") != 0 && strncmp(argv[1], "tex", 3) != 0 &&
                       strcmp(argv[1], "tris") != 0 && strcmp(argv[1], "blend") != 0 &&
                       strcmp(argv[1], "depth") != 0 && strcmp(argv[1], "lfb") != 0 &&
-                      strcmp(argv[1], "census") != 0)) {
-        fprintf(stderr, "usage: gpu_driver fill|seed|swap|lfb|cpuswitch|tris|texdraw|blend|depth|"
-                        "texdecodeF|texrewrite|texage|texlru|texlevels SCALE\n");
+                      strcmp(argv[1], "census") != 0 && strcmp(argv[1], "forcefail") != 0 &&
+                      strcmp(argv[1], "restage") != 0)) {
+        fprintf(stderr, "usage: gpu_driver fill|seed|swap|lfb|restage|cpuswitch|forcefail|tris|"
+                        "texdraw|blend|depth|texdecodeF|texrewrite|texage|texpalette|texncc|"
+                        "texlru|texlevels SCALE\n");
         return 2;
     }
     scenario = argv[1];
     scale = atoi(argv[2]);
+    if (strcmp(scenario, "forcefail") == 0)
+        return forcefail_main();
     if (strncmp(scenario, "tex", 3) == 0 && !tris_scenario())
         return tex_main();
     for (uint32_t i = 0; i < 33; i++) { /* a curve, so the pens are not the identity */

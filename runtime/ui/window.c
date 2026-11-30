@@ -673,7 +673,7 @@ static int gpu_ready(int mode)
         return 0;
     if (gpu_open(mode_scale(mode), err, sizeof err) == 0)
         return 1;
-    fprintf(stderr, "carnevil: GPU renderer unavailable: %s; using the accurate picture\n", err);
+    gpu_say_unavailable(err);
     atomic_store_explicit(&gpu_unavailable, 1, memory_order_relaxed);
     return 0;
 }
