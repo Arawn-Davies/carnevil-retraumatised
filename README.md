@@ -24,9 +24,17 @@ game runs headless into its attract mode) are done; see the
 - **Timing faithful where the game depends on it:** disk reads cost what the board's IDE drive
   and the loader's cache cost, and a loading task sleeps while the rest of the game runs, as on
   the board, so loading screens and their speech run their full length.
+- **Enhanced and GPU renderers (display only):** besides the card's own 400 by 256, 16-bit
+  picture, the game can be shown with a dither filter, smooth or CRT scaling, or redrawn at 2x
+  or 4x in 24-bit colour, by the CPU or by the GPU through OpenGL. The game itself always runs
+  on the exact software Voodoo, so none of this changes what it does; the GPU's frames are
+  checked against the CPU renderer's. See
+  [getting started](docs/getting-started.md#playing-it-in-a-window).
+- **Input record and replay:** a window run's input can be recorded and replayed headless,
+  frame for frame, so a bug far into a game can be reproduced without playing to it again.
 
-The first level (Rickety Town) plays through. Known open problems: the music can stop
-before Evil Marie, and the second level may not load. See
+Levels 1 and 2 play through. Known open problem: the third level's load hangs (its sound plays
+but its picture never comes up). See
 `docs/superpowers/specs/` for the design and `docs/superpowers/plans/` for the plans.
 
 M2 put a runtime under the translated code: native stand-ins for the boot ROM's loader
@@ -93,8 +101,8 @@ $CARNEVIL_WORK/build/$(uname -s)-$(uname -m)/carnevil --disk work/carnevil.raw \
     --overlay work/run/carnevil.overlay --nvram work/run/carnevil.nvram --window --scale 3
 ```
 
-The game runs in a window at the arcade board's speed, with sound. The picture is scaled by
-whole factors into a 4:3 rectangle, nearest-neighbour, centred on black.
+The game runs in a window at the arcade board's speed, with sound. The picture fills the
+largest 4:3 rectangle that fits, centred on black; how it is drawn is set in the options menu.
 
 | | Mouse / keyboard | DualShock 4 / game controller |
 |---|---|---|
@@ -105,8 +113,10 @@ whole factors into a 4:3 rectangle, nearest-neighbour, centred on black.
 | Start | Enter or 1 | Options |
 | Options menu / pause | Esc | PS |
 
-The options menu (free play, auto-fire and its rate, crosshair, pad aim speed, full screen,
-quit) pauses the game. `--scale N`, `--fullscreen` and `--unpaced` adjust the window. `make sdl`
+The options menu pauses the game. It holds free play, auto-fire and its rate, the crosshair,
+pad aim speed, cheats (max health, infinite ammo, auto-reload), the dither filter, scaling
+(sharp, smooth, CRT), the renderer (accurate; 2x or 4x on the CPU; 2x, 4x or the window's own
+resolution on the GPU), full screen and quit. `--scale N`, `--fullscreen` and `--unpaced` adjust the window. `make sdl`
 downloads one pinned SDL2 release from libsdl.org and checks its SHA-256; without `WINDOW=1` the
 program has no SDL dependency and `--window` is one clean error. See
 [getting started](docs/getting-started.md#playing-it-in-a-window).

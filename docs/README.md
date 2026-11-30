@@ -29,6 +29,7 @@ Findings about the game's files and binary, written as the work goes. They hold 
 - [Hardware usage](analysis/hardware-usage.md): which hardware the game and the loader touch, measured statically and in MAME.
 - [DCS sound board](analysis/dcs-board.md): the Midway DCS board (ADSP-2115) and its emulation adapted from MAME, each finding marked read, measured, adapted or inferred.
 - [DCS handshake](analysis/dcs-handshake.md): what the game says to the sound board and what it expects back, measured in MAME.
+- [The GPU renderer's measured costs](analysis/gpu-renderer.md): frame time and wall time of every renderer over 75 seconds of attract mode, the machine thread's share with the GPU on, and what it means for the PS4.
 
 ## Working documents
 
@@ -40,3 +41,4 @@ These were written to drive the implementation with AI coding agents. They are p
 - [M2 plan](superpowers/plans/2026-11-19-carnevil-recomp-m2.md): milestone M2, the runtime.
 - [M3 plan](superpowers/plans/2026-11-20-carnevil-recomp-m3.md): milestone M3, the picture.
 - [M5 plan](superpowers/plans/2026-11-28-carnevil-dcs-audio.md): milestone M5, the DCS sound board.
+- [GPU renderer plan](superpowers/plans/2026-11-29-carnevil-gpu-renderer.md): the draw events, the render thread and the GPU renderer.

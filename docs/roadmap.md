@@ -4,12 +4,13 @@ Last updated: 30 November 2026.
 
 ## Where things stand
 
-M0 (extraction and analysis), M1 (the recompiler) and M2 (the runtime) are complete and summarised in the [M0](analysis/M0-report.md), [M1](analysis/M1-report.md) and [M2](analysis/M2-report.md) reports. Since then the picture (M3), input (M4) and the sound board (M5) have landed, and the game is **playable on macOS with sound**: attract mode, coin and Start, and the first level, Rickety Town, from the Umlaut loading screen to its boss. M3 to M5 have no milestone reports yet; their plans are in `docs/superpowers/plans/`, and the sound board's notes in [analysis/dcs-board.md](analysis/dcs-board.md) and [analysis/dcs-handshake.md](analysis/dcs-handshake.md).
+M0 (extraction and analysis), M1 (the recompiler) and M2 (the runtime) are complete and summarised in the [M0](analysis/M0-report.md), [M1](analysis/M1-report.md) and [M2](analysis/M2-report.md) reports. Since then the picture (M3), input (M4) and the sound board (M5) have landed, and the game is **playable on macOS with sound**: attract mode, coin and Start, and levels 1 and 2, which play through. Display options (the dither filter, scaling, the enhanced and GPU renderers), cheats and input record and replay have been added since. M3 to M5 have no milestone reports yet; their plans are in `docs/superpowers/plans/`, and the sound board's notes in [analysis/dcs-board.md](analysis/dcs-board.md) and [analysis/dcs-handshake.md](analysis/dcs-handshake.md).
 
 Known open problems, in the order they will be taken:
 
-- The in-level music can stop before Evil Marie (the grave pit), and the second level's load may not finish. Both look like a game task left waiting; `CARNEVIL_SOUND_LOG` ([getting started](getting-started.md#playing-it-in-a-window)) records what is needed to find it.
-- Levels after the first have not been played through yet, so a level may still meet something the port does not model (a `carnevil: stop:` line).
+- The third level's load hangs: its sound plays but its picture never comes up. It looks like a game task left waiting; `CARNEVIL_SOUND_LOG` and `CARNEVIL_INPUT_RECORD` ([getting started](getting-started.md#playing-it-in-a-window)) record what is needed to find it and to reproduce it without playing to it again.
+- The in-level music stopping before Evil Marie (the grave pit) has not been seen in recent runs.
+- Levels after the second have not been played through, so a level may still meet something the port does not model (a `carnevil: stop:` line).
 
 ## Milestones
 
@@ -45,11 +46,11 @@ Known open problems, in the order they will be taken:
 **M3: graphics** (done; report to come)
 
 - The Voodoo 1 in software: the rasteriser, the texture unit and the frame-buffer write modes, built on M2's frame buffer, following MAME's BSD-licensed Voodoo rules. Fed the writes MAME recorded from attract mode, it draws MAME's frames byte for byte, all but a pinned set of six frames of the closing fade.
-- An SDL2 window (SDL built project-local by `make sdl`), paced to the board's speed, with whole-factor 4:3 scaling.
+- An SDL2 window (SDL built project-local by `make sdl`), paced to the board's speed, with the picture in the largest 4:3 rectangle that fits, and the dither filter and sharp, smooth or CRT scaling as display options.
 
 **M4: input** (done)
 
-- Coin and Start, and the light gun on the mouse or a game controller (DualShock 4 tested): aim, fire, off-screen reload. Auto-fire, free play and an options menu on Esc; a drawn crosshair.
+- Coin and Start, and the light gun on the mouse or a game controller (DualShock 4 tested): aim, fire, off-screen reload. Auto-fire, free play, cheats (max health, infinite ammo, auto-reload) and an options menu on Esc; a drawn crosshair. Input record and replay (`CARNEVIL_INPUT_RECORD`, `CARNEVIL_INPUT_REPLAY`): a window run's input replays headless, frame for frame.
 
 **M5: sound** (done, with known problems above)
 
@@ -61,7 +62,8 @@ Known open problems, in the order they will be taken:
 - Draw events: the software Voodoo emits each draw it has decoded, and a frame's events go as one batch to a render thread, so the enhanced picture is no longer drawn on the machine's thread. That removed the stutter at 2X: the machine's 99th-percentile frame time at 2X went from 16.7 ms to 7.3 ms, against 6.5 ms with the accurate picture (75 s of unpaced attract on an Apple M1 Pro).
 - The CPU enhanced renderer (2X, 4X) moved onto those events with its output unchanged, byte for byte.
 - The GPU backend (`runtime/ui/gpu/`): the card's buffers as OpenGL render targets, a texture cache, the pixel pipeline as one shader, GL's own blending and depth test where they give the card's result to within 2 a channel, and the shown buffer read back through the card's colour table. GPU 2X, GPU 4X and GPU NATIVE (the window's own resolution) in the options menu; a one-line fallback to the accurate picture where OpenGL cannot start. Measured costs and the picture's agreement with the CPU renderer are in [getting started](getting-started.md#playing-it-in-a-window).
-- Open: GPU 4X still has 28 frames over the 18.5 ms frame budget in an unpaced 75 s run (CPU 4X: about 190); GPU NATIVE's cost is not measured; the picture is shown by reading it back from the GPU, not drawn straight to the window. In CI the GPU tests run on Linux under Mesa's software renderer (llvmpipe); on macOS runners they skip when no GL context can be made.
+- Measured costs (Apple M1 Pro, 75 s of unpaced attract mode, hidden window): the machine's 99th-percentile frame time is about 7 ms with 3 frames over the 18.5 ms budget at GPU 2X, GPU 4X and GPU NATIVE, against 5.9 ms and 3 at ACCURATE, and CPU 4X's 29.8 ms and 179. The machine thread's busy share with the GPU on was 86.5% against ACCURATE's 84.9%. The machine thread's work with the GPU on is ACCURATE's plus the draw events; the render thread still uses CPU for GL submission and read-back (41% busy here), which counts on the Jaguar. See [the GPU renderer's measured costs](analysis/gpu-renderer.md).
+- Open: the picture is shown by reading it back from the GPU, not drawn straight to the window; nothing has been measured on a Jaguar or on Mesa's Radeon driver; GPU NATIVE has not been measured at full screen. In CI the GPU tests run on Linux under Mesa's software renderer (llvmpipe) and on macOS under Apple's software renderer.
 
 **M6: Linux.** The same code built and tested on Linux x86-64, both native and under WSL2 on a Windows PC.
 

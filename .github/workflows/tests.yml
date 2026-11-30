@@ -4,14 +4,25 @@
 # runtime's device models and the C build, on Apple clang (macOS) and GCC (Linux).
 # The GPU renderer's tests (tests/test_gpu.py, through tests/harness/gpu_driver.c and the
 # SDL2 the tests build project-local) need a real GL context: on Linux, Mesa's software
-# renderer (llvmpipe) under a virtual X server (Xvfb) gives one; on macOS the tests skip with
+# renderer (llvmpipe) under a virtual X server (Xvfb) gives one, and CARNEVIL_REQUIRE_GL=1 makes
+# a missing one fail the job instead of skipping every GL test; on macOS the tests skip with
 # "no GL context" where the runner cannot make one.
+#
+# A change to documentation only (Markdown anywhere, or anything under docs/) does not run the
+# tests: no test reads the docs. main has no required status checks, so a skipped run blocks no
+# merge. A change that touches anything else runs them in full.
 name: tests
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
 
 permissions:
   contents: read
@@ -51,7 +62,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/work"
           if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a -s "-screen 0 1280x1024x24" make test CARNEVIL_WORK="$RUNNER_TEMP/work"
+            # CARNEVIL_REQUIRE_GL=1: a GL test that finds no GL context fails, not skips
+            CARNEVIL_REQUIRE_GL=1 xvfb-run -a -s "-screen 0 1280x1024x24" \
+              make test CARNEVIL_WORK="$RUNNER_TEMP/work"
           else
             make test CARNEVIL_WORK="$RUNNER_TEMP/work"
           fi

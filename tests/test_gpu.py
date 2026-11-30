@@ -8,7 +8,9 @@ The checks:
   backend (on a second thread, as the program's render thread runs it) and compares the two
   frames pixel for pixel. It needs a real GL context, so it runs with the platform's own SDL
   video driver (a hidden window; the dummy driver cannot make GL contexts) and skips with
-  "no GL context" where none can be made, or where the driver does not answer in time.
+  "no GL context" where none can be made, or where the driver does not answer in time; under
+  CARNEVIL_REQUIRE_GL=1 (the Linux CI job) every such skip is a failure instead. Its forcefail
+  scenario checks the fallback line with no GL context at all.
 - GpuTextureTest (the same driver, its tex* scenarios): the texture cache's GL textures, read
   back, against the card's own texel samples (tmu_texel), and its invalidation and LRU bound.
 - GpuTriangleTest (the same driver, its tris and texdraw scenarios): triangles through the
@@ -41,7 +43,7 @@ import unittest
 from tests import charness
 from tests import test_loader
 from tests.gamedata import requires_file, work_path
-from tests.test_window import DUMMY, ensure_sdl, window_program
+from tests.test_window import DUMMY, REQUIRE_GL, ensure_sdl, no_gl, window_program
 
 REPO = charness.REPO
 GPU_DIR = os.path.join(REPO, "runtime", "ui", "gpu")
@@ -105,16 +107,22 @@ def build_gpu_driver():
 
 def run_driver(test, scenario, scale, env=None):
     """The driver's output lines as a dict (first word: the rest), or skip with no GL. env:
-    variables added to the GL tests' environment."""
-    exe = build_gpu_driver()
+    variables added to the GL tests' environment. Under CARNEVIL_REQUIRE_GL=1 (test_window's
+    no_gl) every "no GL context" fails instead, as does a driver that cannot be built."""
+    try:
+        exe = build_gpu_driver()
+    except unittest.SkipTest as e:
+        if REQUIRE_GL:
+            test.fail(f"CARNEVIL_REQUIRE_GL=1, but gpu_driver could not be built: {e}")
+        raise
     try:
         res = subprocess.run([exe, scenario, str(scale)], capture_output=True, text=True,
                              timeout=120,
                              env=dict(GL_ENV, **(env or {}), CARNEVIL_WINDOW_HIDDEN="1"))
     except subprocess.TimeoutExpired:
-        test.skipTest("no GL context: gpu_driver did not answer in 120 s")
+        no_gl(test, "no GL context: gpu_driver did not answer in 120 s")
     if res.returncode == 3:
-        test.skipTest(res.stdout.strip())
+        no_gl(test, res.stdout.strip())
     test.assertEqual(res.returncode, 0, res.stdout + res.stderr)
     out = {line.split(" ", 1)[0]: line.split(" ", 1)[1] if " " in line else ""
            for line in res.stdout.splitlines()}
@@ -179,6 +187,42 @@ class GpuReadbackTest(unittest.TestCase):
                 self.assertEqual(out["mismatch"], "0")
                 self.assertGreater(int(out["front"]), 1000)  # buffer 0 would differ
 
+    def test_reseed_same_targets_new_staging(self):
+        """A reseed from 4x at a row pitch of 256 to 2x at 512 (gpu_driver's restage): the same
+        1024 x 512 targets, but four times the 1x raw LFB staging. The staging is made again for
+        the new pitch and rows (final review, T6 minor 2: it was kept with the targets, and the
+        next raw LFB write past its end was a heap overflow on the render thread), and raw
+        writes past the old staging's end read back equal to the CPU renderer's exactly."""
+        out = run_driver(self, "restage", 4)  # opened at 4x: trial targets of another size
+        pitch, rows, lpitch, lrows = map(int, out["staging"].split())
+        self.assertEqual((lpitch, lrows), (512, 256))
+        self.assertEqual((pitch, rows), (lpitch, lrows), "the staging is not the layout's")
+        self.assertEqual(out["cpu"], "800 512 1")
+        self.assertEqual(out["gpu"], out["cpu"])
+        self.assertEqual(out["mismatch"], "0")
+
+    def test_force_fail_says_one_line(self):
+        """Review Focus 2 without game data (final review, Important 2): CARNEVIL_GPU_FORCE_FAIL=1
+        fails gpu_open before any GL call, so this runs with no GL context at all, and its reason
+        comes out in exactly one fallback line naming it; CARNEVIL_GPU_FORCE_FAIL=late (GL
+        needed) opens, then the render thread gives up at its first batch: exactly one line
+        naming it, gpu_failed set, the accurate picture asked for, and the next batch silent."""
+        out = run_driver(self, "forcefail", 2, {"CARNEVIL_GPU_FORCE_FAIL": "1"})
+        lines = [ln for ln in out["stderr"].splitlines() if "GPU renderer" in ln]
+        self.assertEqual(out["open"], "-1")
+        self.assertEqual(len(lines), 1, out["stderr"])
+        self.assertRegex(lines[0], FALLBACK)
+        self.assertIn("CARNEVIL_GPU_FORCE_FAIL=1", lines[0])
+        out = run_driver(self, "forcefail", 2, {"CARNEVIL_GPU_FORCE_FAIL": "late"})
+        lines = [ln for ln in out["stderr"].splitlines() if "GPU renderer" in ln]
+        if out["open"] != "0":
+            no_gl(self, "no GL context: " + (lines[0] if lines else out["stderr"]))
+        self.assertEqual(len(lines), 1, out["stderr"])
+        self.assertRegex(lines[0], FALLBACK)
+        self.assertIn("CARNEVIL_GPU_FORCE_FAIL=late", lines[0])
+        self.assertEqual(out["failed"], "1")
+        self.assertEqual(out["requested"], "0")
+
     def test_gpu_off_leaves_cpu_renderer(self):
         """With the backend switched off by a CPU renderer's reseed, a layout change whose
         targets could not be made does nothing: no fallback line, and the CPU 2x renderer the
@@ -222,6 +266,36 @@ class GpuTextureTest(unittest.TestCase):
                     self.assertEqual(out[f"level{lod}"], f"{size} {size} 0 0",
                                      f"format {fmt} level {lod}: W H mismatch unknown")
                 self.assertEqual(out["builds"], "1")
+
+    def test_texture_decode_table_formats(self):
+        """test_texture_decode_matches_tmu for the formats that read a table, which the attract
+        census does not have (final review, T4 minor 2): format 1 (8-bit YIQ through NCC table
+        0) and format 5 (8-bit palette), with random tables written through the card's own
+        register writes; every texel of every level equals tmu_texel's point sample."""
+        for fmt in (1, 5):
+            with self.subTest(format=fmt):
+                out = run_driver(self, f"texdecode{fmt}", 1)
+                for lod in range(9):
+                    size = 256 >> lod
+                    self.assertEqual(out[f"level{lod}"], f"{size} {size} 0 0",
+                                     f"format {fmt} level {lod}: W H mismatch unknown")
+                self.assertEqual(out["builds"], "1")
+
+    def test_texture_table_change_invalidates(self):
+        """A palette (format 5) or NCC table 0 (format 1) texture cached for a draw, then the
+        table it reads changed with the texture's memory and base left as they were: the next
+        get rebuilds it, and its texels are the card's samples through the new table, not the
+        old (Review Focus 1's table path, final review, T4 minor 2). Then a change to only the
+        tables it does not read rebuilds nothing."""
+        n = 256 * 256
+        for scenario in ("texpalette", "texncc"):
+            with self.subTest(scenario=scenario):
+                out = run_driver(self, scenario, 1)
+                self.assertEqual(out["phase1"].split()[:2], ["1", "0"])
+                b2, new2, old2 = out["phase2"].split()
+                self.assertEqual((b2, new2), ("2", "0"))
+                self.assertGreater(int(old2), n // 2)  # the old table's texels differ
+                self.assertEqual(out["phase3"].split(), ["2", "0", "0"])
 
     def test_texture_rewrite_invalidates(self):
         """A texture cached for a draw, then new texels written into its range (VD_TEX_WRITE
@@ -541,11 +615,11 @@ class GpuLfbMovieTest(unittest.TestCase):
                     env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1", CARNEVIL_RENDER=mode,
                              CARNEVIL_SNAP_DIR=snap, **extra))
             except subprocess.TimeoutExpired:
-                self.skipTest(f"no GL context: the windowed {mode} run did not finish in 900 s")
+                no_gl(self, f"no GL context: the windowed {mode} run did not finish in 900 s")
             self.assertEqual(res.returncode, 0, res.stderr[-2000:])
             self.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
             if "GPU renderer unavailable" in res.stderr:
-                self.skipTest("no GL context: " + res.stderr.strip().splitlines()[-1])
+                no_gl(self, "no GL context: " + res.stderr.strip().splitlines()[-1])
             path = os.path.join(snap, MOVIE_FRAME)
             self.assertTrue(os.path.exists(path), f"{name}: no {MOVIE_FRAME}")
             with open(path, "rb") as f:
@@ -596,11 +670,11 @@ class GpuLiveTraceTest(unittest.TestCase):
                                 env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1",
                                          CARNEVIL_RENDER="gpu2x", CARNEVIL_SNAP_DIR=snap))
         except subprocess.TimeoutExpired:
-            self.skipTest("no GL context: the windowed gpu2x run did not finish in 600 s")
+            no_gl(self, "no GL context: the windowed gpu2x run did not finish in 600 s")
         self.assertEqual(r2.returncode, 0, r2.stderr[-2000:])
         self.assertNotIn(SHOWN, r2.stderr)  # CARNEVIL_WINDOW_HIDDEN held
         if "GPU renderer unavailable" in r2.stderr:
-            self.skipTest("no GL context: " + r2.stderr.strip().splitlines()[-1])
+            no_gl(self, "no GL context: " + r2.stderr.strip().splitlines()[-1])
         sizes = set()
         for name in os.listdir(snap):
             with open(os.path.join(snap, name), "rb") as f:
@@ -673,11 +747,11 @@ def gl_run(test, exe, args, env, timeout, what):
         res = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout,
                              env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1", **env))
     except subprocess.TimeoutExpired:
-        test.skipTest(f"no GL context: the windowed {what} run did not finish in {timeout} s")
+        no_gl(test, f"no GL context: the windowed {what} run did not finish in {timeout} s")
     test.assertEqual(res.returncode, 0, res.stderr[-2000:])
     test.assertNotIn(SHOWN, res.stderr)  # CARNEVIL_WINDOW_HIDDEN held
     if "GPU renderer unavailable" in res.stderr:
-        test.skipTest("no GL context: " + res.stderr.strip().splitlines()[-1])
+        no_gl(test, "no GL context: " + res.stderr.strip().splitlines()[-1])
     return res
 
 
@@ -686,7 +760,8 @@ class GpuFrameTest(unittest.TestCase):
     oracle), through windowed --unpaced runs on the same fresh seed files (overlay and NVRAM
     created by each run), snapshots from CARNEVIL_SNAP_DIR."""
 
-    def window_run(self, d, name, seconds, env):
+    def window_run(self, d, name, seconds, env, trace=None):
+        """The run's snapshot folder; trace: a --trace file for it too."""
         exe = window_program()
         raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
         w = os.path.join(d, name)
@@ -694,9 +769,22 @@ class GpuFrameTest(unittest.TestCase):
         os.makedirs(snap)
         gl_run(self, exe, ["--disk", raw, "--sound-rom", rom, "--seconds", str(seconds),
                            "--quiet", "--window", "--unpaced", "--overlay", w + "/ov",
-                           "--nvram", w + "/nv"],
+                           "--nvram", w + "/nv"] + (["--trace", trace] if trace else []),
                dict(env, CARNEVIL_SNAP_DIR=snap), 1800, name)
         return snap
+
+    def headless_trace(self, d, seconds):
+        """A headless run's trace bytes (the windowed runs' disk and sound ROM, fresh files)."""
+        exe = window_program()
+        raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
+        h = os.path.join(d, "headless")
+        os.makedirs(h)
+        res = subprocess.run([exe, "--disk", raw, "--sound-rom", rom, "--seconds", str(seconds),
+                              "--quiet", "--overlay", h + "/ov", "--nvram", h + "/nv",
+                              "--trace", h + "/t"], capture_output=True, text=True, timeout=1800)
+        self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+        with open(h + "/t", "rb") as f:
+            return f.read()
 
     @requires_file("carnevil.raw")
     @requires_file("sound102.u95")
@@ -748,13 +836,19 @@ class GpuFrameTest(unittest.TestCase):
         there; the window's drop of older frames (ui.h) acts on a switch the other way, from
         the card's picture to the GPU's. CARNEVIL_SNAP_RESIZE=1 snaps each frame whose size
         differs from the last one taken, so a 1x frame let in would add a snapshot that is
-        not an every-270th one."""
+        not an every-270th one. The run's trace is a headless run's, byte for byte (design
+        decision 1 across mid-run switches: vhd_apply's copy of the card, the sink swap and the
+        drain change nothing the guest does; final review, T2 minor 5)."""
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
+        trace = os.path.join(d, "switch.trace")
         snap = self.window_run(d, "switch", 36, {"CARNEVIL_RENDER": "gpu2x",
                                                  "CARNEVIL_RENDER_SCRIPT":
                                                      "gpu2x@0,gpu4x@15,accurate@30",
-                                                 "CARNEVIL_SNAP_RESIZE": "1"})
+                                                 "CARNEVIL_SNAP_RESIZE": "1"}, trace)
+        with open(trace, "rb") as f:
+            self.assertEqual(f.read(), self.headless_trace(d, 36),
+                             "the trace differs from a headless run's")
         shots = sorted((int(n[:5]), ppm_pixels(os.path.join(snap, n))[:2])
                        for n in os.listdir(snap))
         start = next((i for i, (_, size) in enumerate(shots) if size == (798, 512)), None)

@@ -70,6 +70,10 @@ int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h);
 int gpu_drawing(void);
 int gpu_failed(void);
 void gpu_close(void);
+/* gpu_say_unavailable (any thread): the one fallback line on stderr ("carnevil: GPU renderer
+ * unavailable: REASON; using the accurate picture", design decision 6), for an open that failed
+ * (window.c, from gpu_open's err) and a render-thread failure (gpu.c) alike. */
+void gpu_say_unavailable(const char *reason);
 /* gpu_renderer (after gpu_open, before gpu_close): the context's GL_RENDERER string, "" while
  * the backend is not open. For a test to name the GL implementation it ran on. */
 const char *gpu_renderer(void);
@@ -105,5 +109,8 @@ void gpu_draw_paths(unsigned long out[2]);
 /* A test hook (render thread): the texture cache's generation moved on by `writes`, as if that
  * many texture writes had landed outside every cached texture (texcache_age). */
 void gpu_texture_age(uint64_t writes);
+/* A test hook (render thread): the row pitch and rows the raw LFB staging was made for (out[0],
+ * out[1]; 0 with none) and the layout's (out[2], out[3]), which it must hold. */
+void gpu_lfb_staging(uint32_t out[4]);
 
 #endif
