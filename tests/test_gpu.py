@@ -108,7 +108,8 @@ def run_driver(test, scenario, scale, env=None):
     exe = build_gpu_driver()
     try:
         res = subprocess.run([exe, scenario, str(scale)], capture_output=True, text=True,
-                             timeout=120, env=dict(GL_ENV, **(env or {})))
+                             timeout=120,
+                             env=dict(GL_ENV, **(env or {}), CARNEVIL_WINDOW_HIDDEN="1"))
     except subprocess.TimeoutExpired:
         test.skipTest("no GL context: gpu_driver did not answer in 120 s")
     if res.returncode == 3:

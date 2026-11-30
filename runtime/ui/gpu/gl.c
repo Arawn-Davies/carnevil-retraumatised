@@ -10,6 +10,7 @@
 #include "gl.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct gl_table gl;
@@ -87,6 +88,14 @@ int gl_create(struct gl_ctx *c, char *err, size_t errlen)
     };
     char why[256] = "";
     memset(c, 0, sizeof *c);
+    {
+        /* CARNEVIL_WINDOW_HIDDEN=1 (tests, window.c): on macOS a background app, no Dock icon
+         * and no activation, where this is the first to start SDL's video (gpu_driver); the
+         * hint must precede the video init, and the window below is hidden anyway */
+        const char *hid = getenv("CARNEVIL_WINDOW_HIDDEN");
+        if (hid && strcmp(hid, "1") == 0)
+            SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+    }
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
         snprintf(err, errlen, "cannot start SDL video (%s)", SDL_GetError());
         return -1;
