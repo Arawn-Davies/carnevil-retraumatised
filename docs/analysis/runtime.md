@@ -15,6 +15,15 @@ of that code as of commit `e50f325`, not evidence about the machine: each sectio
 source file or files it describes, and names the test that checks a behaviour where one
 exists. A behaviour with no test named has none that this note knows of.
 
+The note was written at M2, and its sections describe the machine as M2 left it. Later work
+added to it without changing the game's view of it: the Voodoo's rasteriser and texture unit
+(M3), the SDL window, input and audio (M3, M4), real-time pacing, the DCS2 sound board run on
+its own ADSP-2115 from the cabinet's EPROM (M5, `--sound-rom`), the enhanced and GPU renderers
+fed by draw events on a render thread, and input record and replay. Where a section's
+statement is M2's alone (the dropped drawing, the sound responder, no input), it now says
+so, and [getting-started](../getting-started.md) and the [DCS board note](dcs-board.md)
+describe what runs today.
+
 ## The pieces
 
 Everything is C11 with POSIX threads, built with the flags of the [recompiler](recompiler.md)
@@ -46,7 +55,11 @@ way):
   DAC and the command dispatch), `voodoo_video.c` (its video timing, retrace and swaps),
   `voodoo_pci.c` (its PCI configuration), `voodoo_fb.c` (its frame buffer and drawing),
   `voodoo_tmu.c` (its texture unit), `gun.c`, `misc.c` (the sound FIFO, the register at
-  0x17F00000, `hw_reset`), `dcs_stub.c` (the DCS sound board's responder), `hw.h`.
+  0x17F00000, `hw_reset`), `dcs.c` (the DCS sound board's responder, `dcs_stub.c` in M2), `hw.h`.
+  M3 and M5 added `voodoo_pix.c` (the pixel pipeline), `voodoo_screen.c` (the output stage),
+  `voodoo_hd.c` (the CPU enhanced renderer), `vdraw.c` (the draw events and their batches for
+  the render thread), and `adsp2115.c` with `adsp2115_ops.h` (the sound board's processor,
+  adapted from MAME).
 
 The layering rule (`machine.h`'s top comment, checked by `tests/test_whole_image.py`,
 `test_layering`): `runtime/core` and `runtime/include` include nothing from `runtime/hw` or
@@ -55,7 +68,10 @@ both. What a device needs of the loader goes through a function in `hw.h`: the b
 CMOS through `cmos_byte`, which the loader provides, and the sound board's `dcs_ioctl` returns
 the reason it refuses a request, on which the loader's `ioasic:` driver stops with the call.
 - `runtime/main/`: `carnevil.c` (options, start-up, the run) and `trace.c` (the observers and
-  the trace file).
+  the trace file). Later: `frames.c` (the frame dumps) and `pace.c` (real-time pacing).
+- `runtime/ui/`: added after M2. `window.c` (the SDL window, input, the options menu and the
+  render thread), `audio.c`, `dither_filter.c`, and `gpu/` (the OpenGL renderer);
+  `window_none.c` stands in when the program is built without `WINDOW=1`.
 - `runtime/stub/`: M1's stub runtimes (`game_stub`, `smoke`, `replay`), unchanged in purpose.
 
 Each header and each `.c` file starts with a comment that gives its rules and the document
@@ -196,8 +212,8 @@ than an honest miss). The reason is a wait the port does not model, not the cloc
 
 - The largest unexplained interval is between console lines 12 ("400x256 54Hz") and 13 ("screen
   resolution"): MAME takes 4.097 s there, the port 0.084 s, a 4.013 s wait the port skips. It is
-  the sound board's boot: the game polls the DCS, and the DCS stand-in (`runtime/hw/dcs_stub.c`,
-  M2's responder) answers at once instead of after the board's ~4 s start-up, so the port runs
+  the sound board's boot: the game polls the DCS, and the DCS stand-in (M2's responder, then
+  `runtime/hw/dcs_stub.c`, now the no-ROM path of `dcs.c`) answers at once instead of after the board's ~4 s start-up, so the port runs
   far fewer poll iterations than MAME between the two lines. This is a hardware boot delay, not a
   per-slot or per-instruction cost, so it cannot be charged with the measured costs this task
   adds; it is for the DCS model to time, not the clock. From line 13 on the port is seconds
@@ -398,7 +414,8 @@ addresses, so a bad pointer from the game goes to the bus and stops there.
   on the virtual clock. A one-shot reads exactly 0x13FFFFEC once it has run out, a periodic
   timer wraps with its period (read), and a stopped timer holds its value (inferred).
 - **IOASIC** (`dev_ioasic.c`): the four input ports at their no-input values, 0xBDFE and
-  0xFFFF three times (measured, `inputs.txt`), which `ioasic_set_inputs` can replace; INTCTL;
+  0xFFFF three times (measured, `inputs.txt`), which `ioasic_set_inputs` can replace and the
+  window's coin and Start presses override live; INTCTL;
   INTSTAT and the sound-board commands, which go to the DCS responder (below).
 - **`pci:` and the GT64010** (`dev_sysctrl.c`): ioctl 0x7301 on the registers of DMA channel
   0, with the three control values the game writes (measured). The enable write walks the
@@ -462,13 +479,15 @@ RAM the loader's TLB maps), kseg2 and kseg3 stop, as they would raise a TLB exce
 board. Then:
 
 - **0x08000000 to 0x08FFFFFF: the Voodoo** (below).
-- **0x13000000: the sound FIFO.** Word writes only; the words are counted and fill the
-  responder's FIFO state, and are otherwise dropped (`misc.c`).
+- **0x13000000: the sound FIFO.** Word writes only; the words are counted and passed to
+  `dcs_fifo_write` (`misc.c`). Without `--sound-rom` they fill the responder's FIFO state and
+  are otherwise dropped; with it the real board drains the FIFO.
 - **0x16100000 + 4n: CMOS byte n**, read with `lbu` only (the game's CRC loop at 0x801458C0,
   measured and read). A direct write stops: the game writes the CMOS only through `cmos:`.
 - **0x16800000 to 0x1680001F: the gun.** The eight byte registers return the values MAME's
-  gun gave with no input; the `sw` at offset 0 and the `sb` at offset 4 are accepted with no
-  effect (measured, `hardware-usage.md`, "Measured values the runtime answers with").
+  gun gave with no input unless the window (or a replayed input recording) supplies an aim,
+  which `gun_latch` takes once per frame at the retrace; the `sw` at offset 0 and the `sb` at
+  offset 4 are accepted with no effect (measured, `hardware-usage.md`, "Measured values the runtime answers with").
 - **0x17F00000**: a byte register starting at 0x0E, the value the game's one read returned
   (measured), keeping what is written.
 - Anything else stops, naming the address, size, direction, value and the pc as last stored.
@@ -514,11 +533,13 @@ with its mark and its source file.
   dropped, and the buffer it would have drawn into is flagged; an LFB write in a mode the
   model does not implement is counted and dropped the same way. An LFB read of a flagged
   buffer, or of a pixel nothing modelled has written since reset, stops. This is how start-up
-  works without M3's renderer: the game's three start-up checks read back pixels the card
-  drew (measured), and all 258 of their triangles are of the drawable kind. In the 150 s
+  worked in M2, before the renderer: the game's three start-up checks read back pixels the
+  card drew (measured), and all 258 of their triangles are of the drawable kind. In M2's 150 s
   attract run every one of the 126,984 later triangles and every movie-frame LFB write was
   dropped, fastfills were drawn, and no LFB read met a flagged buffer (the run would have
-  stopped) (the port's run, its trace totals).
+  stopped) (the port's run, its trace totals). Since M3 the pixel pipeline (`voodoo_pix.c`) and
+  the texture unit draw those triangles and writes (the trace's `dropped` lines are zero, see
+  above); the rule remains for any mode they do not implement.
 - **Video timing** (`voodoo_video.c`, with the swaps). The card owns the vertical retrace, which is
   the board's VBLANK. It has none until the game programs hSync, vSync, backPorch and
   videoDimensions; then the frame is 291 rows at 15,750 Hz, 18,476,190 ns, and the retrace 4 rows,
@@ -540,8 +561,9 @@ release with the memory FIFO off have no test.
 
 ### The DCS responder
 
-The DCS sound board has its own ADSP-2115 processor, which M5 will emulate. M2 has a
-responder instead (`dcs_stub.c`, reference [dcs-handshake](dcs-handshake.md)): a state machine
+The DCS sound board has its own ADSP-2115 processor, which a run with `--sound-rom` emulates
+([dcs-board](dcs-board.md)). Without it, and in M2, a responder stands in (`dcs.c`, once
+`dcs_stub.c`, reference [dcs-handshake](dcs-handshake.md)): a state machine
 over the words the game sends through the `ioasic:` sound ioctls (a reset through SOUNDCTL,
 the boot loader's 0x001A blocks and 0x002A, the program's 0x55D0 and 0x55D1 blocks, 0x55D4 and
 the commands without a reply). A block's reply is the 16-bit sum of its data words (a rule
@@ -638,8 +660,9 @@ messages of the clock, interrupt and exception code are checked by `test_stop_pa
 the stand-ins and devices by the stop tests named in their sections.
 
 A stop is therefore the expected result of driving the game anywhere attract mode with a
-blank NVRAM and no input did not go in MAME: play, a coin, the operator menus, a long run
-whose later states were never measured. The message names what to model next.
+blank NVRAM and no input did not go in MAME: the operator menus, a long run whose later
+states were never measured. Attract mode and levels 1 and 2 have been run through without
+one; the third level's load hangs rather than stopping. The message names what to model next.
 
 ## Reading a trace
 
@@ -687,19 +710,22 @@ with `loader-first.txt`, in order; never by time.
   code, with a test in the owning test file. Until the evidence exists, the request stops.
 - `make carnevil` builds the program, `make carnevil-ubsan` the same under the undefined
   behaviour sanitizer; `tests/test_boot.py` runs the game for 150 s and compares it with
-  MAME (18 tests, skipped without the game data).
+  MAME (the tests of that file, skipped without the game data).
 - State lives in one struct per file, reset by the file's reset function; the four resets of
   the start-up are the only order that matters (above).
-- Only one thread runs at a time, so the runtime has no locks besides the baton. Anything that
-  would run on its own thread (M3's window, M5's sound processor) needs a lock or a hand-off
-  of its own.
+- Only one thread of the game runs at a time (the baton). The threads outside it (the window's
+  and audio's, the render thread) hand over through their own means: the aim word `gun_pending`,
+  the PCM ring, the window's lock and the batches of `vdraw.h`. Anything else that would run
+  on its own thread needs a lock or a hand-off of its own.
 
 ## What the runtime does not do
 
-- Draw a picture, play sound, or take input: the Voodoo draws only what the start-up checks
-  read back, the DCS is a responder, the guns and ports return their no-input values.
-- Run at the board's pace or in real time: the clock is virtual and its pace is not the
-  board's (above).
+- As M2 left it, draw a picture, play sound, or take input: the Voodoo drew only what the
+  start-up checks read back, the DCS was a responder, the guns and ports returned their
+  no-input values. Today all three exist (see the paragraph at the top); a headless run
+  without `--sound-rom` and `--window` is still M2's view of the machine.
+- Run in real time on its own: the clock is virtual, and only `--window` (`pace.c`) holds the
+  machine back to the board's speed.
 - Model the IDE controller, the GT64010's PCI side and its other DMA channels, the UART, the
   security PIC as registers: the stand-ins replace the loader that drove them.
 - Anything attract mode with a blank NVRAM did not reach in MAME: such a request stops.

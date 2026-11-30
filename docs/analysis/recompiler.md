@@ -84,7 +84,7 @@ The generated C, the interpreter and any runtime share one header.
   RAM is read and written with `memcpy`, little-endian; a big-endian host is a compile error.
   Every other address, an access that straddles the end of RAM included, goes to the runtime's
   `bus_read` and `bus_write`. This is where the Voodoo, the gun, the sound FIFO and the CMOS
-  will be modelled. Alignment is not checked: an unaligned access is performed, where the
+  are modelled. Alignment is not checked: an unaligned access is performed, where the
   board would raise an address error.
 - **Arithmetic helpers** (`rc_*`), one per operation whose C is not a plain operator:
   division, multiplication into `hi`/`lo`, the FP register getters and setters, FP divide
