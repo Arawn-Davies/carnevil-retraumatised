@@ -28,8 +28,9 @@ game runs headless into its attract mode) are done; see the
   picture, the game can be shown with a dither filter, smooth or CRT scaling, or redrawn at 2x
   or 4x in 24-bit colour, by the CPU or by the GPU through OpenGL. The game itself always runs
   on the exact software Voodoo, so none of this changes what it does; the GPU's frames are
-  checked against the CPU renderer's. See
-  [getting started](docs/getting-started.md#playing-it-in-a-window).
+  checked against the CPU renderer's. [Display modes](docs/display-modes.md) shows every mode
+  on the same frame; [getting started](docs/getting-started.md#playing-it-in-a-window) has the
+  options.
 - **Input record and replay:** a window run's input can be recorded and replayed headless,
   frame for frame, so a bug far into a game can be reproduced without playing to it again.
 
@@ -116,8 +117,9 @@ largest 4:3 rectangle that fits, centred on black; how it is drawn is set in the
 The options menu pauses the game. It holds free play, auto-fire and its rate, the crosshair,
 pad aim speed, cheats (max health, infinite ammo, auto-reload), the dither filter, scaling
 (sharp, smooth, CRT), the enhanced renderers' texture filter (smooth or authentic), texture
-upscale (off, 2x, 4x) and backdrop upscale (off, on), the renderer (accurate; 2x or 4x on the CPU; 2x, 4x or the window's own resolution on the GPU),
-full screen and quit. `--scale N`, `--fullscreen` and `--unpaced` adjust the window. `make sdl`
+upscale (off, 2x, 4x) and backdrop upscale (off, on), the renderer (accurate; 2x or 4x on the
+CPU; 2x, 4x or the window's own resolution on the GPU), full screen and quit
+([what each looks like](docs/display-modes.md)). `--scale N`, `--fullscreen` and `--unpaced` adjust the window. `make sdl`
 downloads one pinned SDL2 release from libsdl.org and checks its SHA-256; without `WINDOW=1` the
 program has no SDL dependency and `--window` is one clean error. See
 [getting started](docs/getting-started.md#playing-it-in-a-window).
