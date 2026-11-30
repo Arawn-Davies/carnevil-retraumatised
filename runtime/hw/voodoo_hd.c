@@ -15,7 +15,10 @@
  *     tmu_iter_start_hd and tmu_texel_hd, on the event's TMU snapshot and this renderer's own
  *     copy of the texture memory, kept by the VD_TEX_WRITE events); under the smooth texture
  *     filter (voodoo_texfilter, display only) a texture the card point-samples is sampled
- *     bilinearly and key-aware instead (tmu_texel_taps, pix_draw_hd_taps);
+ *     bilinearly and key-aware instead (tmu_texel_taps, pix_draw_hd_taps); under the texture
+ *     upscale (voodoo_texupscale, display only) a magnified texture's base level is read
+ *     upscaled, from this renderer's own cache of them (vup_get, voodoo_upscale.c, kept by the
+ *     same VD_TEX_WRITE events: tmu_texel_up);
  *   - an LFB write through the pipeline is that pixel through pix_draw_hd in every sample.
  *
  * The shadow is indexed by the card's own pixel index, sample k of pixel p at p * S*S + k

@@ -21,7 +21,9 @@
  *     the texture's colour, or alpha bit 0 clear under the alpha mask on the texture's alpha) is
  *     never mixed with the others: between the two classes an output texel is one or the other
  *     whole (the larger area), its colour copied exactly, so a keyed output texel still matches
- *     the key bit for bit and an opaque one carries no trace of the key colour. Within the
+ *     the key bit for bit and an opaque one carries no trace of the key colour. A texel the
+ *     draw's alpha test fails (where it tests the texture's alpha) is keyed the same way, so a
+ *     tested-away halo never tints the sprite's edge. Within the
  *     opaque class colours mix with their alpha as weight (premultiplied), so the RGB of a
  *     transparent texel (alpha 0, which the alpha test or blend hides) never tints its
  *     neighbours; the alpha itself mixes, so an alpha-tested edge follows the smoothed shape.
@@ -48,9 +50,26 @@ struct tpx {
     int cls;
 };
 
+/* The alpha test's function (alphaMode bits 1 to 3) on alpha a against ref. */
+static int alpha_pass(uint32_t fn, uint32_t a, uint32_t ref)
+{
+    switch (fn) {
+    case 1: return a < ref;
+    case 2: return a == ref;
+    case 3: return a <= ref;
+    case 4: return a > ref;
+    case 5: return a != ref;
+    case 6: return a >= ref;
+    case 7: return 1;
+    default: return 0;
+    }
+}
+
 static int is_keyed(const struct tex_up_keying *k, const uint8_t *p)
 {
     if (k->chroma && ((uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2]) == k->key)
+        return 1;
+    if (k->atest && !alpha_pass(k->afunc, p[3], k->aref))
         return 1;
     return k->amask && !(p[3] & 1u);
 }
@@ -285,6 +304,10 @@ void tex_up_keying_of(const struct tmu_snapshot *s, const struct pix_modes *m,
         k->chroma = (m->fbz & 0x2u) && (m->cp & 3u) == 1u;
         k->key = k->chroma ? m->chromakey & 0xFFFFFFu : 0;
         k->amask = (m->fbz & 0x2000u) && ((m->cp >> 2) & 3u) == 1u;
+        /* the alpha test likewise, where the alpha it tests is the texture's */
+        k->atest = (m->alpha & 1u) && ((m->cp >> 2) & 3u) == 1u;
+        k->afunc = k->atest ? (m->alpha >> 1) & 7u : 0;
+        k->aref = k->atest ? (m->alpha >> 24) & 0xFFu : 0;
     }
     k->clamp_s = (s->texmode >> 6) & 1u;
     k->clamp_t = (s->texmode >> 7) & 1u;

@@ -529,7 +529,17 @@ static const char LFB_FS[] =
     "        g_c[j] = c;\n"
     "        g_y[j] = yuv(c);\n"
     "    }\n"
+    /* the edge-aware bilinear base (voodoo_upscale.c's base): the pixel and its three
+     * neighbours toward the sample, each neighbour's weight cut by its colour distance */
+    "    vec2 o = pos - 0.5, f = abs(o);\n"
+    "    int sx = o.x < 0.0 ? -1 : 1, sy = o.y < 0.0 ? -5 : 5;\n"
+    "    int nq[3] = int[3](12 + sx, 12 + sy, 12 + sx + sy);\n"
+    "    float wq[3] = float[3](f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);\n"
     "    vec4 col = e;\n"
+    "    for (int q = 0; q < 3; q++) {\n"
+    "        float s = wq[q] * max(0.0, float(2400 - dist(g_y[12], g_y[nq[q]]))) / 2400.0;\n"
+    "        col += s * (g_c[nq[q]] - e);\n"
+    "    }\n"
     "    float h = 1.0 / float(u_scale);\n"
     "    for (int r = 0; r < 4; r++) {\n"
     "        ivec3 E = Y(r, 0, 0), F = Y(r, 1, 0), H = Y(r, 0, 1), I = Y(r, 1, 1);\n"

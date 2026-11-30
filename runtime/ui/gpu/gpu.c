@@ -47,6 +47,12 @@
  * triangle, a fastfill, a pipeline LFB write, the frame), each dirty rectangle is uploaded to a
  * 1x texture and drawn as one quad over the target at scale, every sample taking its pixel,
  * nearest, the pixels never written discarded. No arithmetic: the movie's pixels are the CPU's.
+ * Under the backdrop upscale (voodoo_backdrop_upscale, display only, scale 2 or more) the colour
+ * quad instead draws each sample through shaders.c's edge-directed magnifier over the staged
+ * pixels of the same flush (the depth stays per pixel, so the triangles drawn over the backdrop
+ * test against the card's own values); the CPU renderer has no staging and replicates them.
+ * Under the texture upscale (voodoo_texupscale) a triangle's texture comes with its upscaled
+ * base level (texcache_get_up) on unit 4.
  * A pipeline LFB write is one point of the triangle program over its pixel's S x S samples.
  *
  * A triangle (gpu_draw_triangle) is one draw of shaders.c's program into its colour target.
@@ -1517,6 +1523,11 @@ int gpu_quadlod_probe(void)
 void gpu_draw_paths(unsigned long out[2])
 {
     out[0] = g.paths[0], out[1] = g.paths[1];
+}
+
+void gpu_upscale_stats(unsigned long out[5])
+{
+    texcache_up_stats(out);
 }
 
 void gpu_texture_age(uint64_t writes)

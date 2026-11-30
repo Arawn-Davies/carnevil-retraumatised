@@ -28,8 +28,10 @@
  */
 #include "texcache.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define PAGE_SHIFT 6
 #define PAGE_BYTES (1u << PAGE_SHIFT)
@@ -75,12 +77,25 @@ static struct {
     uint8_t *upsrc, *upstage; /* the base level decoded, and its upscaled levels */
     size_t upbytes;          /* the upscaled textures' bytes held */
     unsigned long up_builds, up_evictions;
+    uint64_t up_ns, up_max_ns; /* the host time the upscales took, all and the longest */
     struct entry e[TEXCACHE_ENTRIES];
     int bucket[BUCKETS];
     int head, tail, count, used; /* the LRU list (head the most recent); slots ever taken */
     int freed[TEXCACHE_ENTRIES], nfreed; /* taken slots given back */
     unsigned long builds;
 } c;
+
+/* The upscale's figures as texcache_up_stats reports them, published by the render thread
+ * after each upscaled build so another thread (the end of a run's frame stats) can read them. */
+static _Atomic unsigned long up_stat[5];
+
+static void publish_up_stats(void)
+{
+    unsigned long v[5] = {c.up_builds, c.up_evictions, (unsigned long)(c.upbytes >> 20),
+                          (unsigned long)(c.up_ns / 1000000u), (unsigned long)(c.up_max_ns / 1000u)};
+    for (int i = 0; i < 5; i++)
+        atomic_store_explicit(&up_stat[i], v[i], memory_order_relaxed);
+}
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n)
 {
@@ -226,6 +241,8 @@ static void build_up(int i, const struct tmu_snapshot *s, const struct pix_modes
     int w, h, n = (int)e->k.up_n, k = n == 4 ? 2 : 1;
     size_t bytes;
     uint8_t *out[2];
+    struct timespec t0, t1;
+    uint64_t ns;
     drop_up(e);
     e->upk = -1; /* tried: none unless built below */
     if (!n || !c.upsrc)
@@ -238,6 +255,7 @@ static void build_up(int i, const struct tmu_snapshot *s, const struct pix_modes
             drop_up(&c.e[j]);
             c.up_evictions++;
         }
+    timespec_get(&t0, TIME_UTC);
     out[0] = c.upstage;
     out[1] = c.upstage + 4u * (size_t)w * (size_t)h * (size_t)n * (size_t)n;
     if (tex_up_levels(s, m, c.upsrc, w, h, n, out) != 0)
@@ -257,6 +275,12 @@ static void build_up(int i, const struct tmu_snapshot *s, const struct pix_modes
     e->upbytes = bytes;
     c.upbytes += bytes;
     c.up_builds++;
+    timespec_get(&t1, TIME_UTC);
+    ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000u + (uint64_t)t1.tv_nsec -
+         (uint64_t)t0.tv_nsec;
+    c.up_ns += ns;
+    c.up_max_ns = ns > c.up_max_ns ? ns : c.up_max_ns;
+    publish_up_stats();
 }
 
 /* Every level of e decoded from the copy and uploaded. 0, or -1 (no texels, a GL error). */
@@ -420,11 +444,10 @@ GLuint texcache_get_up(const struct tmu_snapshot *s, uint32_t tex_gen, int level
     return c.e[i].tex;
 }
 
-void texcache_up_stats(unsigned long out[3])
+void texcache_up_stats(unsigned long out[5])
 {
-    out[0] = c.up_builds;
-    out[1] = c.up_evictions;
-    out[2] = (unsigned long)(c.upbytes >> 20);
+    for (int i = 0; i < 5; i++)
+        out[i] = atomic_load_explicit(&up_stat[i], memory_order_relaxed);
 }
 
 void texcache_age(uint64_t writes)

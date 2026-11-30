@@ -481,7 +481,9 @@ int tmu_decode_level(const struct tmu_snapshot *s, const uint8_t *tex, const uin
  * struct tex_up_keying: what a draw discards of a texture, as the upscaler must keep it: the
  * chroma key's colour (0x00RRGGBB) when the draw keys the texture's colour (fbzMode bit 1, the
  * colour combine's RGB select the texture), the alpha mask when it masks the texture's alpha
- * (bit 13, the alpha select the texture), and the texture's clamp per axis (textureMode bits 6
+ * (bit 13, the alpha select the texture), the alpha test's function and reference when it
+ * tests the texture's alpha (alphaMode bit 0, the alpha select the texture: a texel it fails
+ * is keyed as well), and the texture's clamp per axis (textureMode bits 6
  * and 7: the neighbourhood clamps there, else wraps). tex_up_keying_of: a draw's, from its TMU
  * snapshot and modes (m NULL: nothing keyed). Plain words, so it compares and hashes whole.
  *
@@ -513,7 +515,7 @@ int tmu_decode_level(const struct tmu_snapshot *s, const uint8_t *tex, const uin
  * At most 64 entries and 96 MB of upscaled texels, the least recently used dropped first.
  * vup_builds: the builds so far. */
 struct tex_up_keying {
-    uint32_t chroma, key, amask, clamp_s, clamp_t;
+    uint32_t chroma, key, amask, atest, afunc, aref, clamp_s, clamp_t;
 };
 void tex_up_keying_of(const struct tmu_snapshot *s, const struct pix_modes *m,
                       struct tex_up_keying *k);

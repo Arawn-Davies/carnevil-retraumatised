@@ -52,10 +52,12 @@ GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2
  * a texel of the base level never written, or the upscale off). Built at the entry's first
  * get and again after a write into its texels. The upscaled textures are held to a budget of
  * 384 MB, the least recently used giving theirs up first (made again at their next get).
- * texcache_up_stats: {upscaled builds, upscaled textures given up to the budget, MB held}. */
+ * texcache_up_stats: {upscaled builds, upscaled textures given up to the budget, MB held, the
+ * host milliseconds the upscales and uploads took, the longest one in microseconds}, as of
+ * the last upscaled build; any thread may ask. */
 GLuint texcache_get_up(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2],
                        const struct pix_modes *m, int up_n, GLuint *up, int *upk);
-void texcache_up_stats(unsigned long out[3]);
+void texcache_up_stats(unsigned long out[5]);
 void texcache_age(uint64_t writes);
 void texcache_stats(unsigned long *builds, unsigned long *entries);
 void texcache_close(void);
