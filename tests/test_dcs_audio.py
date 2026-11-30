@@ -187,6 +187,19 @@ class RingTest(unittest.TestCase):
         self.assertTrue(all(frames[j] == ((2 * j) & 0xffff, (2 * j + 1) & 0xffff)
                             for j in range(len(frames))), "ramp order, L/R interleave intact")
 
+    def test_ring_full_hook_drains_instead_of_dropping(self):
+        # a consumer on the producer's thread (a --wav run's capture) drains a full ring on the
+        # spot: three times the capacity pushed with no other drain, none dropped, all in order
+        cap = self._cap()
+        m = 3 * cap
+        lines = dcs_drive(["reset", "pcmreset", "pcmfullhook", f"sportramp {2 * m:x}",
+                           "pcmstats", "pcmsink"])
+        p, d, hw = (int(v, 16) for v in _one(lines, "pcmstats")[1:])
+        self.assertEqual((p, d), (m, 0), "every frame accepted, none dropped")
+        self.assertEqual(hw, cap, "the ring filled before the hook drained it")
+        frames, ordered = _one(lines, "pcmsink")[1:]
+        self.assertEqual((int(frames, 16), int(ordered)), (m, 1), "all drained, ramp order kept")
+
     def test_ring_roundtrip(self):
         m = 300  # frames, well under capacity
         lines = dcs_drive(["reset", "pcmreset", f"sportramp {2 * m:x}", f"pcmdrain {m + 50:x}",

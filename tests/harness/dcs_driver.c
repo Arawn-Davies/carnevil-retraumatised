@@ -122,6 +122,23 @@ static void pcm_drain_print(uint64_t max)
     printf("drained %llx\n", (unsigned long long)total);
 }
 
+/* pcmfullhook: a full-ring hook (dcs_pcm_set_full_hook) that drains the ring into a sink on the
+ * producer's own thread, as a --wav run's capture does, checking the ramp order as it goes;
+ * pcmsink prints "pcmsink <frames> <ordered>". */
+static uint64_t sink_frames;
+static int sink_ordered = 1;
+static void sink_full(void *arg)
+{
+    int16_t buf[256 * 2];
+    size_t n;
+    (void)arg;
+    while ((n = dcs_pcm_drain(buf, 256)) > 0)
+        for (size_t k = 0; k < n; k++, sink_frames++)
+            if ((uint16_t)buf[2 * k] != (uint16_t)(2u * sink_frames) ||
+                (uint16_t)buf[2 * k + 1] != (uint16_t)(2u * sink_frames + 1u))
+                sink_ordered = 0;
+}
+
 #ifdef DCS_DRIVER_THREADS
 /* The concurrency check (Review Focus 5): a producer thread feeds <nframes> ramp frames (word L =
  * 2*i, R = 2*i+1) through the board's SPORT handler while a consumer thread drains the ring, with
@@ -612,6 +629,11 @@ int main(void)
             dcs_pcm_stats(&produced, &dropped, &high_water);
             printf("pcmstats %llx %llx %x\n", (unsigned long long)produced,
                    (unsigned long long)dropped, high_water);
+        } else if (!strcmp(cmd, "pcmfullhook")) {
+            dcs_pcm_set_full_hook(sink_full, NULL);
+        } else if (!strcmp(cmd, "pcmsink")) {
+            sink_full(NULL); /* the frames still in the ring */
+            printf("pcmsink %llx %d\n", (unsigned long long)sink_frames, sink_ordered);
         } else if (!strcmp(cmd, "pcmrate")) {
             printf("pcmrate %x\n", dcs_pcm_rate());
         } else if (!strcmp(cmd, "pcmconcurrent") && fields >= 2) {
