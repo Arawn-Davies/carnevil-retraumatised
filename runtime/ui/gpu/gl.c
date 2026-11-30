@@ -144,7 +144,9 @@ int gl_create(struct gl_ctx *c, char *err, size_t errlen)
                                                                 : "#version 330 core";
     {
         const GLubyte *r = gl.GetString(GL_RENDERER);
+        const GLubyte *v = gl.GetString(GL_VERSION);
         snprintf(c->renderer, sizeof c->renderer, "%s", r ? (const char *)r : "?");
+        snprintf(c->version, sizeof c->version, "%s", v ? (const char *)v : "?");
     }
     find_barrier(c);
     /* released here, on the main thread, for the render thread to take (ruling R2) */

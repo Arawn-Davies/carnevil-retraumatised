@@ -56,16 +56,7 @@ FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accur
 GL_ENV = dict({k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"},
               CARNEVIL_WINDOW_HIDDEN="1")
 SHOWN = "CARNEVIL_WINDOW_HIDDEN: the window was shown"  # window.c's line if hidden ever broke
-# GL implementations whose texelFetch reads every fragment of a 2 x 2 quad at one fragment's
-# level of detail. GLSL gives texelFetch's lod per invocation (it has no implicit derivatives
-# and no uniformity rule), and the shader's level and coordinates are in range for every
-# fragment (ilod clamped to the texture's [GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL],
-# coordinates masked to that level's size), so this is the driver's: on Apple's paravirtual
-# GPU (macOS CI VMs) a quad straddling a mip boundary has its finer-level fragments read the
-# coarser level with their finer coordinates, out of range there, so they get 0 (CI run
-# 46336692435: tri 24, 4 samples, exactly the quads this model predicts). The real Apple GPU
-# and Mesa's llvmpipe read per fragment. See GpuTriangleTest.assert_equivalent_quad_lod.
-PARAVIRT_QUAD_LOD = re.compile(r"(?i)\bapple\b.*\bparavirtual\b")
+_GL_NAMED = []  # the GL implementation has been written to stderr this run (run_driver)
 
 
 def build_gpu_driver():
@@ -129,6 +120,10 @@ def run_driver(test, scenario, scale, env=None):
            for line in res.stdout.splitlines()}
     out["stderr"] = res.stderr
     out["stdout"] = res.stdout
+    if "renderer" in out and not _GL_NAMED:  # once a run, so CI logs name the GL
+        _GL_NAMED.append(1)
+        sys.stderr.write(f"\ngpu_driver GL: GL_RENDERER {out['renderer']!r}, GL_VERSION "
+                         f"{out.get('glversion', '?')!r}, quadlod {out.get('quadlod', '?')}\n")
     return out
 
 
@@ -332,7 +327,7 @@ class GpuTriangleTest(unittest.TestCase):
         s = tri_stats(out["all"])
         firsts = [ln.split(" ", 2) for ln in out["stdout"].splitlines()
                   if ln.startswith("first ")]
-        if PARAVIRT_QUAD_LOD.search(out["renderer"]):
+        if out["quadlod"].split()[0] == "1":
             self.assert_equivalent_quad_lod(out, firsts)
         else:
             self.assert_equivalent(s, " ".join(firsts[0][1:]) if firsts else "")
@@ -341,7 +336,14 @@ class GpuTriangleTest(unittest.TestCase):
 
     def assert_equivalent_quad_lod(self, out, firsts):
         """assert_equivalent for a GL implementation that takes texelFetch's level of detail
-        once per 2 x 2 fragment quad instead of per fragment (PARAVIRT_QUAD_LOD). Every triangle
+        once per 2 x 2 fragment quad instead of per fragment, as the driver's behavioural probe
+        (gpu_quadlod_probe, `quadlod 1`) finds. GLSL gives texelFetch's lod per invocation (no
+        implicit derivatives, no uniformity rule), and texel()'s level and coordinates are in
+        range for every fragment (ilod clamped to the texture's base and max level, coordinates
+        masked to that level's size), so this is the driver's: on Apple's paravirtual GPU
+        (macOS CI VMs) a quad straddling a mip boundary has its finer-level fragments read the
+        coarser level with their finer coordinates, out of range there, so they read 0 (CI run
+        46336692435: tri 24, 4 samples, exactly the quads that model predicts). Every triangle
         whose level cannot vary across its fragments (not in the driver's lodvar list) is held
         to the full bar; one whose level can vary keeps exact coverage and its replica check,
         and only a handful of its samples, those in quads straddling a level boundary, may be

@@ -1304,16 +1304,28 @@ static void print_stats(const char *name, const struct tri_stats *s)
  *       stack's aux value, at samples more than one sample from every edge: compared, left
  *       out as discontinuous (compare_aux), exactly equal, the largest difference
  *   renderer NAME              the GL context's GL_RENDERER (gpu_renderer)
+ *   glversion VERSION          its GL_VERSION (gpu_gl_version)
+ *   quadlod V PROBED           gpu_quadlod_probe's answer (PROBED: 1 this GL takes texelFetch's
+ *                              level once per 2 x 2 quad, 0 per fragment, -1 not run) and V the
+ *                              value the test is to use: PROBED, or CARNEVIL_TEST_QUADLOD (0 or
+ *                              1) when set, the test's hook to force either
  *   lodvar K...                (tris) the triangles whose texelFetch level can differ from
  *                              fragment to fragment: textured with perspective (the LOD follows
  *                              W) and tLOD's lodmin and lodmax in different whole levels */
-static char renderer_name[128]; /* gpu_renderer's, kept past gpu_close */
+static char renderer_name[128], version_name[128]; /* kept past gpu_close */
+static int quadlod_probed = -1;
 
 static int tris_report(void)
 {
     struct tri_stats all;
+    const char *force = getenv("CARNEVIL_TEST_QUADLOD");
     memset(&all, 0, sizeof all);
     printf("renderer %s\n", renderer_name);
+    printf("glversion %s\n", version_name);
+    printf("quadlod %d %d\n",
+           force && (strcmp(force, "0") == 0 || strcmp(force, "1") == 0) ? atoi(force)
+                                                                         : quadlod_probed,
+           quadlod_probed);
     printf("cpu %d %d %d\n", cpu_w, cpu_h, cpu_n);
     printf("gpu %d %d %d\n", gpu_w, gpu_h, gpu_n);
     if (cpu_n < 0 || gpu_n < 0 || cpu_w != gpu_w || cpu_h != gpu_h)
@@ -1391,6 +1403,7 @@ static void *render_thread(void *arg)
         if (stacked())
             aux_ok = gpu_aux_probe(gpu_aux, CAP, &aux_w, &aux_h);
         gpu_draw_paths(gpu_paths);
+        quadlod_probed = gpu_quadlod_probe(); /* after the scene: the context is bound */
         return NULL;
     }
     if (strcmp(scenario, "cpuswitch") == 0) {
@@ -1734,6 +1747,7 @@ int main(int argc, char **argv)
         return 3;
     }
     snprintf(renderer_name, sizeof renderer_name, "%s", gpu_renderer());
+    snprintf(version_name, sizeof version_name, "%s", gpu_gl_version());
     if (strcmp(scenario, "cpuswitch") == 0)
         voodoo_render_request(0, 2); /* the user's choice: the CPU ENHANCED renderer at 2x */
     if (pthread_create(&th, NULL, render_thread, NULL) != 0)

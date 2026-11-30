@@ -73,6 +73,15 @@ void gpu_close(void);
 /* gpu_renderer (after gpu_open, before gpu_close): the context's GL_RENDERER string, "" while
  * the backend is not open. For a test to name the GL implementation it ran on. */
 const char *gpu_renderer(void);
+/* gpu_gl_version: the context's GL_VERSION string, likewise. */
+const char *gpu_gl_version(void);
+/* A test hook (render thread, before the first gpu_replay): whether this GL reads texelFetch at
+ * one level of detail per 2 x 2 fragment quad instead of per fragment, as GLSL specifies.
+ * Draws a 4 x 4 checkerboard of fetches whose level (relative to GL_TEXTURE_BASE_LEVEL 1, as
+ * the texture cache's) alternates between a quad's neighbours, each in range for its own
+ * level, and reads it back: 0 every fragment read its own level, 1 some did not, -1 the probe
+ * could not run. The pipeline program, viewport and enables are restored. */
+int gpu_quadlod_probe(void);
 
 /* A test hook (tests/harness/gpu_driver.c; render thread, after gpu_replay): the texture cache's
  * (texcache.h) texture for snapshot s, as a draw seeing s would get it, with its mip level lod

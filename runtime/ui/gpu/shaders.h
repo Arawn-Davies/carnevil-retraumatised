@@ -94,4 +94,9 @@ enum out_uniform { O_SIZE, O_RECT, O_READ, O_SRC, O_LUT, O_COUNT };
 
 GLuint shaders_build_out(const char *glsl, GLint loc[O_COUNT], char *err, size_t errlen);
 
+/* The LOD probe program (shaders_build_lodprobe, gpu_quadlod_probe): the output program's quad
+ * (O_SIZE, O_RECT), each fragment texelFetch-ing unit 0 at level (x ^ y) & 1, at (3, 3) on
+ * level 0 and (1, 1) on level 1. O_READ and O_LUT are unused (-1). */
+GLuint shaders_build_lodprobe(const char *glsl, GLint loc[O_COUNT], char *err, size_t errlen);
+
 #endif

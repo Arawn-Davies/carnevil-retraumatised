@@ -1391,6 +1391,90 @@ const char *gpu_renderer(void)
     return is_open() ? g.ctx.renderer : "";
 }
 
+const char *gpu_gl_version(void)
+{
+    return is_open() ? g.ctx.version : "";
+}
+
+int gpu_quadlod_probe(void)
+{
+    static const GLenum caps[3] = {GL_SCISSOR_TEST, GL_BLEND, GL_DEPTH_TEST};
+    uint8_t l0[4 * 4 * 4], l1[2 * 2 * 4], px[4 * 4 * 4];
+    GLint loc[O_COUNT], was[3], vp[4];
+    GLuint p, src = 0, dst = 0, fbo = 0;
+    char err[256];
+    int r = 0;
+    if (!is_open() || g.failed || !g.bound)
+        return -1;
+    p = shaders_build_lodprobe(g.ctx.glsl, loc, err, sizeof err);
+    if (!p)
+        return -1;
+    for (int i = 0; i < 3; i++) {
+        gl.GetIntegerv(caps[i], &was[i]);
+        gl.Disable(caps[i]);
+    }
+    gl.GetIntegerv(GL_VIEWPORT, vp);
+    memset(l0, 0x40, sizeof l0);
+    memset(l1, 0x80, sizeof l1);
+    gl.GenTextures(1, &src);
+    gl.GenTextures(1, &dst);
+    gl.GenFramebuffers(1, &fbo);
+    gl.ActiveTexture(GL_TEXTURE0);
+    /* the texture cache's shape: levels 1 and 2 only, GL_TEXTURE_BASE_LEVEL 1, so the shader's
+     * level 0 and 1 are relative to the base, as texel()'s ilod - u_level0 */
+    gl.BindTexture(GL_TEXTURE_2D, src);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl.TexImage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, l0);
+    gl.TexImage2D(GL_TEXTURE_2D, 2, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, l1);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 1);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 2);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.BindTexture(GL_TEXTURE_2D, dst);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+    {
+        static const GLenum one[1] = {GL_COLOR_ATTACHMENT0};
+        gl.DrawBuffers(1, one);
+    }
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        r = -1;
+    if (r == 0) {
+        gl.Uniform2f(loc[O_SIZE], 4.0f, 4.0f);
+        gl.Uniform4f(loc[O_RECT], 0.0f, 0.0f, 4.0f, 4.0f);
+        gl.BindTexture(GL_TEXTURE_2D, src);
+        gl.Viewport(0, 0, 4, 4);
+        gl.BindVertexArray(g.vao);
+        gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+        gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
+        gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
+        gl.ReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        /* per fragment, as GLSL specifies: 0x40 where (x ^ y) & 1 is 0, 0x80 elsewhere */
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++)
+                if (px[(y * 4 + x) * 4] != (((x ^ y) & 1) ? 0x80 : 0x40))
+                    r = 1;
+    }
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.DeleteFramebuffers(1, &fbo);
+    gl.DeleteTextures(1, &src);
+    gl.DeleteTextures(1, &dst);
+    gl.DeleteProgram(p);
+    gl.UseProgram(g.prog);
+    gl.Viewport(vp[0], vp[1], vp[2], vp[3]);
+    for (int i = 0; i < 3; i++)
+        if (was[i])
+            gl.Enable(caps[i]);
+    if (gl_ok("the texelFetch LOD probe", err, sizeof err) != 0)
+        return -1;
+    return r;
+}
+
 void gpu_draw_paths(unsigned long out[2])
 {
     out[0] = g.paths[0], out[1] = g.paths[1];

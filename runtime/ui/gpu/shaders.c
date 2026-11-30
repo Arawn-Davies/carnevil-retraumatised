@@ -534,3 +534,28 @@ GLuint shaders_build_out(const char *glsl, GLint loc[O_COUNT], char *err, size_t
     gl.Uniform1i(loc[O_LUT], 1);
     return prog;
 }
+
+/* The LOD probe's fragment shader: one texelFetch whose level alternates between the
+ * neighbours of every 2 x 2 quad (a checkerboard), each fragment's coordinates in range for
+ * its own level only (level 0 is 4 x 4, level 1 2 x 2): the uber-shader's texel() form, one
+ * call site with a per-fragment level. */
+static const char LODPROBE_FS[] =
+    "layout(location = 0) out vec4 o_color;\n"
+    "uniform sampler2D u_src;\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    int lv = (p.x ^ p.y) & 1;\n"
+    "    o_color = texelFetch(u_src, lv == 0 ? ivec2(3, 3) : ivec2(1, 1), lv);\n"
+    "}\n";
+
+static const char *const LODPROBE_NAMES[O_COUNT] = {"u_size", "u_rect", "u_read", "u_src",
+                                                    "u_lut"};
+
+GLuint shaders_build_lodprobe(const char *glsl, GLint loc[O_COUNT], char *err, size_t errlen)
+{
+    GLuint prog = link(glsl, LFB_VS, LODPROBE_FS, LODPROBE_NAMES, O_COUNT, loc, err, errlen);
+    if (!prog)
+        return 0;
+    gl.Uniform1i(loc[O_SRC], 0);
+    return prog;
+}

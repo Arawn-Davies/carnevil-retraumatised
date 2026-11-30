@@ -120,6 +120,7 @@ struct gl_ctx {
     const char *glsl;  /* "#version 330 core" or "#version 410 core" */
     int video;         /* gl_create started SDL's video (SDL counts the starts) */
     char renderer[128]; /* GL_RENDERER as the context reports it ("?" if it reports none) */
+    char version[128];  /* GL_VERSION, likewise */
     /* the texture barrier (GL_NV_texture_barrier's glTextureBarrierNV, or GL 4.5 /
      * GL_ARB_texture_barrier's glTextureBarrier), NULL when the driver offers neither: the one
      * optional entry point, so a shader may read the very target texel it writes (gpu.c) */
