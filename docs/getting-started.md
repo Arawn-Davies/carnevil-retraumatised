@@ -185,7 +185,7 @@ Pacing maps the game's clock onto real time: when the machine gets more than 100
 
 Closing the window, or *quit* in the menu, ends the run the same clean way a signal does — the NVRAM is saved, the overlay flushed, the trace closed — but with exit status 0 (an interactive window's quit is not an error). In `--window` mode `Ctrl-C` (and `SIGTERM`, `SIGHUP`) also end it with status 0, for the same reason; headless they still exit 130.
 
-**Known problems.** The audio is quieter than MAME's (turn the volume up). Under WSL2 (WSLg) it can crackle: WSLg's audio goes to Windows over remote desktop, which is jittery. The program keeps about 100 ms of sound queued before it plays (`CARNEVIL_AUDIO_LATENCY_MS` changes it), which helps but does not cure it. The third level's load hangs: its sound plays but its picture never comes up. (The music stopping before Evil Marie in Rickety Town has not been seen in recent runs.)
+**Known problems.** Under WSL2 (WSLg) it can crackle: WSLg's audio goes to Windows over remote desktop, which is jittery. The program keeps about 100 ms of sound queued before it plays (`CARNEVIL_AUDIO_LATENCY_MS` changes it), which helps but does not cure it. The third level's load hangs: its sound plays but its picture never comes up. (The music stopping before Evil Marie in Rickety Town has not been seen in recent runs.)
 
 **Diagnostics.** These print to stderr and change nothing in the game:
 

@@ -85,5 +85,41 @@ class WavCaptureTest(unittest.TestCase):
             self.assertGreater(len(set(s)), 50)
 
 
+# MAME 0.276's raw DCS output (-samplerate 31250 -volume 0 -wavwrite, fresh NVRAM, -nodrc) over
+# the 20 s of attract audio that the port's --wav file opens with (MAME's wav from 9.9017 s on,
+# measured 2026-11-30; the two streams agree there to within 1 LSB).
+MAME_ATTRACT_PEAK = 5422
+MAME_ATTRACT_RMS = 386.2
+
+
+@unittest.skipUnless(os.environ.get("CARNEVIL_BIN") and work_path("carnevil.raw") and sound_rom(),
+                     "needs CARNEVIL_BIN (a built carnevil), carnevil.raw and sound102.u95")
+class WavLevelTest(unittest.TestCase):
+    """The attract audio is as loud as MAME's. The level is OSYS's master volume, which the game
+    sets with SOUNDOUT 0x55AA 0xC837 only once main_init_sound has loaded the banks; when sound
+    init failed ("DCS2 OBAD") OSYS kept its power-up volume and the output was ~6.3x quieter
+    (peak 858, RMS 64 over this window)."""
+
+    def test_attract_level_matches_mame(self):
+        with tempfile.TemporaryDirectory() as d:
+            wav = os.path.join(d, "a.wav")
+            res = subprocess.run([os.environ["CARNEVIL_BIN"], "--disk", work_path("carnevil.raw"),
+                                  "--sound-rom", sound_rom(), "--wav", wav, "--seconds", "22",
+                                  "--overlay", os.path.join(d, "o"), "--nvram", os.path.join(d, "n")],
+                                 capture_output=True, text=True, timeout=600)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            console = res.stdout + res.stderr  # the game's own console lines are on stdout
+            self.assertIn("main_init_sound(): done", console)
+            self.assertNotIn("ERROR initializing sound system", console)
+            rate, chans, bits, s = read_wav(wav)
+            self.assertEqual((rate, chans, bits), (RATE, 2, 16))
+            w = s[:20 * RATE * 2]
+            self.assertEqual(len(w), 20 * RATE * 2)
+            peak = max(abs(x) for x in w)
+            rms = (sum(x * x for x in w) / len(w)) ** 0.5
+            self.assertAlmostEqual(peak / MAME_ATTRACT_PEAK, 1.0, delta=0.05, msg=(peak, rms))
+            self.assertAlmostEqual(rms / MAME_ATTRACT_RMS, 1.0, delta=0.05, msg=(peak, rms))
+
+
 if __name__ == "__main__":
     unittest.main()
