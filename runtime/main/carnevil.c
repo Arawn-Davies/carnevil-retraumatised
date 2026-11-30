@@ -111,7 +111,8 @@
 #define EXIT_FILES 2
 #define MAX_SCALE 64ull /* a whole-factor window size; past this the window is larger than any screen */
 /* The window's read-out buffer: the largest a visible area can be (as frames.c's MAX_PIXELS). */
-#define WIN_MAX_PIXELS (1u << 22) /* room for the ENHANCED 4x frame (voodoo_screen_hd) */
+#define WIN_MAX_PIXELS (1u << 22) /* room for the card's frame (voodoo_screen) */
+#define HD_MAX_PIXELS (1u << 23)  /* room for an ENHANCED or GPU frame up to 8x (gpunative) */
 
 static const char USAGE[] = "usage: carnevil --disk FILE [--overlay FILE] [--nvram FILE] "
                             "[--sound-rom FILE [--wav FILE]] [--seconds N | --frames N] [--trace FILE] "
@@ -952,16 +953,51 @@ static void vdraw_count_begin(void)
 
 /* CARNEVIL_SNAP_DIR=DIR (diagnostic): every 270th frame the window shows, as DIR/NNNNN.ppm,
  * exactly what it was handed (the card's frame from the machine thread, or the ENHANCED
- * renderer's from the render thread; each frame is shown by one of them). snap_dir is read once
- * at the start, before either thread hands a frame. */
+ * renderer's from the render thread; each frame is shown by one of them). Two refinements, for
+ * the GPU tests (tests/test_gpu.py): CARNEVIL_SNAP_FRAMES=N[,N...] snaps those frames instead
+ * of every 270th; CARNEVIL_SNAP_RESIZE=1 snaps as well every frame whose size differs from the
+ * frame shown before it (the first frame after a rescale). These are read once at the start
+ * (snap_begin), before either thread hands a frame. */
+#define SNAP_LIST_MAX 64
 static const char *snap_dir;
+static int snap_list[SNAP_LIST_MAX], snap_list_n, snap_resize;
+static _Atomic unsigned snap_last_size; /* w << 16 | h of the last frame shown */
+
+static void snap_begin(void)
+{
+    const char *s = getenv("CARNEVIL_SNAP_FRAMES"), *r = getenv("CARNEVIL_SNAP_RESIZE");
+    snap_dir = getenv("CARNEVIL_SNAP_DIR");
+    snap_resize = r && strcmp(r, "1") == 0;
+    while (s && *s && snap_list_n < SNAP_LIST_MAX) {
+        char *end;
+        long n = strtol(s, &end, 10);
+        if (end == s || n < 0)
+            break;
+        snap_list[snap_list_n++] = (int)n;
+        s = *end == ',' ? end + 1 : NULL;
+    }
+}
+
+static int snap_wanted(int number, int w, int h)
+{
+    unsigned size = (unsigned)(w & 0xFFFF) << 16 | (unsigned)(h & 0xFFFF);
+    unsigned was = atomic_exchange(&snap_last_size, size);
+    if (snap_resize && was != size)
+        return 1;
+    if (!snap_list_n)
+        return number % 270 == 0;
+    for (int i = 0; i < snap_list_n; i++)
+        if (snap_list[i] == number)
+            return 1;
+    return 0;
+}
 
 static void snap_frame(int number, const uint32_t *xrgb, int w, int h)
 {
     char path[1024];
     FILE *fp;
     const char *dir = snap_dir;
-    if (!dir || number % 270 != 0)
+    if (!dir || !snap_wanted(number, w, h))
         return;
     snprintf(path, sizeof path, "%s/%05d.ppm", dir, number);
     fp = fopen(path, "wb");
@@ -991,9 +1027,9 @@ static void render_batch(const struct vdraw_batch *b, void *arg)
     gpu_replay(b);
     if (b->frame == VDRAW_NO_FRAME)
         return;
-    number = voodoo_screen_hd(hd_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
+    number = voodoo_screen_hd(hd_xrgb, (int)HD_MAX_PIXELS, &w, &h);
     if (number < 0) {
-        number = gpu_frame(hd_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
+        number = gpu_frame(hd_xrgb, (int)HD_MAX_PIXELS, &w, &h);
         vhd_gpu_shows(number >= 0);
     }
     if (number >= 0) {
@@ -1016,6 +1052,13 @@ static void window_frame_tick(void *arg)
         end_window();
     pause_wait(); /* if Esc-paused, block here until resumed / quit -- virtual time stops */
     cheats = input_frame(ui_cheats()); /* this frame's inputs go live (and are recorded) */
+    {
+        /* CARNEVIL_RENDER_SCRIPT's entries due at this game time, and the card's visible size
+         * for gpunative (window.c); a request lands at this retrace's vhd_apply */
+        uint32_t vw = 0, vh = 0;
+        (void)vvid_visible(&vw, &vh);
+        ui_render_tick(machine.now, vw, vh);
+    }
     if (!vhd_shows()) { /* the card's own picture */
         number = voodoo_screen(win_xrgb, (int)WIN_MAX_PIXELS, &w, &h);
         if (number >= 0) {
@@ -1092,7 +1135,7 @@ static _Noreturn void run_machine(void)
         /* the render thread the draw events go to a frame at a time (vdraw.h). Its stop
          * consumes every batch and joins it, so it never runs past the exit; it is registered
          * before the count's line, which then counts every batch consumed. */
-        snap_dir = getenv("CARNEVIL_SNAP_DIR");
+        snap_begin();
         if (vdraw_consumer_start(render_batch, NULL) != 0)
             refuse("cannot start the render thread");
         rt_at_stop(vdraw_consumer_stop);
@@ -1167,7 +1210,7 @@ int main(int argc, char **argv)
         if (ui_open((int)opt.scale, opt.fullscreen, err, sizeof err) != 0)
             refuse("%s", err);
         win_xrgb = malloc((size_t)WIN_MAX_PIXELS * sizeof *win_xrgb);
-        hd_xrgb = malloc((size_t)WIN_MAX_PIXELS * sizeof *hd_xrgb);
+        hd_xrgb = malloc((size_t)HD_MAX_PIXELS * sizeof *hd_xrgb);
         if (!win_xrgb || !hd_xrgb)
             refuse("out of memory for the window's frame buffer");
         ui_quit_request(request_quit);

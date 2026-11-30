@@ -16,6 +16,9 @@
  *   fill  the card's memory zero, then one fastfill of colour 0x336699 over the whole buffer
  *   seed  the card's memory a pattern (the reseed alone must show it), then two fastfills of
  *         part of the buffer, the second flipped about the y origin
+ *   swap  seed's frame, then a new clut latched (VD_CLUT), the buffers swapped (VD_SWAP) and
+ *         the frame showing buffer 1; prints `front N` too, the pixels where the CPU frame is
+ *         not buffer 0 through the new clut
  *   cpuswitch  the CPU renderer at 2x asked for (voodoo_render_request(0, 2)); the GPU turned
  *         on and then off by a CPU reseed; then a fill and a frame at a row pitch whose
  *         targets cannot be made. The backend is off, so it must do nothing: prints only
@@ -91,7 +94,8 @@
 
 static uint16_t fb[VFB_PIXELS];
 static uint8_t tex[TMU_TEX_BYTES], known[TMU_TEX_BYTES / 8];
-static uint32_t clut[33];
+static uint32_t clut[33], clut2[33];
+static uint32_t shown;           /* the buffer the frames show (frame) */
 static const char *scenario;
 static int scale;
 static uint32_t rowpix = ROWPIX; /* the row pitch the fills and frames name */
@@ -178,9 +182,26 @@ static void frame(uint32_t number)
     e.u.frame.number = number;
     e.u.frame.visible = 1;
     e.u.frame.vw = VW, e.u.frame.vh = VH;
-    e.u.frame.shown_base = 0;
+    e.u.frame.shown_base = shown;
     e.u.frame.rowpixels = rowpix;
     emit(&e);
+}
+
+/* The swap scenario's latch: a new clut (VD_CLUT, clut2), then the buffers swapped, buffer 1
+ * shown (VD_SWAP), and the frames after it naming buffer 1. */
+static void latch_swap(void)
+{
+    struct vdraw_event e;
+    memset(&e, 0, sizeof e);
+    e.kind = VD_CLUT;
+    memcpy(e.u.clut.clut, clut2, sizeof clut2);
+    emit(&e);
+    memset(&e, 0, sizeof e);
+    e.kind = VD_SWAP;
+    e.u.swap.front = 1, e.u.swap.back = 0, e.u.swap.shown = 1;
+    e.u.swap.front_base = BUFPIX, e.u.swap.back_base = 0, e.u.swap.shown_base = BUFPIX;
+    emit(&e);
+    shown = BUFPIX;
 }
 
 static void scene_lfb(void);
@@ -189,6 +210,7 @@ static void scene_lfb(void);
 static void scene(int gpu)
 {
     reseed(gpu);
+    shown = 0;
     if (strcmp(scenario, "fill") == 0) {
         fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x600u, 0, 0x336699);
     } else if (strcmp(scenario, "lfb") == 0) {
@@ -196,6 +218,8 @@ static void scene(int gpu)
     } else {
         fill(10, 50, 20, 60, 0x200u, 0, 0xC08040);
         fill(100, 180, 5, 40, 0x20200u, 255, 0x20E0A0); /* rows 216..250 */
+        if (strcmp(scenario, "swap") == 0)
+            latch_swap();
     }
     frame(1);
 }
@@ -1635,11 +1659,12 @@ int main(int argc, char **argv)
     pthread_t th;
     size_t mismatch = 0, first = 0;
     if (argc != 3 || (strcmp(argv[1], "fill") != 0 && strcmp(argv[1], "seed") != 0 &&
+                      strcmp(argv[1], "swap") != 0 &&
                       strcmp(argv[1], "cpuswitch") != 0 && strncmp(argv[1], "tex", 3) != 0 &&
                       strcmp(argv[1], "tris") != 0 && strcmp(argv[1], "blend") != 0 &&
                       strcmp(argv[1], "depth") != 0 && strcmp(argv[1], "lfb") != 0 &&
                       strcmp(argv[1], "census") != 0)) {
-        fprintf(stderr, "usage: gpu_driver fill|seed|lfb|cpuswitch|tris|texdraw|blend|depth|"
+        fprintf(stderr, "usage: gpu_driver fill|seed|swap|lfb|cpuswitch|tris|texdraw|blend|depth|"
                         "texdecodeF|texrewrite|texage|texlru|texlevels SCALE\n");
         return 2;
     }
@@ -1650,6 +1675,7 @@ int main(int argc, char **argv)
     for (uint32_t i = 0; i < 33; i++) { /* a curve, so the pens are not the identity */
         uint32_t v = i * 255u / 32u, rr = v * v / 255u, gg = 255u - v, bb = (v + 64u) % 256u;
         clut[i] = i << 24 | rr << 16 | gg << 8 | bb;
+        clut2[i] = i << 24 | (255u - rr) << 16 | (v / 2u) << 8 | (v * 3u) % 256u;
         if (tris_scenario()) { /* the identity but at the top: pens never widen a difference */
             v = i * 8u > 255u ? 255u : i * 8u;
             clut[i] = i << 24 | v << 16 | v << 8 | v;
@@ -1672,7 +1698,7 @@ int main(int argc, char **argv)
         else
             build_texdraw();
     }
-    if (strcmp(scenario, "seed") == 0)
+    if (strcmp(scenario, "seed") == 0 || strcmp(scenario, "swap") == 0)
         for (uint32_t p = 0; p < VFB_PIXELS; p++)
             fb[p] = (uint16_t)((p * 2654435761u) >> 13);
     cpu_px = calloc(CAP, sizeof *cpu_px);
@@ -1719,5 +1745,24 @@ int main(int argc, char **argv)
                first / (size_t)cpu_w, (unsigned)cpu_px[first], (unsigned)gpu_px[first]);
     else
         printf("mismatch 0\n");
+    if (strcmp(scenario, "swap") == 0) {
+        /* the pixels where the CPU frame is not buffer 0's seed through clut2: a renderer that
+         * kept showing buffer 0 would match there */
+        size_t front = 0;
+        for (int y = 0; y < cpu_h; y++)
+            for (int x = 0; x < cpu_w; x++) {
+                uint16_t v = fb[(uint32_t)(y / scale) * ROWPIX + (uint32_t)(x / scale)];
+                uint32_t cr = (v >> 11) & 0x1Fu, cg = (v >> 5) & 0x3Fu, cb = v & 0x1Fu, want = 0;
+                uint32_t c = ((cr << 3 | cr >> 2) << 16) | ((cg << 2 | cg >> 4) << 8) |
+                             (cb << 3 | cb >> 2);
+                for (int sh = 0; sh <= 16; sh += 8) {
+                    uint32_t ch = (c >> sh) & 0xFFu, lo = ch >> 3, f = ch & 7u;
+                    want |= ((((clut2[lo] >> sh) & 0xFFu) * (8 - f) +
+                              ((clut2[lo + 1] >> sh) & 0xFFu) * f) >> 3) << sh;
+                }
+                front += cpu_px[(size_t)y * (size_t)cpu_w + (size_t)x] != want;
+            }
+        printf("front %zu\n", front);
+    }
     return 0;
 }

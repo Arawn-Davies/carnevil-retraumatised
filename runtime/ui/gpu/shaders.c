@@ -416,6 +416,25 @@ static const char LFB_FS[] =
     "    gl_FragDepth = t.r * (1.0 / 65536.0);\n" /* the aux blit keeps the depth in step */
     "}\n";
 
+/* The output pass: the displayed target's samples through the clut's pens (voodoo_screen_hd's
+ * rule, the 256 x 1 LUT's texel v holding the pens of channel value v in r, g and b); a sample
+ * past the readable part (u_read, in samples) is value 0, as the CPU renderer's outside the
+ * card's memory. The vertex shader is LFB_VS's quad. */
+static const char OUT_FS[] =
+    "layout(location = 0) out vec4 o_color;\n"
+    "uniform vec2 u_read;\n"
+    "uniform sampler2D u_src, u_lut;\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    ivec3 c = ivec3(0);\n"
+    "    if (float(p.x) < u_read.x && float(p.y) < u_read.y)\n"
+    "        c = ivec3(texelFetch(u_src, p, 0).rgb * 255.0 + 0.5);\n"
+    "    o_color = vec4(texelFetch(u_lut, ivec2(c.r, 0), 0).r, texelFetch(u_lut, ivec2(c.g, 0), 0).g,\n"
+    "                   texelFetch(u_lut, ivec2(c.b, 0), 0).b, 0.0);\n"
+    "}\n";
+
+static const char *const OUT_NAMES[O_COUNT] = {"u_size", "u_rect", "u_read", "u_src", "u_lut"};
+
 static const char *const NAMES[U_COUNT] = {
     "u_size",      "u_scale",      "u_fbz",       "u_cp",         "u_alpha",    "u_fog",
     "u_zacolor",   "u_color0",     "u_color1",    "u_chromakey",  "u_fogcolor", "u_stipple",
@@ -503,5 +522,15 @@ GLuint shaders_build_lfb(const char *glsl, GLint loc[B_COUNT], char *err, size_t
     if (!prog)
         return 0;
     gl.Uniform1i(loc[B_SRC], 0);
+    return prog;
+}
+
+GLuint shaders_build_out(const char *glsl, GLint loc[O_COUNT], char *err, size_t errlen)
+{
+    GLuint prog = link(glsl, LFB_VS, OUT_FS, OUT_NAMES, O_COUNT, loc, err, errlen);
+    if (!prog)
+        return 0;
+    gl.Uniform1i(loc[O_SRC], 0);
+    gl.Uniform1i(loc[O_LUT], 1);
     return prog;
 }

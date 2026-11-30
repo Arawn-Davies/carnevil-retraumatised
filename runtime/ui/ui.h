@@ -41,6 +41,11 @@ void ui_quit_request(void (*fn)(void));
  * boundary (a real pause: enemies stop). 0 in a no-window build. */
 int ui_paused(void);
 
+/* ui_render_tick: once a frame on the machine thread, with the game time (virtual ns) and the
+ * card's visible size: the CARNEVIL_RENDER_SCRIPT entries due by then asked for (window.c), and
+ * the size gpunative's scale is fitted to. Nothing in a no-window build. */
+void ui_render_tick(uint64_t game_ns, uint32_t vw, uint32_t vh);
+
 /* ui_cheats: the cheats switched on in the options menu's CHEATS page, as UI_CHEAT_* bits. The
  * UI thread is the only writer (an atomic); the machine thread reads it once per frame and applies
  * them to guest RAM (carnevil.c, apply_cheats). CARNEVIL_CHEATS="health,ammo,reload" sets the

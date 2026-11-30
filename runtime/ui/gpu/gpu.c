@@ -18,11 +18,27 @@
  * from 565 as voodoo_hd.c's reseed does, the aux buffer's values as they are), and seeds the
  * texture cache's copy of the texture memory (texcache.h, ruling R11); a VD_FASTFILL is a
  * scissored clear of its rectangle, rows flipped about the y origin under fbzMode bit 17, of
- * the colour target under bit 9 and the aux target under bit 10; VD_CLUT is kept; VD_FRAME
- * starts the read-back; VD_TEX_WRITE goes into the texture cache's copy; VD_TRIANGLE is drawn
- * (below); VD_LFB_PIXEL is a raw write, staged, or a pipeline write, drawn (below). VD_SWAP is
- * consumed and ignored (the frame names the displayed buffer). Every colour target's
- * framebuffer has the aux target as its second attachment, so one draw writes both.
+ * the colour target under bit 9 and the aux target under bit 10; VD_CLUT goes into the pen LUT
+ * (below); VD_FRAME starts the read-back; VD_TEX_WRITE goes into the texture cache's copy;
+ * VD_TRIANGLE is drawn (below); VD_LFB_PIXEL is a raw write, staged, or a pipeline write, drawn
+ * (below). Every colour target's framebuffer has the aux target as its second attachment, so
+ * one draw writes both.
+ *
+ * The shown buffer. A swap moves the front buffer and the shown latch (voodoo_fb.c's vfb_swap,
+ * vfb_latch_shown, each emitting a VD_SWAP); the VD_FRAME then carries the shown buffer's first
+ * pixel as the model reads it at that retrace (vfb_front_base), and that names the target read,
+ * so VD_SWAP itself needs nothing here, as in voodoo_hd.c. A layout change (vfb_layout) can move
+ * the front, back and shown indices without a VD_SWAP (Task 1's deferred minor); it cannot
+ * reach the screen wrongly: the next VD_FRAME's shown_base is computed from the new layout and
+ * latch, and a base that no target holds (no buffer, or one past the old layout) shows value 0,
+ * exactly as the CPU renderer shows a base outside its shadow. The targets follow a layout
+ * change by the row pitch and aux buffer the draws name (check_layout), and fully at the next
+ * reseed.
+ *
+ * Rescaling: a scale change (the window's menu or CARNEVIL_RENDER_SCRIPT, gpunative following
+ * the window's size) reaches the machine as a request (voodoo_render_request), which answers
+ * with a VD_RESEED at the next retrace (vhd_apply): the targets are made again at the new size
+ * and seeded from its copy of the card's memory, 565 expanded, and the aux values.
  *
  * Raw LFB writes (voodoo_hd.c's put_rgb, put_raw) go into a staging image at 1x per colour
  * buffer and one for the aux buffer, each with a dirty rectangle: the colour of pixel index p
@@ -79,11 +95,13 @@
  *     CARNEVIL_GPU_DSTREAD=copy), the draw's rectangle of each target is copied into a texture
  *     first. Each reading draw costs Apple's GL a render-pass break (~0.14 ms at 2x).
  *
- * The read-back (design decision 4): at a VD_FRAME the displayed buffer's visible rectangle is
- * read with glReadPixels into one of two pixel buffer objects, and gpu_frame maps the other,
- * filled at the frame before, so the map finds a read the GPU finished a frame ago and the
- * render thread never waits on the GPU for it. The pixels go through that frame's clut as the
- * 8-bit pens voodoo_screen_hd builds (voodoo_screen.c's rule).
+ * The output and the read-back (design decision 4): at a VD_FRAME the displayed buffer's
+ * visible rectangle is drawn through the clut as latched (a 256 x 1 LUT of the 8-bit pens
+ * voodoo_screen_hd builds, voodoo_screen.c's rule, made again at every VD_CLUT) into an output
+ * target of the frame's size, which is read with glReadPixels into one of two pixel buffer
+ * objects; gpu_frame maps the other, filled at the frame before, so the map finds a read the GPU
+ * finished a frame ago and the render thread never waits on the GPU for it. The pens come back
+ * as 0x00RRGGBB words, copied out as they are.
  *
  * Every GL call here runs on the thread holding the context: gpu_open and gpu_close on theirs,
  * everything else on the render thread, which binds the context at its first batch.
@@ -110,14 +128,11 @@ struct target {
     GLuint tex, fbo;
 };
 
-struct slot {               /* one read-back */
+struct slot {               /* one read-back: the frame's pens, w x h, 0x00RRGGBB */
     GLuint pbo;
     int pending;            /* read into pbo, not yet taken by gpu_frame */
-    int blank;              /* nothing to read: the displayed buffer is no target */
     uint32_t number;
     int w, h;               /* the frame's size in samples */
-    int rw, rh;             /* the part read from the target (the rest is pen 0) */
-    uint32_t clut[33];
 };
 
 static struct {
@@ -131,7 +146,13 @@ static struct {
     struct target col[3], aux;
     int tw, th;   /* the targets' size in samples (0: none) */
     GLint max_size;
-    uint32_t clut[33];
+    /* the output: the clut's pens as a 256 x 1 LUT (lut, updated by every VD_CLUT and reseed),
+     * the program that draws the displayed target through it into out (ow x oh: the last
+     * frame's size in samples), which the read-back reads */
+    GLuint lut, oprog;
+    GLint oloc[O_COUNT];
+    struct target out;
+    int ow, oh;
     struct slot slot[2];
     int newest;   /* the slot the last VD_FRAME read into */
     uint32_t *stage; /* tw * th upload staging, 4 bytes a sample */
@@ -420,6 +441,28 @@ static void drop_reads(void)
     g.slot[0].pending = g.slot[1].pending = 0;
 }
 
+/* A latched clut (VD_CLUT, or the reseed's) into the LUT: texel v the pens of channel value v,
+ * voodoo_screen_hd's rule (voodoo_screen.c's recompute): v's top 5 bits pick two neighbouring
+ * clut entries, its low 3 bits weigh them. */
+static void set_clut(const uint32_t clut[33])
+{
+    uint8_t pens[256][4];
+    for (uint32_t v = 0; v < 256; v++) {
+        uint32_t lo = v >> 3, f = v & 7u;
+        for (int c = 0; c < 3; c++) {
+            int sh = 16 - 8 * c;
+            pens[v][c] = (uint8_t)((((clut[lo] >> sh) & 0xFFu) * (8 - f) +
+                                    ((clut[lo + 1] >> sh) & 0xFFu) * f) >> 3);
+        }
+        pens[v][3] = 0;
+    }
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, g.lut);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, pens);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+}
+
 /* A VD_RESEED: on at its scale with its layout and memory, or off. */
 static void reseed(const struct vdraw_reseed *rs)
 {
@@ -459,7 +502,7 @@ static void reseed(const struct vdraw_reseed *rs)
         fail("no memory for the texture cache's copy of the texture memory");
         return;
     }
-    memcpy(g.clut, rs->clut, sizeof g.clut);
+    set_clut(rs->clut);
     g.on = 1;
 }
 
@@ -596,6 +639,11 @@ static int make_program(char *err, size_t errlen)
     g.lprog = shaders_build_lfb(g.ctx.glsl, g.lloc, err, errlen);
     if (!g.lprog)
         return -1;
+    /* the output pass's program and the clut's pen LUT */
+    g.oprog = shaders_build_out(g.ctx.glsl, g.oloc, err, errlen);
+    if (!g.oprog)
+        return -1;
+    g.lut = make_tex(256, 1, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
     return gl_ok("making the triangle program", err, errlen);
 }
 
@@ -1017,12 +1065,42 @@ static void lfb_flush(void)
     }
 }
 
-/* A retrace: the displayed buffer's visible rectangle read into the slot after the newest. */
+/* The output target at w x h samples (made again when the frame's size changes). */
+static int out_target(int w, int h, char *err, size_t errlen)
+{
+    static const GLenum draw0 = GL_COLOR_ATTACHMENT0;
+    if (g.out.fbo && g.ow == w && g.oh == h)
+        return 0;
+    if (g.out.fbo)
+        gl.DeleteFramebuffers(1, &g.out.fbo);
+    drop_tex(&g.out.tex);
+    g.out.fbo = 0, g.ow = g.oh = 0;
+    if (w > g.max_size || h > g.max_size) {
+        snprintf(err, errlen, "a %d x %d frame exceeds the GL limit of %d", w, h, (int)g.max_size);
+        return -1;
+    }
+    g.out.tex = make_tex(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    gl.GenFramebuffers(1, &g.out.fbo);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.out.fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.out.tex, 0);
+    gl.DrawBuffers(1, &draw0);
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        snprintf(err, errlen, "the %d x %d output target is incomplete", w, h);
+        return -1;
+    }
+    g.ow = w, g.oh = h;
+    return gl_ok("making the output target", err, errlen);
+}
+
+/* A retrace: the displayed buffer (the frame's shown_base: the latch the swaps move, as the
+ * model reads it at this retrace) drawn through the LUT into the output target, which is read
+ * into the slot after the newest. A buffer that is no target (none, or one the layout does not
+ * hold) shows value 0 everywhere, as the CPU renderer's does outside the card's memory. */
 static void frame(const struct vdraw_frame *fr)
 {
     char err[256];
     struct slot *s;
-    int i;
+    int i, w, h;
     if (!g.on) /* as in fastfill: never a layout change, or a failure, while off */
         return;
     check_layout(fr->rowpixels, 0, 0);
@@ -1033,31 +1111,45 @@ static void frame(const struct vdraw_frame *fr)
     s->pending = 0;
     if (!fr->visible || !fr->vw || !fr->vh)
         return;
+    w = (int)(fr->vw * (uint32_t)g.scale);
+    h = (int)(fr->vh * (uint32_t)g.scale);
+    if (out_target(w, h, err, sizeof err) != 0) {
+        fail(err);
+        return;
+    }
     s->number = fr->number;
-    s->w = (int)(fr->vw * (uint32_t)g.scale);
-    s->h = (int)(fr->vh * (uint32_t)g.scale);
-    memcpy(s->clut, g.clut, sizeof s->clut);
+    s->w = w, s->h = h;
     i = g.tw ? target_of(fr->shown_base) : -1;
-    s->blank = i < 0;
-    s->rw = s->blank ? 0 : (s->w < g.tw ? s->w : g.tw);
-    s->rh = s->blank ? 0 : (s->h < g.th ? s->h : g.th);
-    if (!s->blank) {
-        if (!s->pbo)
-            gl.GenBuffers(1, &s->pbo);
-        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.col[i].fbo);
-        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
-        gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
-        gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
-        gl.BindBuffer(GL_PIXEL_PACK_BUFFER, s->pbo);
-        gl.BufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)s->rw * s->rh * 4, NULL, GL_STREAM_READ);
-        gl.ReadPixels(0, 0, s->rw, s->rh, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
-        gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-        gl.Flush();
-        if (gl_ok("reading the frame back", err, sizeof err) != 0) {
-            fail(err);
-            return;
-        }
+    gl.UseProgram(g.oprog);
+    gl.Uniform2f(g.oloc[O_SIZE], (GLfloat)w, (GLfloat)h);
+    gl.Uniform4f(g.oloc[O_RECT], 0.0f, 0.0f, (GLfloat)w, (GLfloat)h);
+    gl.Uniform2f(g.oloc[O_READ], i < 0 ? 0.0f : (GLfloat)g.tw, i < 0 ? 0.0f : (GLfloat)g.th);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, i < 0 ? g.notex : g.col[i].tex);
+    gl.ActiveTexture(GL_TEXTURE1);
+    gl.BindTexture(GL_TEXTURE_2D, g.lut);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.out.fbo);
+    gl.Viewport(0, 0, w, h);
+    gl.BindVertexArray(g.vao);
+    gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    if (!s->pbo)
+        gl.GenBuffers(1, &s->pbo);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.out.fbo);
+    gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+    gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
+    gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
+    gl.BindBuffer(GL_PIXEL_PACK_BUFFER, s->pbo);
+    gl.BufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)w * h * 4, NULL, GL_STREAM_READ);
+    gl.ReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
+    gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    gl.Flush();
+    if (gl_ok("reading the frame back", err, sizeof err) != 0) {
+        fail(err);
+        return;
     }
     s->pending = 1;
 }
@@ -1133,8 +1225,8 @@ void gpu_replay(const struct vdraw_batch *b)
             fastfill(&e.u.fill);
             break;
         case VD_CLUT:
-            if (g.on)
-                memcpy(g.clut, e.u.clut.clut, sizeof g.clut);
+            if (g.on) /* off: the next GPU reseed brings the clut */
+                set_clut(e.u.clut.clut);
             break;
         case VD_FRAME:
             lfb_flush();
@@ -1164,8 +1256,8 @@ void gpu_replay(const struct vdraw_batch *b)
 int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h)
 {
     struct slot *s;
-    uint8_t r8[256], g8[256], b8[256];
-    const uint32_t *px = NULL;
+    const uint32_t *px;
+    size_t n;
     char err[256];
     if (!g.opened || g.failed || !g.bound || !g.on)
         return -1;
@@ -1174,40 +1266,21 @@ int gpu_frame(uint32_t *xrgb, int cap, int *w, int *h)
         return -1;
     s->pending = 0;
     *w = s->w, *h = s->h;
-    if ((uint64_t)s->w * (uint64_t)s->h > (uint64_t)(cap < 0 ? 0 : cap))
+    n = (size_t)s->w * (size_t)s->h;
+    if ((uint64_t)n > (uint64_t)(cap < 0 ? 0 : cap))
         return -1;
-    for (uint32_t v = 0; v < 256; v++) { /* voodoo_screen_hd's pens */
-        uint32_t lo = v >> 3, f = v & 7u;
-#define CH(c, sh) (((c) >> (sh)) & 0xFFu)
-        r8[v] = (uint8_t)((CH(s->clut[lo], 16) * (8 - f) + CH(s->clut[lo + 1], 16) * f) >> 3);
-        g8[v] = (uint8_t)((CH(s->clut[lo], 8) * (8 - f) + CH(s->clut[lo + 1], 8) * f) >> 3);
-        b8[v] = (uint8_t)((CH(s->clut[lo], 0) * (8 - f) + CH(s->clut[lo + 1], 0) * f) >> 3);
-#undef CH
-    }
-    if (!s->blank) {
-        gl.BindBuffer(GL_PIXEL_PACK_BUFFER, s->pbo);
-        px = gl.MapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)s->rw * s->rh * 4,
-                               GL_MAP_READ_BIT);
-        if (!px) {
-            gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            (void)gl_ok("mapping the read-back", err, sizeof err);
-            fail("cannot map the frame's read-back buffer");
-            return -1;
-        }
-    }
-    for (int y = 0; y < s->h; y++) {
-        uint32_t *out = xrgb + (size_t)y * (size_t)s->w;
-        const uint32_t *in = px && y < s->rh ? px + (size_t)y * (size_t)s->rw : NULL;
-        for (int x = 0; x < s->w; x++) {
-            uint32_t c = in && x < s->rw ? in[x] : 0;
-            out[x] = (uint32_t)r8[(c >> 16) & 0xFFu] << 16 | (uint32_t)g8[(c >> 8) & 0xFFu] << 8 |
-                     b8[c & 0xFFu];
-        }
-    }
-    if (px) {
-        gl.UnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    /* the pens as the output pass wrote them, BGRA bytes: 0x00RRGGBB words already */
+    gl.BindBuffer(GL_PIXEL_PACK_BUFFER, s->pbo);
+    px = gl.MapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)(n * 4), GL_MAP_READ_BIT);
+    if (!px) {
         gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        (void)gl_ok("mapping the read-back", err, sizeof err);
+        fail("cannot map the frame's read-back buffer");
+        return -1;
     }
+    memcpy(xrgb, px, n * 4);
+    gl.UnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     return (int)s->number;
 }
 
@@ -1313,6 +1386,12 @@ void gpu_close(void)
             gl.DeleteTextures(1, &g.notex);
         if (g.lprog)
             gl.DeleteProgram(g.lprog);
+        if (g.oprog)
+            gl.DeleteProgram(g.oprog);
+        if (g.out.fbo)
+            gl.DeleteFramebuffers(1, &g.out.fbo);
+        drop_tex(&g.out.tex);
+        drop_tex(&g.lut);
     }
     gl_destroy(&g.ctx);
     free(g.stage);

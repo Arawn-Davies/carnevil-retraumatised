@@ -24,8 +24,9 @@
  *   gpu_replay: a batch's events in order. A VD_RESEED for the GPU (gpu 1, scale > 0) turns the
  *     backend on at that scale and seeds its targets from the reseed's copy of the card's memory
  *     and the texture cache (texcache.h) from its copy of the texture memory; any other
- *     VD_RESEED turns it off. While on: VD_FASTFILL is a scissored clear, VD_CLUT and VD_FRAME
- *     are kept, at each VD_FRAME the displayed buffer is read into a pixel buffer object, and
+ *     VD_RESEED turns it off. While on: VD_FASTFILL is a scissored clear, VD_CLUT remakes the
+ *     pen LUT, at each VD_FRAME the displayed buffer (the frame's shown_base) is drawn through
+ *     the LUT and read into a pixel buffer object, and
  *     VD_TEX_WRITE goes into the texture cache's copy, VD_TRIANGLE is drawn
  *     (gpu_draw_triangle); a raw LFB write is staged and drawn before the next event that draws
  *     or reads the targets, a pipeline LFB write is drawn through the pipeline (gpu.c).

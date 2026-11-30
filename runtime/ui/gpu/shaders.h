@@ -85,4 +85,13 @@ enum lfb_uniform { B_SIZE, B_SCALE, B_AUX, B_SRC, B_RECT, B_COUNT };
 
 GLuint shaders_build_lfb(const char *glsl, GLint loc[B_COUNT], char *err, size_t errlen);
 
+/* The output program (shaders_build_out): the raw LFB program's quad (O_SIZE, O_RECT as B_SIZE
+ * and B_RECT) over the frame's output target, each sample the displayed colour target's
+ * (unit 0) at the same position through the clut's 256 x 1 pen LUT (unit 1: texel v holds the
+ * pens of channel value v in r, g and b), a sample at or past O_READ (x, y in samples: the part
+ * of the frame the target holds) taking value 0. */
+enum out_uniform { O_SIZE, O_RECT, O_READ, O_SRC, O_LUT, O_COUNT };
+
+GLuint shaders_build_out(const char *glsl, GLint loc[O_COUNT], char *err, size_t errlen);
+
 #endif

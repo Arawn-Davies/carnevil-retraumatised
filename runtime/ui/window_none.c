@@ -42,6 +42,13 @@ int ui_paused(void)
     return 0; /* no window, so never paused */
 }
 
+void ui_render_tick(uint64_t game_ns, uint32_t vw, uint32_t vh)
+{
+    (void)game_ns;
+    (void)vw;
+    (void)vh;
+}
+
 unsigned ui_cheats(void)
 {
     return 0; /* no window, so no options menu and no cheats */

@@ -20,6 +20,12 @@
  * reticle is drawn at the aim. The keyboard inserts coins ('5' / KP5) and 1-player Start (Enter /
  * KP-Enter / '1') by pulsing the IOASIC PORT1 switches active-low (ioasic_live_clear_port1). All
  * input runs on this (UI) thread and reaches the machine thread only through atomics.
+ *
+ * CARNEVIL_WINDOW_HIDDEN=1 (test-only): the window is made with SDL_WINDOW_HIDDEN, and on macOS
+ * the program runs as a background app (SDL_HINT_MAC_BACKGROUND_APP: no Dock icon, never
+ * activated), so a test on the platform's own video driver (the GPU backend needs a real GL
+ * context) never shows anything on the user's screen; the renderer, the GL context, the render
+ * thread and the frame read-back work exactly as for a visible window.
  */
 #include "ui.h"
 
@@ -154,7 +160,7 @@ static void gpu_start(void);
 
 int ui_open(int scale, int fullscreen, char *err, size_t errlen)
 {
-    int pixels;
+    int pixels, hidden;
     Uint32 flags;
     (void)render(); /* CARNEVIL_RENDER: the renderer the machine starts with */
     /* carnevil.c owns the signals (its handlers end the run cleanly); the window's own quit is the
@@ -162,6 +168,9 @@ int ui_open(int scale, int fullscreen, char *err, size_t errlen)
     cheats_from_env();
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+    hidden = getenv("CARNEVIL_WINDOW_HIDDEN") && strcmp(getenv("CARNEVIL_WINDOW_HIDDEN"), "1") == 0;
+    if (hidden) /* macOS: no Dock icon and no activation either (before SDL_Init) */
+        SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         snprintf(err, errlen, "--window: cannot start SDL video (%s)", SDL_GetError());
         return -1;
@@ -174,6 +183,8 @@ int ui_open(int scale, int fullscreen, char *err, size_t errlen)
     if (scale <= 0)
         scale = DEFAULT_SCALE;
     flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    if (hidden)
+        flags |= SDL_WINDOW_HIDDEN; /* tests: a real video driver, nothing on the user's screen */
     if (fullscreen)
         flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
     w.win = SDL_CreateWindow("CarnEvil", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
@@ -431,19 +442,81 @@ enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_C
  * down the queue to the GPU backend (gpu/gpu.h, opened by gpu_start below), which draws them
  * on the render thread and hands the window its frames there; where it cannot start it says so
  * in one line and the window shows the accurate picture. CARNEVIL_GPU_NULL=1 asks for the null
- * backend instead, which consumes and discards the batches. gpunative is scale 1 for now. The
- * menu steps through the first three. The machine takes a change at its next frame. UI thread
- * only. */
+ * backend instead, which consumes and discards the batches. gpunative follows the window: its
+ * scale is the largest from 1 to 8 whose frame (the card's visible size times the scale) fits
+ * the window's pixels (its drawable, so a HiDPI window's own pixels), asked for again whenever
+ * that changes. The menu steps through the first three. The machine takes a change at its next
+ * frame. render_mode is UI thread only.
+ *
+ * CARNEVIL_RENDER_SCRIPT=mode@seconds[,mode@seconds...] (a test's and a measurement's tool):
+ * each mode, one of the CARNEVIL_RENDER values, is asked for at that many seconds of game time
+ * (the virtual clock), as a menu change asks for it; the machine thread applies the entries at
+ * its frames (ui_render_tick), so the switch lands at the same frame in every run, and the menu
+ * shows the mode from then on. The GPU backend is opened at the start when any entry (or
+ * CARNEVIL_RENDER) is a GPU mode. */
 #define RENDER_MENU 3
+#define RENDER_NATIVE 5
 #define RENDER_COUNT 6
+#define NATIVE_MAX 8
 static const char *const RENDER_NAMES[RENDER_COUNT] = {"ACCURATE", "2X",    "4X",
                                                        "GPU2X",    "GPU4X", "GPUNATIVE"};
 static const int RENDER_SCALE[RENDER_COUNT] = {0, 2, 4, 2, 4, 1};
 static int render_mode = -1;
+static _Atomic int native_scale = 1;  /* gpunative's scale (written by the UI thread) */
+static _Atomic unsigned card_size;    /* the card's visible size, w << 16 | h (machine thread) */
+#define SCRIPT_MAX 16
+static struct { int mode; uint64_t at_ns; } rscript[SCRIPT_MAX];
+static int rscript_n;                 /* parsed in ui_open, before the machine thread starts */
+static int rscript_next;              /* the next entry to apply (machine thread) */
+static _Atomic int rscript_applied = -1; /* the mode the script last asked for, for the menu */
+static int gpu_unavailable;           /* gpu_start could not open the backend (set before the
+                                       * machine thread starts) */
+
+static int mode_scale(int mode)
+{
+    return mode == RENDER_NATIVE ? atomic_load_explicit(&native_scale, memory_order_relaxed)
+                                 : RENDER_SCALE[mode];
+}
+
+static void request_mode(int mode)
+{
+    voodoo_render_request(mode >= RENDER_MENU, mode_scale(mode));
+}
 
 static void render_request(void)
 {
-    voodoo_render_request(render_mode >= RENDER_MENU, RENDER_SCALE[render_mode]);
+    request_mode(render_mode);
+}
+
+static int render_name(const char *s, size_t n)
+{
+    for (int i = 0; i < RENDER_COUNT; i++)
+        if (strlen(RENDER_NAMES[i]) == n && SDL_strncasecmp(s, RENDER_NAMES[i], n) == 0)
+            return i;
+    return -1;
+}
+
+static void render_script_parse(void)
+{
+    const char *s = getenv("CARNEVIL_RENDER_SCRIPT");
+    while (s && *s && rscript_n < SCRIPT_MAX) {
+        const char *at = strchr(s, '@'), *end = strchr(s, ',');
+        char *num_end = NULL;
+        double sec = -1.0;
+        int mode = at && (!end || at < end) ? render_name(s, (size_t)(at - s)) : -1;
+        if (mode >= 0)
+            sec = strtod(at + 1, &num_end);
+        if (mode < 0 || num_end == at + 1 || (*num_end && *num_end != ',') || !(sec >= 0.0) ||
+            sec > 1e9) {
+            fprintf(stderr, "carnevil: CARNEVIL_RENDER_SCRIPT: cannot read \"%s\"; the script "
+                            "stops there\n", s);
+            return;
+        }
+        rscript[rscript_n].mode = mode;
+        rscript[rscript_n].at_ns = (uint64_t)(sec * 1e9);
+        rscript_n++;
+        s = end ? end + 1 : NULL;
+    }
 }
 
 static int render(void)
@@ -454,9 +527,44 @@ static int render(void)
         for (int i = 0; s && i < RENDER_COUNT; i++)
             if (SDL_strcasecmp(s, RENDER_NAMES[i]) == 0)
                 render_mode = i;
+        render_script_parse();
         render_request();
     }
     return render_mode;
+}
+
+void ui_render_tick(uint64_t game_ns, uint32_t vw, uint32_t vh)
+{
+    atomic_store_explicit(&card_size, (unsigned)(vw & 0xFFFFu) << 16 | (vh & 0xFFFFu),
+                          memory_order_relaxed);
+    while (rscript_next < rscript_n && rscript[rscript_next].at_ns <= game_ns) {
+        int mode = rscript[rscript_next++].mode;
+        if (mode >= RENDER_MENU && gpu_unavailable)
+            mode = 0; /* as gpu_start falls back */
+        request_mode(mode);
+        atomic_store_explicit(&rscript_applied, mode, memory_order_relaxed);
+    }
+}
+
+/* Once a loop (UI thread): the script's last mode shown by the menu, and gpunative's scale
+ * kept to the window: the largest from 1 to NATIVE_MAX whose frame fits the drawable, asked
+ * for again when it changes while gpunative is the mode. */
+static void render_follow(void)
+{
+    int m = atomic_exchange_explicit(&rscript_applied, -1, memory_order_relaxed), ow = 0, oh = 0;
+    unsigned size = atomic_load_explicit(&card_size, memory_order_relaxed);
+    int vw = (int)(size >> 16), vh = (int)(size & 0xFFFFu), s = 1;
+    if (m >= 0)
+        render_mode = m;
+    if (!vw || !vh || SDL_GetRendererOutputSize(w.ren, &ow, &oh) != 0)
+        return;
+    while (s < NATIVE_MAX && vw * (s + 1) <= ow && vh * (s + 1) <= oh)
+        s++;
+    if (s == atomic_load_explicit(&native_scale, memory_order_relaxed))
+        return;
+    atomic_store_explicit(&native_scale, s, memory_order_relaxed);
+    if (render() == RENDER_NATIVE)
+        render_request();
 }
 
 /* ui_open, main thread, once SDL's video runs: a GPU renderer asked for opens the backend
@@ -468,13 +576,20 @@ static void gpu_start(void)
 {
     const char *null = getenv("CARNEVIL_GPU_NULL");
     char err[512];
-    if (render() < RENDER_MENU || (null && strcmp(null, "1") == 0))
+    int first = render() >= RENDER_MENU ? render() : -1; /* the first GPU mode asked for */
+    for (int i = 0; first < 0 && i < rscript_n; i++)
+        if (rscript[i].mode >= RENDER_MENU)
+            first = rscript[i].mode;
+    if (first < 0 || (null && strcmp(null, "1") == 0))
         return;
-    if (gpu_open(RENDER_SCALE[render_mode], err, sizeof err) != 0) {
+    if (gpu_open(RENDER_SCALE[first], err, sizeof err) != 0) {
         fprintf(stderr, "carnevil: GPU renderer unavailable: %s; using the accurate picture\n",
                 err);
-        render_mode = 0;
-        render_request();
+        gpu_unavailable = 1;
+        if (render() >= RENDER_MENU) {
+            render_mode = 0;
+            render_request();
+        }
     }
 }
 
@@ -1302,6 +1417,7 @@ int ui_loop(void)
             } else
                 gun_event(&e);
         }
+        render_follow(); /* the script's mode in the menu; gpunative kept to the window */
         present();
         if (quit) {
             if (w.quit_fn && !w.quit_sent) {

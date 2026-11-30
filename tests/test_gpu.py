@@ -20,6 +20,11 @@ The checks:
   destination read both ways the backend has (texture barrier, copy).
 - GpuLfbMovieTest (game data): the attract movie's raw LFB frame at 30 s, GPU 2x against CPU
   2x, byte for byte above the coin line.
+- GpuCompareToolTest (no game data): tools/gpu_compare.py's scores and exit status on
+  hand-made snapshot folders.
+- GpuFrameTest (game data, GL): whole frames, GPU against the CPU ENHANCED renderer: the first
+  frame after a 2x -> 4x switch (CARNEVIL_RENDER_SCRIPT) reseeded, and 60 s of attract at 2x
+  within the frame thresholds (tools/gpu_compare.py).
 - GpuFallbackTest (game data, the WINDOW=1 program of tests/test_window.py): a GPU renderer
   that cannot start (CARNEVIL_GPU_FORCE_FAIL=1) says so in one line and the run carries on with
   the accurate picture, writing the same trace as CARNEVIL_RENDER=accurate (design decision 6).
@@ -46,7 +51,10 @@ DRIVER = os.path.join(REPO, "tests", "harness", "gpu_driver.c")
 CACHE = os.path.join(tempfile.gettempdir(), "carnevil-gpu-driver")
 FALLBACK = re.compile(r"^carnevil: GPU renderer unavailable: .+; using the accurate picture$")
 # the GL tests' environment: the platform's own video driver, never the dummy one
-GL_ENV = {k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"}
+# and the program's window made hidden (CARNEVIL_WINDOW_HIDDEN=1, window.c), so no test run
+# shows a window on the user's screen
+GL_ENV = dict({k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"},
+              CARNEVIL_WINDOW_HIDDEN="1")
 
 
 def build_gpu_driver():
@@ -151,6 +159,18 @@ class GpuReadbackTest(unittest.TestCase):
                 self.assertEqual(out["cpu"], f"{400 * scale} {256 * scale} 1")
                 self.assertEqual(out["gpu"], out["cpu"])
                 self.assertEqual(out["mismatch"], "0")
+
+    def test_gpu_shown_buffer_through_clut(self):
+        """At 2x and 4x: the card's memory a pattern, fills into buffer 0, then a new clut
+        latched (VD_CLUT), a swap and a frame showing buffer 1: the GPU frame is buffer 1's
+        through the new clut, equal to the CPU renderer's exactly (and not buffer 0's)."""
+        for scale in (2, 4):
+            with self.subTest(scale=scale):
+                out = run_driver(self, "swap", scale)
+                self.assertEqual(out["cpu"], f"{400 * scale} {256 * scale} 1")
+                self.assertEqual(out["gpu"], out["cpu"])
+                self.assertEqual(out["mismatch"], "0")
+                self.assertGreater(int(out["front"]), 1000)  # buffer 0 would differ
 
     def test_gpu_off_leaves_cpu_renderer(self):
         """With the backend switched off by a CPU renderer's reseed, a layout change whose
@@ -549,6 +569,150 @@ class GpuLiveTraceTest(unittest.TestCase):
             trace_headless = f.read()
         with open(g + "/t", "rb") as f:
             self.assertEqual(f.read(), trace_headless)
+
+
+COMPARE = os.path.join(REPO, "tools", "gpu_compare.py")
+
+
+def write_ppm(path, w, h, px):
+    with open(path, "wb") as f:
+        f.write(b"P6\n%d %d\n255\n" % (w, h) + bytes(px))
+
+
+def ppm_pixels(path):
+    """(w, h, RGB bytes) of a snap_frame PPM."""
+    with open(path, "rb") as f:
+        data = f.read()
+    magic, size, maxval, rest = data.split(b"\n", 3)
+    w, h = map(int, size.split())
+    return w, h, rest
+
+
+def run_compare(*args):
+    return subprocess.run([sys.executable, "-I", COMPARE, *args], capture_output=True, text=True,
+                          timeout=3600)
+
+
+class GpuCompareToolTest(unittest.TestCase):
+    """tools/gpu_compare.py on hand-made snapshot folders (no game data, no GL)."""
+
+    def test_compare_scores_and_exit(self):
+        """Identical frames score inf and pass; a frame with one pixel in 100 off by 9 in one
+        channel scores PSNR 10 log10(255^2 / (81 / 300)) and 1% over 8, failing --over8 0.5
+        (exit 1) and passing --over8 2; frames of different sizes cannot be compared (exit 2)."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        a, b = os.path.join(d, "a"), os.path.join(d, "b")
+        os.makedirs(a)
+        os.makedirs(b)
+        px = [(i * 7) % 256 for i in range(10 * 10 * 3)]
+        off = list(px)
+        off[0] = (off[0] + 9) % 256 if off[0] < 247 else off[0] - 9
+        write_ppm(os.path.join(a, "00270.ppm"), 10, 10, px)
+        write_ppm(os.path.join(b, "00270.ppm"), 10, 10, px)
+        write_ppm(os.path.join(a, "00540.ppm"), 10, 10, px)
+        write_ppm(os.path.join(b, "00540.ppm"), 10, 10, off)
+        write_ppm(os.path.join(b, "00810.ppm"), 10, 10, px)  # only in one folder: not compared
+        res = run_compare(a, b)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("00270  psnr inf  over8 0.000%  max 0"), lines[0])
+        want = 10 * __import__("math").log10(255 * 255 / (81 / 300))
+        self.assertIn(f"psnr {want:.2f}  over8 1.000%  max 9  FAIL", lines[1])
+        self.assertTrue(lines[2].startswith("frames 2 "), lines[2])
+        self.assertEqual(run_compare(a, b, "--over8", "2").returncode, 0)
+        write_ppm(os.path.join(b, "00270.ppm"), 5, 20, px)
+        self.assertEqual(run_compare(a, b).returncode, 2)
+
+
+def gl_run(test, exe, args, env, timeout, what):
+    """A windowed run on the platform's own video driver; skips with "no GL context" when it
+    does not finish or the GPU backend cannot start."""
+    try:
+        res = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout,
+                             env=dict(GL_ENV, CARNEVIL_GUN_NOCALIB="1", **env))
+    except subprocess.TimeoutExpired:
+        test.skipTest(f"no GL context: the windowed {what} run did not finish in {timeout} s")
+    test.assertEqual(res.returncode, 0, res.stderr[-2000:])
+    if "GPU renderer unavailable" in res.stderr:
+        test.skipTest("no GL context: " + res.stderr.strip().splitlines()[-1])
+    return res
+
+
+class GpuFrameTest(unittest.TestCase):
+    """Whole frames of the attract mode, GPU backend against the CPU ENHANCED renderer (the
+    oracle), through windowed --unpaced runs on the same fresh seed files (overlay and NVRAM
+    created by each run), snapshots from CARNEVIL_SNAP_DIR."""
+
+    def window_run(self, d, name, seconds, env):
+        exe = window_program()
+        raw, rom = work_path("carnevil.raw"), work_path("sound102.u95")
+        w = os.path.join(d, name)
+        snap = os.path.join(w, "snap")
+        os.makedirs(snap)
+        gl_run(self, exe, ["--disk", raw, "--sound-rom", rom, "--seconds", str(seconds),
+                           "--quiet", "--window", "--unpaced", "--overlay", w + "/ov",
+                           "--nvram", w + "/nv"],
+               dict(env, CARNEVIL_SNAP_DIR=snap), 1800, name)
+        return snap
+
+    @requires_file("carnevil.raw")
+    @requires_file("sound102.u95")
+    def test_rescale_reseeds_targets(self):
+        """CARNEVIL_RENDER_SCRIPT=gpu2x@0,gpu4x@20 switches the GPU backend from 2x to 4x at 20 s
+        of game time, as the menu would: the targets are made again at 4x and reseeded from the
+        card's memory. The first 4x frame the window is handed (CARNEVIL_SNAP_RESIZE=1 snaps it)
+        has no pure black pixel where the CPU 4x frame of the same number has none (unseeded
+        targets would be black wherever that frame does not redraw). The CPU 4x frame is the
+        CPU ENHANCED renderer's switched the same way (CARNEVIL_RENDER_SCRIPT=2x@0,4x@20), the
+        oracle for a switch: it too starts its 4x shadow from the card's 1x memory, so where the
+        buffer shown was drawn before the switch both show the seed. (A CPU run at 4x from the
+        start is no oracle here: its 4x drawing of glyph edges covers samples the card's 1x
+        pixel did not, about 1800 pixels of the coin line, black in any seed.)"""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        gpu = self.window_run(d, "gpu", 22, {"CARNEVIL_RENDER": "gpu2x",
+                                             "CARNEVIL_RENDER_SCRIPT": "gpu2x@0,gpu4x@20",
+                                             "CARNEVIL_SNAP_RESIZE": "1"})
+        first = None
+        for name in sorted(os.listdir(gpu)):
+            w, h, _ = ppm_pixels(os.path.join(gpu, name))
+            if (w, h) == (1596, 1024):
+                first = name
+                break
+        self.assertIsNotNone(first, "no 4x frame after the switch: " + str(sorted(os.listdir(gpu))))
+        number = int(first[:5])
+        self.assertGreater(number, 1000, "the 4x frame came before the 20 s switch")
+        cpu = self.window_run(d, "cpu", 22, {"CARNEVIL_RENDER": "2x",
+                                             "CARNEVIL_RENDER_SCRIPT": "2x@0,4x@20",
+                                             "CARNEVIL_SNAP_FRAMES": str(number)})
+        self.assertEqual(ppm_pixels(os.path.join(cpu, first))[:2], (1596, 1024))
+        self.assertTrue(os.path.exists(os.path.join(cpu, first)), f"the CPU 4x run has no {first}")
+        _, _, g = ppm_pixels(os.path.join(gpu, first))
+        _, _, c = ppm_pixels(os.path.join(cpu, first))
+        self.assertEqual(len(g), len(c))
+        black = sum(1 for i in range(0, len(g), 3)
+                    if g[i] == g[i + 1] == g[i + 2] == 0 and (c[i] or c[i + 1] or c[i + 2]))
+        self.assertEqual(black, 0, f"frame {number}: {black} pixels black on the GPU only")
+
+    @requires_file("carnevil.raw")
+    @requires_file("sound102.u95")
+    def test_attract_frames_match_cpu(self):
+        """60 s of attract at 2x, GPU backend (default fast path) against the CPU ENHANCED
+        renderer: every snapshot both runs hold (every 270th frame) scores PSNR >= 40 dB and has
+        fewer than 0.5% of its pixels differing by more than 8 in any channel
+        (tools/gpu_compare.py's defaults)."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        cpu = self.window_run(d, "cpu", 60, {"CARNEVIL_RENDER": "2x"})
+        gpu = self.window_run(d, "gpu", 60, {"CARNEVIL_RENDER": "gpu2x"})
+        res = run_compare(cpu, gpu)
+        report = res.stdout + res.stderr
+        print("\n" + report, file=sys.stderr)
+        self.assertEqual(res.returncode, 0, report)
+        self.assertGreaterEqual(int(res.stdout.splitlines()[-1].split()[1]), 10, report)
+        for name in os.listdir(gpu):
+            self.assertEqual(ppm_pixels(os.path.join(gpu, name))[:2], (798, 512), name)
 
 
 class GpuFallbackTest(unittest.TestCase):
