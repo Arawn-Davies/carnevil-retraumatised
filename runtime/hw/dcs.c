@@ -1136,6 +1136,16 @@ static void host_latch_reset(void)
      * full board reset dcs_mem_reset's memset has already zeroed M.host.fifo. */
 }
 
+/* The IOASIC's sound-FIFO reset (midwayic.cpp fifo_reset_w with a high state): the FIFO is empty
+ * and its pointers restart. Reached from a SOUNDCTL write with bit 2 clear (dcs_host_soundctl);
+ * the caller re-derives IP3 from the new (empty) status. */
+static void host_fifo_reset(void)
+{
+    M.host.fifo = 0;
+    M.host.fifo_in = 0;
+    M.host.fifo_out = 0;
+}
+
 /* --- the DSP side of the latch (DM 0x0400-0x0402; auto_ack is false for DCS2 seattle) -------- */
 
 /* input_latch_r: the DSP reads the host's word. With auto_ack false there is no side effect; the
@@ -1376,16 +1386,23 @@ void dcs_host_ack(void)
     host_pump_output();
 }
 
-/* SOUNDCTL (midwayic.cpp IOASIC_SOUNDCTL -> dcs reset_w(newreg & 1)): bit 0 clear holds the board
- * in reset and drops what it was doing; set again re-boots it (the booted DSP then posts 0x000A).
- * Only bit 0 reaches the board, exactly as in MAME; the other bits are accepted and ignored. (This
- * once took only the values the attract trace showed -- 0x0000, 0x0001, 0x000F -- and stopped on
- * any other, which stopped the run at game over: the game writes 0x000E there.) Returns NULL. */
+/* SOUNDCTL (midwayic.cpp IOASIC_SOUNDCTL): bit 0 goes to the board (dcs reset_w(newreg & 1)):
+ * clear holds it in reset and drops what it was doing; set again re-boots it (the booted DSP then
+ * posts 0x000A). Bit 2 is the IOASIC's own sound-FIFO reset, active low: every write with it clear
+ * empties the FIFO (fifo_reset_w(~newreg & 4)), whatever bit 0 does. The game writes 0x0001 then
+ * 0x000F before each stream; the 0x0001 drops the words a stopped stream left, so the new stream
+ * starts from an empty FIFO -- the empty status is what raises the game's refill (IP3), and the
+ * board's streamer starts reading only on a full FIFO. The other bits are accepted and ignored.
+ * (This once took only the values the attract trace showed -- 0x0000, 0x0001, 0x000F -- and
+ * stopped on any other, which stopped the run at game over: the game writes 0x000E there.)
+ * Returns NULL. */
 const char *dcs_host_soundctl(uint16_t v)
 {
     static uint16_t prev = 0x0001u;   /* SOUNDCTL_AT_ENTRY */
     uint16_t old = prev;
     prev = v;
+    if (!(v & 4u))
+        host_fifo_reset();
     if ((old & 1u) && !(v & 1u)) {
         /* held in reset: drop the latch and the HLE, keep the board halted */
         host_latch_reset();
