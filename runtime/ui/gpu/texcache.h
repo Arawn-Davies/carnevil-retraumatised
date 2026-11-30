@@ -44,6 +44,18 @@
 int texcache_reseed(const uint8_t *tex, const uint8_t *known, uint32_t tex_gen);
 void texcache_write(const struct vdraw_tex *tw);
 GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2]);
+/* texcache_get_up: texcache_get for a draw of modes m under the texture upscale of factor up_n
+ * (2 or 4; else none, exactly texcache_get). The key then also holds the factor and what the
+ * draw keys (tex_up_keying), and the entry an upscaled texture of its base level: tex_up_levels'
+ * levels (the CPU renderer's function, on the same decoded texels) as GL levels 0 to k - 1,
+ * level j 2^(k - j) times the base level, in *up with k in *upk (0 and 0 when there is none:
+ * a texel of the base level never written, or the upscale off). Built at the entry's first
+ * get and again after a write into its texels. The upscaled textures are held to a budget of
+ * 384 MB, the least recently used giving theirs up first (made again at their next get).
+ * texcache_up_stats: {upscaled builds, upscaled textures given up to the budget, MB held}. */
+GLuint texcache_get_up(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2],
+                       const struct pix_modes *m, int up_n, GLuint *up, int *upk);
+void texcache_up_stats(unsigned long out[3]);
 void texcache_age(uint64_t writes);
 void texcache_stats(unsigned long *builds, unsigned long *entries);
 void texcache_close(void);

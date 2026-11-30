@@ -534,6 +534,14 @@ static uint32_t lookup_texel(const struct src *src, uint32_t format, uint32_t te
                   (uint32_t)src->mem[a] | (uint32_t)src->mem[(a + 1u) & TEX_MASK] << 8);
 }
 
+/* An upscaled texel (tmu_up's [r, g, b, a] level, display only) as ARGB, at column s of the row
+ * starting at texel tc (tc already times the level's width, as lookup_texel's). */
+static uint32_t up_texel(const uint8_t *lv, int32_t s, int32_t tc)
+{
+    const uint8_t *p = lv + 4u * ((size_t)(uint32_t)tc + (size_t)(uint32_t)s);
+    return argb(p[3], p[0], p[1], p[2]);
+}
+
 /* rgbaint_t::bilinear_filter_rgbaint (MAME's x86-64 SSE build, rgbsse.h): the 2 x 2 weighted
  * mean per channel, with 8-bit weights u and v. The capture was made on x86-64, so this
  * reproduces that path's exact fixed-point rounding, which a channel-packed lerp with an
@@ -567,7 +575,7 @@ static const uint8_t LOD_DITHER[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 1
  * the LOD dither (they reach the dither through the same (y, x) the colour dither uses). */
 static void texel_setup(const struct tmu_snapshot *st, const struct tmu_iter *it,
                         const struct layout *l, int32_t x, int32_t y, int32_t *so, int32_t *to,
-                        int32_t *lodo, int32_t *ilodo, int *pointo)
+                        int32_t *lodo, int32_t *ilodo, int *pointo, int32_t *rawo)
 {
     uint32_t mode = st->texmode;
     int32_t s, tc, lod = it->lodbase, ilod;
@@ -585,6 +593,7 @@ static void texel_setup(const struct tmu_snapshot *st, const struct tmu_iter *it
     lod += l->lodbias;
     if (field(mode, 4, 1)) /* enable_lod_dither: the per-pixel 4x4 LOD dither */
         lod += (int32_t)LOD_DITHER[((y & 3) << 2) | (x & 3)] << 4;
+    *rawo = lod; /* before the clamps: how far past the finest level a magnified sample is */
     lod = sclamp(lod, l->lodmin, l->lodmax);
     ilod = lod >> 8;
     ilod += (int32_t)((~l->lodmask >> ilod) & 1u);
@@ -680,14 +689,17 @@ static void put_rgba(uint8_t rgba[4], uint32_t argb_value)
  * written since reset (the pixel's content is then unknown). rgba is [r, g, b, a]. x and y are
  * the pixel's screen column and frame-buffer row, for the per-pixel LOD dither. With taps (the
  * smooth texture filter, display only: tmu_texel_taps), a texel the card would point-sample is
- * fetched by the bilinear path and returned as its four combined taps and their weights. */
+ * fetched by the bilinear path and returned as its four combined taps and their weights. With
+ * up (the texture upscale, display only: tmu_texel_up), a sample magnifying the upscaled level
+ * reads the upscaled texels instead, by the same paths on coordinates scaled to them. */
 static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[4], int32_t x,
-                 int32_t y, struct tmu_taps *taps)
+                 int32_t y, struct tmu_taps *taps, const struct tmu_up *up)
 {
     struct layout l;
     uint32_t mode = src->s->texmode, texbase, raw;
-    int32_t s, tc, lod, ilod, smax, tmax;
+    int32_t s, tc, lod, ilod, smax, tmax, lodraw;
     int point, known = 1, smooth = 0;
+    const uint8_t *lv = NULL; /* the upscaled level read, if any */
     if (taps)
         taps->n = 0;
     if (src->s->trexinit1 & TREXINIT1_SEND_CONFIG) { /* tmu_config_send */
@@ -696,16 +708,38 @@ static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[
         return 0;
     }
     layout(src->s, &l);
-    texel_setup(src->s, it, &l, x, y, &s, &tc, &lod, &ilod, &point);
+    texel_setup(src->s, it, &l, x, y, &s, &tc, &lod, &ilod, &point, &lodraw);
     if (point && taps) /* the renderer's copy of the filter bits, never the card's */
         point = 0, smooth = 1;
     texbase = l.lodoffset[ilod];
     smax = (int32_t)(l.wmask >> ilod);
     tmax = (int32_t)(l.hmask >> ilod);
+    s >>= ilod; /* S and T in 1/256 texel of the level */
+    tc >>= ilod;
+    if (up && ilod == up->lod && lodraw <= ilod * 256 && smax + 1 == up->w && tmax + 1 == up->h) {
+        /* the upscaled level of factor 2^e: e the magnification's whole doublings plus one, so
+         * at least one upscaled texel a sample, as the card's own level choice keeps; S and T
+         * first brought into one period (wrap) or just past the edges (clamp), which every
+         * decision below keeps, so their scaling cannot overflow */
+        int32_t e = ((ilod * 256 - lodraw) >> 8) + 1;
+        e = e > up->k ? up->k : e;
+        if (field(mode, 6, 1))
+            s = sclamp(s, -512, (smax + 2) * 256);
+        else
+            s &= (smax + 1) * 256 - 1;
+        if (field(mode, 7, 1))
+            tc = sclamp(tc, -512, (tmax + 2) * 256);
+        else
+            tc &= (tmax + 1) * 256 - 1;
+        s *= 1 << e;
+        tc *= 1 << e;
+        smax = (smax + 1) * (1 << e) - 1;
+        tmax = (tmax + 1) * (1 << e) - 1;
+        lv = up->lvl[up->k - e];
+    }
     if (point) {
-        int sh = ilod + 8;
-        s >>= sh;
-        tc >>= sh;
+        s >>= 8;
+        tc >>= 8;
         if (field(mode, 6, 1))
             s = sclamp(s, 0, smax);
         if (field(mode, 7, 1))
@@ -713,12 +747,11 @@ static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[
         s &= smax;
         tc &= tmax;
         tc *= smax + 1;
-        raw = lookup_texel(src, field(mode, 8, 4), texbase, s, tc, &known);
+        raw = lv ? up_texel(lv, s, tc) : lookup_texel(src, field(mode, 8, 4), texbase, s, tc,
+                                                      &known);
     } else {
         int32_t s1, t1;
         uint32_t sfrac, tfrac, c0, c1, c2, c3;
-        s >>= ilod;
-        tc >>= ilod;
         s -= 0x80;
         tc -= 0x80;
         sfrac = (uint32_t)s & BILINEAR_MASK;
@@ -751,10 +784,12 @@ static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[
              * sample is known */
             uint32_t u = sfrac >> 4, v = tfrac >> 4, c[4];
             int k[4] = {1, 1, 1, 1}, near = (v >= 8 ? 2 : 0) + (u >= 8 ? 1 : 0);
-            c[0] = lookup_texel(src, field(mode, 8, 4), texbase, s, tc, &k[0]);
-            c[1] = lookup_texel(src, field(mode, 8, 4), texbase, s1, tc, &k[1]);
-            c[2] = lookup_texel(src, field(mode, 8, 4), texbase, s, t1, &k[2]);
-            c[3] = lookup_texel(src, field(mode, 8, 4), texbase, s1, t1, &k[3]);
+#define FETCH(a, b, kn)                                                                        \
+    (lv ? up_texel(lv, (a), (b)) : lookup_texel(src, field(mode, 8, 4), texbase, (a), (b), (kn)))
+            c[0] = FETCH(s, tc, &k[0]);
+            c[1] = FETCH(s1, tc, &k[1]);
+            c[2] = FETCH(s, t1, &k[2]);
+            c[3] = FETCH(s1, t1, &k[3]);
             if (!k[near])
                 return -1;
             taps->w[0] = (uint16_t)((16u - u) * (16u - v));
@@ -767,10 +802,11 @@ static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[
             memcpy(rgba, taps->c[near], 4);
             return 0;
         }
-        c0 = lookup_texel(src, field(mode, 8, 4), texbase, s, tc, &known);
-        c1 = lookup_texel(src, field(mode, 8, 4), texbase, s1, tc, &known);
-        c2 = lookup_texel(src, field(mode, 8, 4), texbase, s, t1, &known);
-        c3 = lookup_texel(src, field(mode, 8, 4), texbase, s1, t1, &known);
+        c0 = FETCH(s, tc, &known);
+        c1 = FETCH(s1, tc, &known);
+        c2 = FETCH(s, t1, &known);
+        c3 = FETCH(s1, t1, &known);
+#undef FETCH
         raw = bilinear(c0, c1, c2, c3, sfrac, tfrac);
     }
     if (!known)
@@ -782,14 +818,14 @@ static int texel(const struct src *src, const struct tmu_iter *it, uint8_t rgba[
 int tmu_texel(const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y)
 {
     struct src src = {&t.live, t.mem, t.known};
-    return texel(&src, it, rgba, x, y, NULL);
+    return texel(&src, it, rgba, x, y, NULL, NULL);
 }
 
 int tmu_texel_hd(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
                  const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y)
 {
     struct src src = {s, mem, known};
-    return texel(&src, it, rgba, x, y, NULL);
+    return texel(&src, it, rgba, x, y, NULL, NULL);
 }
 
 int tmu_texel_taps(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
@@ -797,7 +833,15 @@ int tmu_texel_taps(const struct tmu_snapshot *s, const uint8_t *mem, const uint8
                    struct tmu_taps *taps)
 {
     struct src src = {s, mem, known};
-    return texel(&src, it, rgba, x, y, taps);
+    return texel(&src, it, rgba, x, y, taps, NULL);
+}
+
+int tmu_texel_up(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
+                 const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y,
+                 struct tmu_taps *taps, const struct tmu_up *up)
+{
+    struct src src = {s, mem, known};
+    return texel(&src, it, rgba, x, y, taps, up);
 }
 
 /* A whole mip level of the texture a snapshot describes, point-fetched texel by texel by the
@@ -841,6 +885,7 @@ void tmu_probe(const struct tmu_iter *it, int32_t out[4], int32_t x, int32_t y)
 {
     struct layout l;
     int point;
+    int32_t raw;
     layout(&t.live, &l);
-    texel_setup(&t.live, it, &l, x, y, &out[0], &out[1], &out[2], &out[3], &point);
+    texel_setup(&t.live, it, &l, x, y, &out[0], &out[1], &out[2], &out[3], &point, &raw);
 }

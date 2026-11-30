@@ -143,6 +143,18 @@ void vhd_apply(void);
 #define VHD_TEX_SMOOTH 1
 void voodoo_texfilter_set(int filter);
 int voodoo_texfilter(void);
+/* The ENHANCED renderers' texture upscale (display only, as the texture filter): 0 off, or 2
+ * or 4, the factor every texture's base level is magnified by when it is cached, through
+ * tex_upscale (voodoo_upscale.c), before the renderers sample it (tmu_texel_up; shaders.c).
+ * voodoo_texupscale_set: from any thread (the window's menu, at the start
+ * CARNEVIL_TEXTURE_UPSCALE), anything else than 2 or 4 is 0; voodoo_texupscale: read by the
+ * render thread once a triangle. voodoo_backdrop_upscale_set / voodoo_backdrop_upscale: the GPU
+ * backend's edge-directed magnifier for the raw LFB pixels (the backdrops and movies the game
+ * writes straight into the frame buffer), 0 off, 1 on; the CPU renderer replicates them. */
+void voodoo_texupscale_set(int n);
+int voodoo_texupscale(void);
+void voodoo_backdrop_upscale_set(int on);
+int voodoo_backdrop_upscale(void);
 /* Inside the model: the clut and the pens (voodoo_screen.c). vscr_reset: the power-on clut.
  * vscr_clut_write: a clutData write. vscr_vblank: the card's retrace, at card time `at`.
  * vscr_shown_clut: the clut as last latched with the shown pens (for a VD_RESEED). */
@@ -464,6 +476,69 @@ int tmu_texel_taps(const struct tmu_snapshot *s, const uint8_t *mem, const uint8
  * configuration word instead of texels. */
 int tmu_decode_level(const struct tmu_snapshot *s, const uint8_t *tex, const uint8_t *known,
                      int lod, uint8_t *rgba, int *w, int *h, uint32_t range[2]);
+/* The texture upscale (voodoo_upscale.c; display only).
+ *
+ * struct tex_up_keying: what a draw discards of a texture, as the upscaler must keep it: the
+ * chroma key's colour (0x00RRGGBB) when the draw keys the texture's colour (fbzMode bit 1, the
+ * colour combine's RGB select the texture), the alpha mask when it masks the texture's alpha
+ * (bit 13, the alpha select the texture), and the texture's clamp per axis (textureMode bits 6
+ * and 7: the neighbourhood clamps there, else wraps). tex_up_keying_of: a draw's, from its TMU
+ * snapshot and modes (m NULL: nothing keyed). Plain words, so it compares and hashes whole.
+ *
+ * tex_upscale: the w x h [r, g, b, a] image src (1 to 256 each way) magnified n times (2 or 4)
+ * into dst ((w n) x (h n)) by the edge-directed rules at the top of voodoo_upscale.c (modelled
+ * on xBR level 2): a texel with no edge through a corner is copied whole, an edge's line takes
+ * the area past it from the neighbour, alpha-premultiplied; a keyed texel (k) never mixes with
+ * an unkeyed one. 0, or -1 for a bad size or factor, or no memory.
+ *
+ * struct tmu_up: an upscaled texture as the sampler reads it: Voodoo LOD `lod` (the texture's
+ * base level, tex_up_base_level), w x h, held at 2^k times (lvl[0]) and, for k 2, also at 2
+ * times (lvl[1]); lvl[j] is (w << (k - j)) x (h << (k - j)) texels of [r, g, b, a].
+ * tex_up_levels: lvl[0..k-1] of a decoded base level, n 2 (k 1) or 4 (k 2); tex_up_bytes their
+ * size.
+ *
+ * tmu_texel_up: tmu_texel_taps with an upscaled texture (up NULL: tmu_texel_taps). Where the
+ * texel's level is the upscaled one and the sample magnifies it (the unclamped LOD below the
+ * level), the fetch reads the upscaled level of the largest factor 2^e (e up to k) that keeps
+ * the magnified texture at least one texel a sample, as the card's own level choice does
+ * (e = floor(magnification) + 1); the coordinates are the card's, times 2^e, through the card's
+ * own point, bilinear and smooth-filter paths, clamp and wrap. Elsewhere the card's own texel.
+ *
+ * The CPU renderer's cache of upscaled textures (vup_*; one owner thread): vup_new, vup_free;
+ * vup_clear drops every entry (a reseed); vup_write: a texture write of four bytes at addr
+ * into the memory the caller samples (entries reading it are rebuilt at their next get);
+ * vup_get: the upscaled texture for a draw (snapshot s, modes m) at factor n from the memory
+ * tex/known, built if needed, NULL when it cannot be (a texel of its base level never written,
+ * no memory, or the TMU sending its configuration word); valid until the next vup_get.
+ * At most 64 entries and 96 MB of upscaled texels, the least recently used dropped first.
+ * vup_builds: the builds so far. */
+struct tex_up_keying {
+    uint32_t chroma, key, amask, clamp_s, clamp_t;
+};
+void tex_up_keying_of(const struct tmu_snapshot *s, const struct pix_modes *m,
+                      struct tex_up_keying *k);
+int tex_upscale(const uint8_t *src, int w, int h, int n, const struct tex_up_keying *k,
+                uint8_t *dst);
+int tex_up_base_level(const struct tmu_snapshot *s);
+struct tmu_up {
+    int k, lod, w, h;
+    const uint8_t *lvl[2];
+};
+int tex_up_levels(const struct tmu_snapshot *s, const struct pix_modes *m, const uint8_t *base,
+                  int w, int h, int n, uint8_t *out[2]);
+size_t tex_up_bytes(int w, int h, int n);
+int tmu_texel_up(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
+                 const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y,
+                 struct tmu_taps *taps, const struct tmu_up *up);
+struct vup_cache;
+struct vup_cache *vup_new(void);
+void vup_free(struct vup_cache *c);
+void vup_clear(struct vup_cache *c);
+void vup_write(struct vup_cache *c, uint32_t addr);
+const struct tmu_up *vup_get(struct vup_cache *c, const struct tmu_snapshot *s,
+                             const struct pix_modes *m, int n, const uint8_t *tex,
+                             const uint8_t *known);
+unsigned long vup_builds(const struct vup_cache *c);
 /* The sub-pixel adjustment (fbzColorPath bit 26) applied to the TMU's S, T and W starts, for
  * vfb_triangle; dxs and dys are 8 - (Ax & 15) and 8 - (Ay & 15). */
 void tmu_subpixel(int32_t dxs, int32_t dys);

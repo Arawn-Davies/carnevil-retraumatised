@@ -720,9 +720,9 @@ static void dst_bind(int i, const int r[4], int reads)
     gl.ActiveTexture(GL_TEXTURE0);
 }
 
-/* The mode uniforms of a draw and its texture (tex, 0 for none) and fog table bound; the
- * program in use. */
-static void set_modes(const struct pix_modes *m, int textured, GLuint tex)
+/* The mode uniforms of a draw and its texture (tex, 0 for none; up its upscaled levels, upk of
+ * them, 0 for none) and fog table bound; the program in use. */
+static void set_modes(const struct pix_modes *m, int textured, GLuint tex, GLuint up, int upk)
 {
     gl.UseProgram(g.prog);
     gl.Uniform2f(g.loc[U_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
@@ -742,6 +742,10 @@ static void set_modes(const struct pix_modes *m, int textured, GLuint tex)
     /* the smooth texture filter: the renderer's copy of the filter bits only (shaders.c's
      * texel and combine_taps), as the CPU renderer's (voodoo_hd.c) */
     gl.Uniform1i(g.loc[U_SMOOTH], textured && voodoo_texfilter() == VHD_TEX_SMOOTH);
+    /* the texture upscale: the upscaled levels on unit 4, read only where u_upk says so */
+    gl.Uniform1i(g.loc[U_UPK], textured && tex && up ? upk : 0);
+    gl.ActiveTexture(GL_TEXTURE4);
+    gl.BindTexture(GL_TEXTURE_2D, textured && tex && up ? up : g.notex);
     gl.ActiveTexture(GL_TEXTURE0);
     gl.BindTexture(GL_TEXTURE_2D, tex ? tex : g.notex); /* the shader reads it only if tex */
     gl.ActiveTexture(GL_TEXTURE1);
@@ -919,8 +923,9 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
     const struct pix_modes *m = &t->m;
     int flip = (m->fbz & 0x20000u) != 0, i, sendcfg;
     float vb[3 * VERTEX_FLOATS];
-    GLuint tex = 0;
+    GLuint tex = 0, up = 0;
     int levels[2] = {0, 0}; /* the bound texture's [base, max] (none: unread, u_texon 0) */
+    int upk = 0;
     int colour = (m->fbz & 0x200u) != 0, hasaux, aux, r[4];
     if (!g.on || !g.prog)
         return;
@@ -961,9 +966,9 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
         return;
     sendcfg = (t->tmu.trexinit1 & (1u << 18)) != 0;
     gl.ActiveTexture(GL_TEXTURE0);
-    if (t->textured && !sendcfg)
-        tex = texcache_get(&t->tmu, t->tmu.tex_gen, levels); /* binds, unbinds unit 0 */
-    set_modes(m, t->textured, tex);
+    if (t->textured && !sendcfg) /* binds, unbinds unit 0 */
+        tex = texcache_get_up(&t->tmu, t->tmu.tex_gen, levels, m, voodoo_texupscale(), &up, &upk);
+    set_modes(m, t->textured, tex, up, upk);
     if (t->textured)
         tmu_uniforms(&t->tmu, levels);
     set_vertices(vb, 3);
@@ -1002,7 +1007,7 @@ static void lfb_pipeline(const struct vdraw_lfb *l)
     vb[7] = (float)((double)in->w / 281474976710656.0);
     vb[8] = vb[9] = 0.0f, vb[10] = 1.0f;
     r[0] = in->x * S, r[1] = in->y * S, r[2] = r[0] + S, r[3] = r[1] + S;
-    set_modes(m, 0, 0);
+    set_modes(m, 0, 0, 0, 0);
     set_vertices(vb, 1);
     draw_pipe(i, m, GL_POINTS, 1, r, colour, aux, hasaux);
 }
@@ -1080,6 +1085,9 @@ static void lfb_flush(void)
         gl.Uniform2f(g.lloc[B_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
         gl.Uniform1i(g.lloc[B_SCALE], S);
         gl.Uniform1i(g.lloc[B_AUX], k == 3);
+        /* the backdrop upscale (display only): colour only, and only where there are samples
+         * to draw an edge in; the depth stays the card's pixel in every sample */
+        gl.Uniform1i(g.lloc[B_UP], k < 3 && S >= 2 && voodoo_backdrop_upscale());
         gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[k < 3 ? k : 0].fbo);
         gl.Viewport(0, 0, g.tw, g.th);
         gl.ColorMaski(0, k < 3, k < 3, k < 3, k < 3);

@@ -39,6 +39,7 @@
 #define SEND_CONFIG (1u << 18) /* trexInit1: the TMU sends its configuration word */
 #define LAYOUT_BITS 0xF1FC0000u /* tLOD bits 18 to 24 and 28 to 31 */
 #define MAX_TEXELS (256 * 256)
+#define UP_BUDGET ((size_t)384 << 20) /* the upscaled textures' bytes held at most */
 /* The copy's generations: a count of the writes it has taken, wide enough never to wrap. */
 typedef uint64_t gen_t;
 #define NEWER(a, b) ((a) > (b))
@@ -48,12 +49,19 @@ struct key {
     uint32_t tlod;
     uint32_t format, lo, hi;
     uint64_t tables;
+    /* the texture upscale: the factor (0 none) and what the draw keys (tex_up_keying), so one
+     * texture drawn keyed and unkeyed is two entries; all zero with the upscale off */
+    uint32_t up_n;
+    struct tex_up_keying keying;
 };
 
 struct entry {
     struct key k;
     uint64_t hash;
     GLuint tex;
+    GLuint up;               /* the upscaled base level (0: none), its levels and bytes */
+    int upk;
+    size_t upbytes;
     gen_t checked;           /* the copy's generation the texture was last known current at */
     uint32_t range[9][2];    /* the bytes level lo + i reads: first, count */
     int bnext, prev, next;   /* the bucket's chain; the LRU list (prev: more recent) */
@@ -64,6 +72,9 @@ static struct {
     gen_t *page_gen;         /* each page's generation: the copy's at its last write */
     gen_t gen;               /* the copy's generation: the writes it has taken since made */
     uint8_t *stage;          /* one level's texels for the upload */
+    uint8_t *upsrc, *upstage; /* the base level decoded, and its upscaled levels */
+    size_t upbytes;          /* the upscaled textures' bytes held */
+    unsigned long up_builds, up_evictions;
     struct entry e[TEXCACHE_ENTRIES];
     int bucket[BUCKETS];
     int head, tail, count, used; /* the LRU list (head the most recent); slots ever taken */
@@ -85,10 +96,15 @@ static uint32_t field(uint32_t v, int lo, int bits)
     return (v >> lo) & ((1u << bits) - 1u);
 }
 
-static void make_key(const struct tmu_snapshot *s, struct key *k)
+static void make_key(const struct tmu_snapshot *s, const struct pix_modes *m, int up_n,
+                     struct key *k)
 {
     uint32_t lod = s->tlod, lo = field(lod, 0, 6) >> 2, hi = field(lod, 6, 6) >> 2;
     memset(k, 0, sizeof *k);
+    if (up_n == 2 || up_n == 4) {
+        k->up_n = (uint32_t)up_n;
+        tex_up_keying_of(s, m, &k->keying);
+    }
     k->base[0] = s->texbase[0] & 0xFFFFFu;
     if (field(lod, 24, 1) && field(lod, 28, 4) == 0)
         for (int i = 1; i < 4; i++)
@@ -149,6 +165,17 @@ static void bucket_unlink(int i)
     *p = c.e[i].bnext;
 }
 
+/* An entry's upscaled texture deleted. */
+static void drop_up(struct entry *e)
+{
+    if (e->up)
+        gl.DeleteTextures(1, &e->up);
+    e->up = 0;
+    e->upk = 0;
+    c.upbytes -= e->upbytes;
+    e->upbytes = 0;
+}
+
 /* An entry out of the cache, its texture deleted; its slot is free again. */
 static void drop(int i)
 {
@@ -157,6 +184,7 @@ static void drop(int i)
     if (c.e[i].tex)
         gl.DeleteTextures(1, &c.e[i].tex);
     c.e[i].tex = 0;
+    drop_up(&c.e[i]);
     c.e[i].bnext = c.e[i].prev = NONE;
     c.e[i].next = NONE;
     c.count--;
@@ -185,6 +213,50 @@ static int dirty(const struct entry *e)
                 return 1;
     }
     return 0;
+}
+
+/* The upscaled base level of entry i (the texture upscale): the base level decoded again from
+ * the copy and, when every texel of it was written, magnified by tex_up_levels (the CPU
+ * renderer's very function) and uploaded as GL levels 0 to k - 1; else none, and the draw
+ * samples the card's own levels. Past the budget the least recently used entries other than i
+ * give their upscaled textures up first (made again at their next get). */
+static void build_up(int i, const struct tmu_snapshot *s, const struct pix_modes *m)
+{
+    struct entry *e = &c.e[i];
+    int w, h, n = (int)e->k.up_n, k = n == 4 ? 2 : 1;
+    size_t bytes;
+    uint8_t *out[2];
+    drop_up(e);
+    e->upk = -1; /* tried: none unless built below */
+    if (!n || !c.upsrc)
+        return;
+    if (tmu_decode_level(s, c.tex, c.known, (int)e->k.lo, c.upsrc, &w, &h, NULL) != 0)
+        return;
+    bytes = tex_up_bytes(w, h, n);
+    for (int j = c.tail; j != NONE && c.upbytes + bytes > UP_BUDGET; j = c.e[j].prev)
+        if (j != i && c.e[j].up) {
+            drop_up(&c.e[j]);
+            c.up_evictions++;
+        }
+    out[0] = c.upstage;
+    out[1] = c.upstage + 4u * (size_t)w * (size_t)h * (size_t)n * (size_t)n;
+    if (tex_up_levels(s, m, c.upsrc, w, h, n, out) != 0)
+        return;
+    gl.GenTextures(1, &e->up);
+    gl.BindTexture(GL_TEXTURE_2D, e->up);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    for (int j = 0; j < k; j++)
+        gl.TexImage2D(GL_TEXTURE_2D, j, GL_RGBA8, w << (k - j), h << (k - j), 0, GL_RGBA,
+                      GL_UNSIGNED_BYTE, out[j]);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, k - 1);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    e->upk = k;
+    e->upbytes = bytes;
+    c.upbytes += bytes;
+    c.up_builds++;
 }
 
 /* Every level of e decoded from the copy and uploaded. 0, or -1 (no texels, a GL error). */
@@ -235,7 +307,9 @@ int texcache_reseed(const uint8_t *tex, const uint8_t *known, uint32_t tex_gen)
         c.known = malloc(TMU_TEX_BYTES / 8);
         c.page_gen = malloc(PAGES * sizeof *c.page_gen);
         c.stage = malloc(4 * MAX_TEXELS);
-        if (!c.tex || !c.known || !c.page_gen || !c.stage) {
+        c.upsrc = malloc(4 * MAX_TEXELS);
+        c.upstage = malloc(tex_up_bytes(256, 256, 4));
+        if (!c.tex || !c.known || !c.page_gen || !c.stage || !c.upsrc || !c.upstage) {
             texcache_close();
             return -1;
         }
@@ -269,12 +343,36 @@ void texcache_write(const struct vdraw_tex *tw)
 
 GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2])
 {
+    return texcache_get_up(s, tex_gen, levels, NULL, 0, NULL, NULL);
+}
+
+/* The upscaled texture of entry i as the draw reads it (built when not tried yet, or given
+ * up to the budget since). */
+static void up_out(int i, const struct tmu_snapshot *s, const struct pix_modes *m, GLuint *up,
+                   int *upk)
+{
+    struct entry *e = &c.e[i];
+    if (e->k.up_n && e->upk == 0)
+        build_up(i, s, m);
+    if (up)
+        *up = e->upk > 0 ? e->up : 0;
+    if (upk)
+        *upk = e->upk > 0 ? e->upk : 0;
+}
+
+GLuint texcache_get_up(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2],
+                       const struct pix_modes *m, int up_n, GLuint *up, int *upk)
+{
     struct key k;
     uint64_t h;
     int i;
+    if (up)
+        *up = 0;
+    if (upk)
+        *upk = 0;
     if (!c.tex || (s->trexinit1 & SEND_CONFIG))
         return 0;
-    make_key(s, &k);
+    make_key(s, m, up_n, &k);
     h = fnv(FNV_BASIS, &k, sizeof k);
     for (i = c.bucket[h & (BUCKETS - 1)]; i != NONE; i = c.e[i].bnext)
         if (c.e[i].hash == h && memcmp(&c.e[i].k, &k, sizeof k) == 0)
@@ -285,9 +383,12 @@ GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2
          * under a long run's uploads): unchanged since the entry was checked, no write came */
         (void)tex_gen;
         if (e->checked != c.gen) {
-            if (dirty(e) && build(e, s) != 0) {
-                drop(i);
-                return 0;
+            if (dirty(e)) {
+                if (build(e, s) != 0) {
+                    drop(i);
+                    return 0;
+                }
+                drop_up(e); /* made again from the new texels below */
             }
             e->checked = c.gen;
         }
@@ -295,6 +396,7 @@ GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2
         lru_front(i);
         if (levels)
             levels[0] = (int)e->k.lo, levels[1] = (int)e->k.hi;
+        up_out(i, s, m, up, upk);
         return e->tex;
     }
     if (!c.nfreed && c.used == TEXCACHE_ENTRIES)
@@ -303,6 +405,7 @@ GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2
     c.e[i].k = k;
     c.e[i].hash = h;
     c.e[i].tex = 0;
+    c.e[i].up = 0, c.e[i].upk = 0, c.e[i].upbytes = 0;
     c.e[i].bnext = c.bucket[h & (BUCKETS - 1)];
     c.bucket[h & (BUCKETS - 1)] = i;
     lru_front(i);
@@ -313,7 +416,15 @@ GLuint texcache_get(const struct tmu_snapshot *s, uint32_t tex_gen, int levels[2
     }
     if (levels)
         levels[0] = (int)k.lo, levels[1] = (int)k.hi;
+    up_out(i, s, m, up, upk);
     return c.e[i].tex;
+}
+
+void texcache_up_stats(unsigned long out[3])
+{
+    out[0] = c.up_builds;
+    out[1] = c.up_evictions;
+    out[2] = (unsigned long)(c.upbytes >> 20);
 }
 
 void texcache_age(uint64_t writes)
@@ -335,5 +446,7 @@ void texcache_close(void)
     free(c.known);
     free(c.page_gen);
     free(c.stage);
+    free(c.upsrc);
+    free(c.upstage);
     memset(&c, 0, sizeof c);
 }

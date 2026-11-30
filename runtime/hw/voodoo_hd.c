@@ -52,6 +52,8 @@ static int applied;            /* the last VD_RESEED's (machine thread) */
 static _Atomic int hd_failed;  /* the render thread found no memory for the shadow */
 static _Atomic int gpu_showing; /* the GPU backend hands the window frames (render thread) */
 static _Atomic int texfilter;   /* VHD_TEX_AUTHENTIC or VHD_TEX_SMOOTH (any thread sets it) */
+static _Atomic int texupscale;  /* 0, 2 or 4 (any thread sets it) */
+static _Atomic int bdupscale;   /* the GPU's backdrop upscale, 0 or 1 (any thread sets it) */
 
 /* The renderer's own state, built from events only (render thread). */
 static struct {
@@ -61,6 +63,7 @@ static struct {
     uint32_t clut[33];          /* the clut as last latched */
     struct vdraw_frame frame;   /* the last retrace */
     int have_frame;
+    struct vup_cache *up;       /* the upscaled textures (TEXTURE UPSCALE), from tex */
 } r;
 
 int vhd_shows(void)
@@ -90,6 +93,28 @@ void voodoo_texfilter_set(int filter)
 int voodoo_texfilter(void)
 {
     return atomic_load_explicit(&texfilter, memory_order_relaxed);
+}
+
+/* The texture upscale and the backdrop upscale are display only too: the renderers' texture
+ * caches and the GPU's raw LFB pass read them, nothing of the card's. */
+void voodoo_texupscale_set(int n)
+{
+    atomic_store_explicit(&texupscale, n == 2 || n == 4 ? n : 0, memory_order_relaxed);
+}
+
+int voodoo_texupscale(void)
+{
+    return atomic_load_explicit(&texupscale, memory_order_relaxed);
+}
+
+void voodoo_backdrop_upscale_set(int on)
+{
+    atomic_store_explicit(&bdupscale, on != 0, memory_order_relaxed);
+}
+
+int voodoo_backdrop_upscale(void)
+{
+    return atomic_load_explicit(&bdupscale, memory_order_relaxed);
 }
 
 /* The request is a release store, read with acquire (vhd_apply, voodoo_hd_requested), so what
@@ -133,6 +158,8 @@ static void drop_all(void)
     r.tex = r.tex_known = NULL;
     r.scale = 0;
     r.have_frame = 0;
+    vup_free(r.up);
+    r.up = NULL;
 }
 
 /* Start again from a VD_RESEED's copy: colour expanded to 24 bits, the aux buffer's depth or
@@ -149,7 +176,8 @@ static void reseed(const struct vdraw_reseed *rs)
     r.sh = malloc((size_t)VFB_PIXELS * n * sizeof *r.sh);
     r.tex = malloc(TMU_TEX_BYTES);
     r.tex_known = malloc(TMU_TEX_BYTES / 8);
-    if (!r.sh || !r.tex || !r.tex_known) {
+    r.up = vup_new(); /* empty until a draw asks for an upscaled texture */
+    if (!r.sh || !r.tex || !r.tex_known || !r.up) {
         drop_all(); /* no memory: the machine shows the card's own picture (vhd_shows) */
         atomic_store_explicit(&hd_failed, 1, memory_order_relaxed);
         return;
@@ -222,6 +250,7 @@ static void tex_write(const struct vdraw_tex *tw)
         r.tex[a] = tw->bytes[i];
         r.tex_known[a / 8] |= (uint8_t)(1u << (a % 8));
     }
+    vup_write(r.up, tw->addr);
 }
 
 /* A double to int32, floored and saturated (the shadow's iterated values; no undefined cast). */
@@ -257,6 +286,9 @@ static void hd_triangle(const struct vdraw_tri *t)
     struct pix_hd target = {&t->m, t->rgb_base, t->aux_base, t->rowpixels, r.sh,
                             (uint32_t)(S * S)};
     struct tmu_taps taps, *tp = voodoo_texfilter() == VHD_TEX_SMOOTH ? &taps : NULL;
+    int upn = voodoo_texupscale();
+    const struct tmu_up *up =
+        t->textured && upn ? vup_get(r.up, &t->tmu, &t->m, upn, r.tex, r.tex_known) : NULL;
     for (int32_t Y = Y1; Y < Y3; Y++) {
         float fy = ((float)Y + 0.5f) / (float)S, sx = v1[0] + (fy - v1[1]) * t->d13, ex;
         int32_t a, b, y = (int32_t)floorf((float)Y / (float)S), row, sy;
@@ -307,7 +339,7 @@ static void hd_triangle(const struct vdraw_tri *t)
             if (t->textured) {
                 uint8_t rgba[4];
                 int known =
-                    tmu_texel_taps(&t->tmu, r.tex, r.tex_known, &it, rgba, x, row, tp) == 0;
+                    tmu_texel_up(&t->tmu, r.tex, r.tex_known, &it, rgba, x, row, tp, up) == 0;
                 tmu_iter_step(&it);
                 if (!known)
                     continue;

@@ -81,6 +81,11 @@ static const char FS[] =
     "uniform int u_level0, u_level1;\n"
     "uniform sampler2D u_tex;\n"
     "uniform sampler2D u_fogtab;\n"
+    /* the texture upscale: the bound texture's upscaled base level (texcache.h), and the level
+     * of it texel() reads for this sample (-1: the card's own levels) */
+    "uniform int u_upk;\n"
+    "uniform sampler2D u_uptex;\n"
+    "int g_uplv = -1;\n"
     /* MAME's s_log2_table (voodoo_tmu.c's LOG2_TABLE): log2's fraction, 0.8, top 7 bits */
     "const int LOG2[128] = int[128](\n"
     "    0, 2, 5, 8, 11, 14, 16, 19, 22, 25, 27, 30, 33, 35, 38, 40,\n"
@@ -178,6 +183,7 @@ static const char FS[] =
     "}\n"
     "ivec4 fetch(int s, int t, int ilod) {\n"
     "    if (u_texon == 0) return ivec4(0);\n"
+    "    if (g_uplv >= 0) return ivec4(round(texelFetch(u_uptex, ivec2(s, t), g_uplv) * 255.0));\n"
     "    return ivec4(round(texelFetch(u_tex, ivec2(s, t), ilod - u_level0) * 255.0));\n"
     "}\n"
     /* bilinear_filter_rgbaint (MAME's x86-64 path): X full precision, one rounding in Y */
@@ -229,6 +235,7 @@ static const char FS[] =
     "    }\n"
     "    if (bit(m, 3) && tw < 0.0) { s = 0; t = 0; }\n"
     "    lod += u_lodbias;\n"
+    "    int lodraw = lod;\n"
     "    lod = lod < u_lodmin ? u_lodmin : lod > u_lodmax ? u_lodmax : lod;\n"
     "    int ilod = lod >> 8;\n"
     "    ilod += int((~u_lodmask >> uint(ilod)) & 1u);\n"
@@ -239,16 +246,29 @@ static const char FS[] =
      * card's own model does not define */
     "    ilod = clamp(ilod, u_level0, u_level1);\n"
     "    int smax = u_wmask >> ilod, tmax = u_hmask >> ilod;\n"
+    "    s >>= ilod;\n"
+    "    t >>= ilod;\n"
+    /* the texture upscale (voodoo_tmu.c's texel with tmu_up): a sample magnifying the upscaled
+     * level reads its level of factor 2^e, S and T first brought into one period or just past
+     * the clamped edges, then scaled */
+    "    if (u_upk > 0 && ilod == u_level0 && lodraw <= ilod * 256) {\n"
+    "        int e = min(((ilod * 256 - lodraw) >> 8) + 1, u_upk);\n"
+    "        if (bit(m, 6)) s = clamp(s, -512, (smax + 2) * 256); else s &= (smax + 1) * 256 - 1;\n"
+    "        if (bit(m, 7)) t = clamp(t, -512, (tmax + 2) * 256); else t &= (tmax + 1) * 256 - 1;\n"
+    "        s *= 1 << e;\n"
+    "        t *= 1 << e;\n"
+    "        smax = (smax + 1) * (1 << e) - 1;\n"
+    "        tmax = (tmax + 1) * (1 << e) - 1;\n"
+    "        g_uplv = u_upk - e;\n"
+    "    }\n"
     "    ivec4 raw;\n"
     "    if (point) {\n"
-    "        s >>= ilod + 8;\n"
-    "        t >>= ilod + 8;\n"
+    "        s >>= 8;\n"
+    "        t >>= 8;\n"
     "        if (bit(m, 6)) s = clamp(s, 0, smax);\n"
     "        if (bit(m, 7)) t = clamp(t, 0, tmax);\n"
     "        raw = fetch(s & smax, t & tmax, ilod);\n"
     "    } else {\n"
-    "        s >>= ilod;\n"
-    "        t >>= ilod;\n"
     "        s -= 0x80;\n"
     "        t -= 0x80;\n"
     "        int sf = s & 0xF0, tf = t & 0xF0;\n"
@@ -463,14 +483,84 @@ static const char LFB_VS[] =
     "    gl_Position = vec4(p / u_size * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
+/* The raw LFB pixels' program. Under the backdrop upscale (u_up, colour only) a sample's colour
+ * is its pixel's after voodoo_upscale.c's edge rules (modelled on xBR level 2, the same
+ * distance, thresholds and corner tests), each detected edge's line (x + y = 3/2, x + 2y = 2,
+ * 2x + y = 2 in the pixel's square, turned to the corner) drawn at the sample's own position
+ * with a ramp one sample wide across it, so the picture is resolved at the target's scale
+ * whatever it is. Only the pixels written in this flush's rectangle count as neighbours (the
+ * staging texture keeps older pixels outside it); any other neighbour is the pixel itself, so
+ * no edge is found against it. */
 static const char LFB_FS[] =
     "layout(location = 0) out vec4 o_color;\n"
     "layout(location = 1) out vec4 o_aux;\n"
-    "uniform int u_scale, u_aux;\n"
+    "uniform int u_scale, u_aux, u_up;\n"
+    "uniform vec4 u_rect;\n"
     "uniform sampler2D u_src;\n"
+    "vec4 g_c[25];\n"  /* the 5 x 5 neighbourhood, (dy + 2) * 5 + dx + 2 */
+    "ivec3 g_y[25];\n" /* their luma and colour differences */
+    "ivec3 yuv(vec4 c) {\n"
+    "    ivec3 v = ivec3(round(c.rgb * 255.0));\n"
+    "    int y = (77 * v.r + 150 * v.g + 29 * v.b + 128) >> 8;\n"
+    "    return ivec3(y, v.b - y, v.r - y);\n"
+    "}\n"
+    "int dist(ivec3 p, ivec3 q) { ivec3 d = abs(p - q); return 48 * d.x + 7 * d.y + 6 * d.z; }\n"
+    "bool eqc(ivec3 p, ivec3 q) { return dist(p, q) < 600; }\n"
+    /* the actual offset of canonical offset d for corner r (r 0 the bottom-right corner, then
+     * bottom-left, top-left, top-right), and a canonical position from an actual one */
+    "ivec2 rot(int r, ivec2 d) {\n"
+    "    return r == 0 ? d : r == 1 ? ivec2(-d.y, d.x) : r == 2 ? -d : ivec2(d.y, -d.x);\n"
+    "}\n"
+    "vec2 unrot(int r, vec2 a) {\n"
+    "    return r == 0 ? a : r == 1 ? vec2(a.y, -a.x) : r == 2 ? -a : vec2(-a.y, a.x);\n"
+    "}\n"
+    "int at(int r, int u, int v) { ivec2 d = rot(r, ivec2(u, v)); return (d.y + 2) * 5 + d.x + 2; }\n"
+    "ivec3 Y(int r, int u, int v) { return g_y[at(r, u, v)]; }\n"
+    "float ramp(float d, float w) { return clamp(d / w + 0.5, 0.0, 1.0); }\n"
+    "vec4 upscale(vec4 e, ivec2 p, vec2 pos) {\n"
+    "    ivec4 rc = ivec4(u_rect + 0.5) / u_scale;\n"
+    "    for (int j = 0; j < 25; j++) {\n"
+    "        ivec2 q = p + ivec2(j % 5 - 2, j / 5 - 2);\n"
+    "        vec4 c = e;\n"
+    "        if (q.x >= rc.x && q.y >= rc.y && q.x < rc.z && q.y < rc.w) {\n"
+    "            vec4 t = texelFetch(u_src, q, 0);\n"
+    "            if (t.a != 0.0) c = t;\n"
+    "        }\n"
+    "        g_c[j] = c;\n"
+    "        g_y[j] = yuv(c);\n"
+    "    }\n"
+    "    vec4 col = e;\n"
+    "    float h = 1.0 / float(u_scale);\n"
+    "    for (int r = 0; r < 4; r++) {\n"
+    "        ivec3 E = Y(r, 0, 0), F = Y(r, 1, 0), H = Y(r, 0, 1), I = Y(r, 1, 1);\n"
+    "        ivec3 B = Y(r, 0, -1), D = Y(r, -1, 0), C = Y(r, 1, -1), G = Y(r, -1, 1);\n"
+    "        ivec3 F4 = Y(r, 2, 0), I4 = Y(r, 2, 1), H5 = Y(r, 0, 2), I5 = Y(r, 1, 2);\n"
+    "        int de = dist(E, C) + dist(E, G) + dist(I, F4) + dist(I, H5) + 4 * dist(H, F);\n"
+    "        int di = dist(H, D) + dist(H, I5) + dist(F, I4) + dist(F, B) + 4 * dist(E, I);\n"
+    "        bool edge = de < di && !eqc(E, F) && !eqc(E, H) &&\n"
+    "                    ((!eqc(F, B) && !eqc(H, D)) || (eqc(E, I) && !eqc(F, I4) && !eqc(H, I5))\n"
+    "                     || eqc(E, G) || eqc(E, C));\n"
+    "        if (!edge) continue;\n"
+    "        bool sh = 2 * dist(F, G) <= dist(H, C) && !eqc(E, G) && !eqc(D, G);\n"
+    "        bool st = dist(F, G) >= 2 * dist(H, C) && !eqc(E, C) && !eqc(B, C);\n"
+    "        vec4 nb = dist(E, F) <= dist(E, H) ? g_c[at(r, 1, 0)] : g_c[at(r, 0, 1)];\n"
+    "        vec2 q = unrot(r, pos - 0.5) + 0.5;\n"
+    "        float cv;\n"
+    "        if (sh || st)\n"
+    "            cv = max(sh ? ramp(q.x + 2.0 * q.y - 2.0, 3.0 * h) : 0.0,\n"
+    "                     st ? ramp(2.0 * q.x + q.y - 2.0, 3.0 * h) : 0.0);\n"
+    "        else\n"
+    "            cv = ramp(q.x + q.y - 1.5, 2.0 * h);\n"
+    "        col = mix(col, nb, cv);\n"
+    "    }\n"
+    "    return col;\n"
+    "}\n"
     "void main() {\n"
-    "    vec4 t = texelFetch(u_src, ivec2(gl_FragCoord.xy) / u_scale, 0);\n"
+    "    ivec2 f = ivec2(gl_FragCoord.xy), p = f / u_scale;\n"
+    "    vec4 t = texelFetch(u_src, p, 0);\n"
     "    if ((u_aux == 0 ? t.a : t.g) == 0.0) discard;\n"
+    "    if (u_aux == 0 && u_up != 0)\n"
+    "        t = upscale(t, p, (vec2(f - p * u_scale) + 0.5) / float(u_scale));\n"
     "    o_color = vec4(t.rgb, 0.0);\n"
     "    o_aux = vec4(t.r, 0.0, 0.0, 0.0);\n"
     "    gl_FragDepth = t.r * (1.0 / 65536.0);\n" /* the aux blit keeps the depth in step */
@@ -502,10 +592,11 @@ static const char *const NAMES[U_COUNT] = {
     "u_lodmax",    "u_lodbias",    "u_lodmask",   "u_wmask",      "u_hmask",    "u_detailmax",
     "u_detailbias", "u_detailscale", "u_level0",  "u_level1",     "u_tex",      "u_fogtab",
     "u_hasaux",    "u_dstread",    "u_dst",       "u_dstaux",   "u_fast",     "u_smooth",
-    "u_vtx",
+    "u_upk",       "u_uptex",      "u_vtx",
 };
 
-static const char *const LFB_NAMES[B_COUNT] = {"u_size", "u_scale", "u_aux", "u_src", "u_rect"};
+static const char *const LFB_NAMES[B_COUNT] = {"u_size", "u_scale", "u_aux", "u_src", "u_rect",
+                                               "u_up"};
 
 static GLuint compile(GLenum kind, const char *glsl, const char *body, char *err, size_t errlen)
 {
@@ -574,6 +665,7 @@ GLuint shaders_build(const char *glsl, GLint loc[U_COUNT], char *err, size_t err
     gl.Uniform1i(loc[U_FOGTAB], 1);
     gl.Uniform1i(loc[U_DST], 2);
     gl.Uniform1i(loc[U_DSTAUX], 3);
+    gl.Uniform1i(loc[U_UPTEX], 4);
     return prog;
 }
 
