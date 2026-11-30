@@ -150,11 +150,19 @@ int voodoo_texfilter(void);
  * CARNEVIL_TEXTURE_UPSCALE), anything else than 2 or 4 is 0; voodoo_texupscale: read by the
  * render thread once a triangle. voodoo_backdrop_upscale_set / voodoo_backdrop_upscale: the GPU
  * backend's edge-directed magnifier for the raw LFB pixels (the backdrops and movies the game
- * writes straight into the frame buffer), 0 off, 1 on; the CPU renderer replicates them. */
+ * writes straight into the frame buffer; the CPU renderer replicates them): VHD_BD_OFF,
+ * VHD_BD_SHARP (the magnifier alone) or VHD_BD_SMOOTH (the art's 16-bit rounding noise first
+ * smoothed by the dither filter's rule, and only stronger steps taken as edges);
+ * voodoo_backdrop_upscale_parse: CARNEVIL_BACKDROP_UPSCALE's value as one of them (off, sharp
+ * or its older name on, smooth; anything else off). */
+#define VHD_BD_OFF 0
+#define VHD_BD_SHARP 1
+#define VHD_BD_SMOOTH 2
 void voodoo_texupscale_set(int n);
 int voodoo_texupscale(void);
-void voodoo_backdrop_upscale_set(int on);
+void voodoo_backdrop_upscale_set(int mode);
 int voodoo_backdrop_upscale(void);
+int voodoo_backdrop_upscale_parse(const char *s);
 /* Inside the model: the clut and the pens (voodoo_screen.c). vscr_reset: the power-on clut.
  * vscr_clut_write: a clutData write. vscr_vblank: the card's retrace, at card time `at`.
  * vscr_shown_clut: the clut as last latched with the shown pens (for a VD_RESEED). */

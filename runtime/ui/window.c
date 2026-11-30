@@ -774,11 +774,14 @@ static void texfilter_set(int smooth)
  * on xBR) when it is cached, so a texture magnified on screen keeps sharp, anti-aliased edges
  * instead of blurring its texels (voodoo_texupscale). BACKDROP UPSCALE (the GPU modes): the
  * pixels the game writes straight into the frame buffer (the level backdrops, the movies) drawn
- * through the same rules at the target's resolution instead of as blocks (gpu.c). Starts from
- * CARNEVIL_TEXTURE_UPSCALE=off|2x|4x and CARNEVIL_BACKDROP_UPSCALE=off|on (both default off).
+ * through the same rules at the target's resolution instead of as blocks (gpu.c): SHARP, or
+ * SMOOTH, which first smooths the art's 16-bit rounding noise by the dither filter's rule and
+ * takes only stronger steps as edges. Starts from CARNEVIL_TEXTURE_UPSCALE=off|2x|4x and
+ * CARNEVIL_BACKDROP_UPSCALE=off|sharp|smooth (on: sharp; both default off).
  * UI thread only; the renderers take a change at their next triangle or raw-pixel pass. */
 static const int TEXUP_N[3] = {0, 2, 4};
 static const char *const TEXUP_NAMES[3] = {"OFF", "2X", "4X"};
+static const char *const BDUP_NAMES[3] = {"OFF", "SHARP", "SMOOTH"}; /* by VHD_BD_* */
 static int texup_mode = -1, bdup_mode = -1;
 static int texup(void)
 {
@@ -804,15 +807,15 @@ static int bdup(void)
 {
     if (bdup_mode < 0) {
         const char *s = getenv("CARNEVIL_BACKDROP_UPSCALE");
-        bdup_mode = s && SDL_strcasecmp(s, "on") == 0;
+        bdup_mode = voodoo_backdrop_upscale_parse(s);
         voodoo_backdrop_upscale_set(bdup_mode);
     }
     return bdup_mode;
 }
 
-static void bdup_set(int on)
+static void bdup_set(int mode)
 {
-    bdup_mode = on != 0;
+    bdup_mode = mode;
     voodoo_backdrop_upscale_set(bdup_mode);
 }
 
@@ -854,7 +857,7 @@ static void menu_item_text(int i, char *buf, size_t n)
     case MI_SCALING:    snprintf(buf, n, "SCALING: < %s >", SCALE_NAMES[scaling()]); break;
     case MI_TEXFILTER:  snprintf(buf, n, "TEXTURE FILTER: %s", TEXFILTER_NAMES[texfilter()]); break;
     case MI_TEXUPSCALE: snprintf(buf, n, "TEXTURE UPSCALE: < %s >", TEXUP_NAMES[texup()]); break;
-    case MI_BDUPSCALE:  snprintf(buf, n, "BACKDROP UPSCALE: %s", bdup() ? "ON" : "OFF"); break;
+    case MI_BDUPSCALE:  snprintf(buf, n, "BACKDROP UPSCALE: < %s >", BDUP_NAMES[bdup()]); break;
     case MI_RENDER:     snprintf(buf, n, "RENDERER: < %s >", RENDER_LABELS[render()]); break;
     case MI_FULLSCREEN: snprintf(buf, n, "FULLSCREEN: %s", is_fullscreen() ? "ON" : "OFF"); break;
     default:            snprintf(buf, n, "QUIT"); break;
@@ -1502,7 +1505,7 @@ static void menu_change(int dir)
     case MI_SCALING: scale_mode = (scaling() + (fwd ? 1 : SCALE_COUNT - 1)) % SCALE_COUNT; break;
     case MI_TEXFILTER: texfilter_set(!texfilter()); break;
     case MI_TEXUPSCALE: texup_set((texup() + (fwd ? 1 : 2)) % 3); break;
-    case MI_BDUPSCALE: bdup_set(!bdup()); break;
+    case MI_BDUPSCALE: bdup_set((bdup() + (fwd ? 1 : 2)) % 3); break;
     case MI_RENDER: render_step(fwd); break;
     case MI_FULLSCREEN:
         if (w.win && !win_hidden)

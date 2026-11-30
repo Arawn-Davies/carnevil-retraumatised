@@ -56,7 +56,7 @@ static _Atomic int hd_failed;  /* the render thread found no memory for the shad
 static _Atomic int gpu_showing; /* the GPU backend hands the window frames (render thread) */
 static _Atomic int texfilter;   /* VHD_TEX_AUTHENTIC or VHD_TEX_SMOOTH (any thread sets it) */
 static _Atomic int texupscale;  /* 0, 2 or 4 (any thread sets it) */
-static _Atomic int bdupscale;   /* the GPU's backdrop upscale, 0 or 1 (any thread sets it) */
+static _Atomic int bdupscale;   /* the GPU's backdrop upscale, VHD_BD_* (any thread sets it) */
 
 /* The renderer's own state, built from events only (render thread). */
 static struct {
@@ -110,9 +110,29 @@ int voodoo_texupscale(void)
     return atomic_load_explicit(&texupscale, memory_order_relaxed);
 }
 
-void voodoo_backdrop_upscale_set(int on)
+void voodoo_backdrop_upscale_set(int mode)
 {
-    atomic_store_explicit(&bdupscale, on != 0, memory_order_relaxed);
+    atomic_store_explicit(&bdupscale, mode == VHD_BD_SHARP || mode == VHD_BD_SMOOTH ? mode
+                                                                                   : VHD_BD_OFF,
+                          memory_order_relaxed);
+}
+
+/* s is word, ignoring ASCII case */
+static int word_is(const char *s, const char *word)
+{
+    for (; *s && *word; s++, word++)
+        if ((*s >= 'A' && *s <= 'Z' ? *s + 32 : *s) != *word)
+            return 0;
+    return !*s && !*word;
+}
+
+int voodoo_backdrop_upscale_parse(const char *s)
+{
+    if (s && (word_is(s, "sharp") || word_is(s, "on")))
+        return VHD_BD_SHARP;
+    if (s && word_is(s, "smooth"))
+        return VHD_BD_SMOOTH;
+    return VHD_BD_OFF;
 }
 
 int voodoo_backdrop_upscale(void)

@@ -87,10 +87,13 @@ GLuint shaders_build(const char *glsl, GLint loc[U_COUNT], char *err, size_t err
  * (colour: alpha 1; aux: green 1), else discarded. B_AUX 0 writes the colour to output 0, 1
  * the staged aux value to output 1 and value / 65536 to the depth. No attribute: B_RECT, the
  * quad's x0, y0, x1, y1 in target samples, gives the four corners of a strip by gl_VertexID.
- * B_UP 1 (the backdrop upscale, colour only, scale 2 or more): each sample's colour is its
+ * B_UP 1 or 2 (the backdrop upscale, VHD_BD_SHARP or VHD_BD_SMOOTH, colour only, scale 2 or
+ * more): each sample's colour is its
  * pixel's after the edge-directed magnifier (shaders.c's LFB_FS: voodoo_upscale.c's corner
  * rules, each edge line drawn at the sample's own position with a one-sample-wide ramp), over
- * the written pixels of the staging only (an unwritten neighbour counts as the pixel itself). */
+ * the written pixels of the staging only (an unwritten neighbour counts as the pixel itself);
+ * under 2 the staging read is the pre-filter's (shaders_build_dfilter, gpu.c) and the edge rules
+ * take a larger step as one colour. */
 enum lfb_uniform { B_SIZE, B_SCALE, B_AUX, B_SRC, B_RECT, B_UP, B_COUNT };
 
 GLuint shaders_build_lfb(const char *glsl, GLint loc[B_COUNT], char *err, size_t errlen);
@@ -103,6 +106,12 @@ GLuint shaders_build_lfb(const char *glsl, GLint loc[B_COUNT], char *err, size_t
 enum out_uniform { O_SIZE, O_RECT, O_READ, O_SRC, O_LUT, O_COUNT };
 
 GLuint shaders_build_out(const char *glsl, GLint loc[O_COUNT], char *err, size_t errlen);
+
+/* The smooth backdrop's pre-filter (shaders_build_dfilter): the output program's quad (O_SIZE,
+ * O_RECT, here in 1x pixels) over a 1x target, each written pixel of the staging (unit 0)
+ * through the dither filter's rule (dither_filter.h) within O_RECT, alpha 1; an unwritten one
+ * 0. O_READ and O_LUT are unused (-1). */
+GLuint shaders_build_dfilter(const char *glsl, GLint loc[O_COUNT], char *err, size_t errlen);
 
 /* The LOD probe program (shaders_build_lodprobe, gpu_quadlod_probe): the output program's quad
  * (O_SIZE, O_RECT), each fragment texelFetch-ing unit 0 at level (x ^ y) & 1, at (3, 3) on

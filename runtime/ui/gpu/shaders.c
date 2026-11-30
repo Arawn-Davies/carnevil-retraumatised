@@ -40,6 +40,11 @@
 
 #include <stdio.h>
 
+#include "../dither_filter.h"
+
+#define STR_(x) #x
+#define STR(x) STR_(x)
+
 static const char VS[] =
     "uniform vec4 u_vtx[9];\n" /* the vertices, three vec4 each (shaders.h) */
     "uniform vec2 u_size;\n"
@@ -490,7 +495,14 @@ static const char LFB_VS[] =
  * with a ramp one sample wide across it, so the picture is resolved at the target's scale
  * whatever it is. Only the pixels written in this flush's rectangle count as neighbours (the
  * staging texture keeps older pixels outside it); any other neighbour is the pixel itself, so
- * no edge is found against it. */
+ * no edge is found against it. SMOOTH (u_up 2) reads the pixels the pre-filter (DF_FS) smoothed
+ * by the window's dither filter's rule (the backdrop art is 16-bit, and its rounding shows as
+ * one-step grain once magnified), takes steps under about 25 levels of luma as one colour, and
+ * mixes the base over a step of up to four times that, so the art's texture noise makes few
+ * edges and smooth gradients: in frame 3790's backdrop the corners the rules call edges fall
+ * from 9,270 to 3,261, the weak ones (under about 50 levels) from 8,312 to 2,352 and the strong
+ * ones kept (909 against 958). A threshold of 2,400 (no weak edge left) let the art's own
+ * anti-aliased outlines fall back to blocks. */
 static const char LFB_FS[] =
     "layout(location = 0) out vec4 o_color;\n"
     "layout(location = 1) out vec4 o_aux;\n"
@@ -505,7 +517,11 @@ static const char LFB_FS[] =
     "    return ivec3(y, v.b - y, v.r - y);\n"
     "}\n"
     "int dist(ivec3 p, ivec3 q) { ivec3 d = abs(p - q); return 48 * d.x + 7 * d.y + 6 * d.z; }\n"
-    "bool eqc(ivec3 p, ivec3 q) { return dist(p, q) < 600; }\n"
+    /* the distance under which two pixels are one colour to the edge rules: sharp's (as the
+     * texture upscaler's), or under smooth one about a 25-level luma step; the base mixes over
+     * four times it (2,400 and 4,800, written out below so sharp's arithmetic is unchanged) */
+    "int g_eq = 600;\n"
+    "bool eqc(ivec3 p, ivec3 q) { return dist(p, q) < g_eq; }\n"
     /* the actual offset of canonical offset d for corner r (r 0 the bottom-right corner, then
      * bottom-left, top-left, top-right), and a canonical position from an actual one */
     "ivec2 rot(int r, ivec2 d) {\n"
@@ -519,6 +535,7 @@ static const char LFB_FS[] =
     "float ramp(float d, float w) { return clamp(d / w + 0.5, 0.0, 1.0); }\n"
     "vec4 upscale(vec4 e, ivec2 p, vec2 pos) {\n"
     "    ivec4 rc = ivec4(u_rect + 0.5) / u_scale;\n"
+    "    if (u_up == 2) g_eq = 1200;\n"
     "    for (int j = 0; j < 25; j++) {\n"
     "        ivec2 q = p + ivec2(j % 5 - 2, j / 5 - 2);\n"
     "        vec4 c = e;\n"
@@ -536,9 +553,16 @@ static const char LFB_FS[] =
     "    int nq[3] = int[3](12 + sx, 12 + sy, 12 + sx + sy);\n"
     "    float wq[3] = float[3](f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);\n"
     "    vec4 col = e;\n"
-    "    for (int q = 0; q < 3; q++) {\n"
-    "        float s = wq[q] * max(0.0, float(2400 - dist(g_y[12], g_y[nq[q]]))) / 2400.0;\n"
-    "        col += s * (g_c[nq[q]] - e);\n"
+    "    if (u_up == 2) {\n"
+    "        for (int q = 0; q < 3; q++) {\n"
+    "            float s = wq[q] * max(0.0, float(4800 - dist(g_y[12], g_y[nq[q]]))) / 4800.0;\n"
+    "            col += s * (g_c[nq[q]] - e);\n"
+    "        }\n"
+    "    } else {\n"
+    "        for (int q = 0; q < 3; q++) {\n"
+    "            float s = wq[q] * max(0.0, float(2400 - dist(g_y[12], g_y[nq[q]]))) / 2400.0;\n"
+    "            col += s * (g_c[nq[q]] - e);\n"
+    "        }\n"
     "    }\n"
     "    float h = 1.0 / float(u_scale);\n"
     "    for (int r = 0; r < 4; r++) {\n"
@@ -575,6 +599,42 @@ static const char LFB_FS[] =
     "    o_aux = vec4(t.r, 0.0, 0.0, 0.0);\n"
     "    gl_FragDepth = t.r * (1.0 / 65536.0);\n" /* the aux blit keeps the depth in step */
     "}\n";
+
+/* The smooth backdrop's pre-filter (gpu.c's lfb_flush, before the LFB program under
+ * VHD_BD_SMOOTH): dither_filter.c's rule (its constants, dither_filter.h) on the 1x staging over
+ * the flush's rectangle (u_rect, in pixels; the vertex shader is LFB_VS's quad at 1x): each
+ * written pixel's channels the 1 2 1 / 2 4 2 / 1 2 1 weighted mean of its written neighbours
+ * within the threshold of it, the unwritten pixels left unwritten (alpha 0). The staging holds
+ * the 565 colour expanded, where green's step is 4 levels and not the 8 of the window's pens the
+ * threshold is written for, so green's threshold is half: 1.5 steps in every channel. */
+static const char DF_FS[] =
+    "layout(location = 0) out vec4 o_color;\n"
+    "uniform vec4 u_rect;\n"
+    "uniform sampler2D u_src;\n"
+    "const int DF_THRESH = " STR(DITHER_FILTER_THRESH) ";\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    ivec4 rc = ivec4(u_rect + 0.5);\n"
+    "    vec4 c = texelFetch(u_src, p, 0);\n"
+    "    if (c.a == 0.0) { o_color = vec4(0.0); return; }\n"
+    "    ivec3 v = ivec3(round(c.rgb * 255.0)), s = ivec3(0), w = ivec3(0);\n"
+    "    ivec3 th = ivec3(DF_THRESH, DF_THRESH / 2, DF_THRESH);\n"
+    "    for (int dy = -1; dy <= 1; dy++)\n"
+    "        for (int dx = -1; dx <= 1; dx++) {\n"
+    "            ivec2 q = p + ivec2(dx, dy);\n"
+    "            if (q.x < rc.x || q.y < rc.y || q.x >= rc.z || q.y >= rc.w) continue;\n"
+    "            vec4 t = texelFetch(u_src, q, 0);\n"
+    "            if (t.a == 0.0) continue;\n"
+    "            ivec3 n = ivec3(round(t.rgb * 255.0));\n"
+    "            ivec3 in3 = ivec3(lessThanEqual(abs(n - v), th));\n"
+    "            int k = (2 - abs(dx)) * (2 - abs(dy));\n"
+    "            s += in3 * k * n;\n"
+    "            w += in3 * k;\n"
+    "        }\n"
+    "    o_color = vec4(vec3((s + w / 2) / w) / 255.0, 1.0);\n"
+    "}\n";
+
+static const char *const DF_NAMES[O_COUNT] = {"u_size", "u_rect", "u_read", "u_src", "u_lut"};
 
 /* The output pass: the displayed target's samples through the clut's pens (voodoo_screen_hd's
  * rule, the 256 x 1 LUT's texel v holding the pens of channel value v in r, g and b); a sample
@@ -685,6 +745,15 @@ GLuint shaders_build_lfb(const char *glsl, GLint loc[B_COUNT], char *err, size_t
     if (!prog)
         return 0;
     gl.Uniform1i(loc[B_SRC], 0);
+    return prog;
+}
+
+GLuint shaders_build_dfilter(const char *glsl, GLint loc[O_COUNT], char *err, size_t errlen)
+{
+    GLuint prog = link(glsl, LFB_VS, DF_FS, DF_NAMES, O_COUNT, loc, err, errlen);
+    if (!prog)
+        return 0;
+    gl.Uniform1i(loc[O_SRC], 0);
     return prog;
 }
 
