@@ -25,6 +25,11 @@ here once, at the start, while the modules that do not use it (directly or throu
 modules they import) already run; the modules that use it start once it is built (or has
 failed to build, when they skip as they would alone). ensure_sdl also holds a lock while it
 builds, so a module run on its own, or one this misjudges, is just as safe.
+
+Modules that measure this host's speed (a top-level `RUN_ALONE = True`, as tests/test_adsp_budget.py
+has) run first, one at a time, before the SDL2 step and the other modules start: a throughput
+measured while other modules compile and run measures the contention, not the host (on a 3-CPU CI
+runner the ADSP bench read 33.8 M instr/s beside two cold C builds, against 64-146 alone).
 """
 import argparse
 import json
@@ -52,6 +57,7 @@ except unittest.SkipTest as e:
 RAN = re.compile(r"^Ran (\d+) tests? in [0-9.]+s$", re.M)
 RESULT = re.compile(r"^(OK|FAILED)(?: \((.*)\))?$", re.M)
 TESTS_IMPORT = re.compile(r"\btests(?:\.(\w+)|\s+import\s+([\w, ]+))")
+RUN_ALONE = re.compile(r"^RUN_ALONE\s*=\s*True\b", re.M)
 
 
 def all_modules():
@@ -90,6 +96,12 @@ def uses_sdl(module):
             seen.add(m)
             todo.extend(_imports(m) - seen)
     return False
+
+
+def runs_alone(module):
+    """True when the module declares a top-level RUN_ALONE = True (it measures the host's speed)."""
+    with open(os.path.join(TESTS, module + ".py"), encoding="utf-8") as f:
+        return bool(RUN_ALONE.search(f.read()))
 
 
 def load_durations():
@@ -148,8 +160,10 @@ def main(argv=None):
     t0 = time.monotonic()
 
     known = load_durations()
-    pending = sorted(modules, key=lambda m: (-known.get(m, -1.0),
-                                             -os.path.getsize(os.path.join(TESTS, m + ".py"))))
+    alone = [m for m in modules if runs_alone(m)]
+    pending = sorted((m for m in modules if m not in alone),
+                     key=lambda m: (-known.get(m, -1.0),
+                                    -os.path.getsize(os.path.join(TESTS, m + ".py"))))
     needs_sdl = {m for m in modules if uses_sdl(m)}
     cond = threading.Condition()
     state = {"sdl": not needs_sdl, "sdl_failed": False, "printed": 0}
@@ -175,6 +189,18 @@ def main(argv=None):
             sys.stdout.flush()
             state["printed"] += 1
 
+    def run_module(m):
+        start = time.monotonic()
+        code, output = run(["-W", "error", "-m", "unittest", "tests." + m])
+        secs = time.monotonic() - start
+        with cond:
+            results[m] = (code, output, secs)
+            sys.stderr.write(f"run_tests: [{len(results)}/{len(modules)}] tests.{m} "
+                             f"{'ok' if code == 0 else 'FAILED'} in {secs:.1f}s"
+                             f"{' (alone)' if m in alone else ''}\n")
+            sys.stderr.flush()
+            flush_in_order()
+
     def worker():
         while True:
             with cond:
@@ -187,15 +213,12 @@ def main(argv=None):
                         pending.remove(m)
                         break
                     cond.wait()
-            start = time.monotonic()
-            code, output = run(["-W", "error", "-m", "unittest", "tests." + m])
-            secs = time.monotonic() - start
-            with cond:
-                results[m] = (code, output, secs)
-                sys.stderr.write(f"run_tests: [{len(results)}/{len(modules)}] tests.{m} "
-                                 f"{'ok' if code == 0 else 'FAILED'} in {secs:.1f}s\n")
-                sys.stderr.flush()
-                flush_in_order()
+            run_module(m)
+
+    # the speed measurements first, each with the machine to itself (an alone module that uses
+    # SDL2 would build it itself, under ensure_sdl's lock, as it does when run on its own)
+    for m in alone:
+        run_module(m)
 
     threads = [threading.Thread(target=worker) for _ in range(min(args.jobs, len(modules)))]
     if needs_sdl:
