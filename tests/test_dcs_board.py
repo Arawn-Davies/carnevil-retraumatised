@@ -203,6 +203,29 @@ class RealResponderTest(unittest.TestCase):
         for v in ("000F", "0000", "0001", "0003", "0002", "000E"):
             self.assertEqual(o.next("soundctl")[1], "ok", v)
 
+    def test_soundctl_bit2_clear_empties_the_fifo(self):
+        """Every SOUNDCTL write with bit 2 clear empties the IOASIC's sound FIFO (midwayic.cpp
+        IOASIC_SOUNDCTL: fifo_reset_w(~newreg & 4)); a write with bit 2 set leaves it. The game
+        writes 0x0001 then 0x000F before each stream starts: the 0x0001 must drop the words a
+        stopped stream left, or the board (which starts reading on a full FIFO) and the game's
+        streamer (which refills on an empty one) wait on each other for ever -- the level-load
+        hang."""
+        o = run_driver(
+            ["reset"] + ["fifow"] * 256 + ["fifofill", "soundstat"]
+            + ["soundctl f", "fifofill"]                       # bit 2 set: kept
+            + ["soundctl e", "fifofill"]                       # bit 2 set: kept
+            + ["soundctl 1", "fifofill", "soundstat"]          # bit 2 clear: emptied
+            + ["fifow"] * 3 + ["soundctl 0", "fifofill"]       # 0x0000 (reset hold) too
+            + ["soundctl 1", "fifow", "soundctl b", "fifofill"])  # 0x000B: bit 2 clear
+        self.assertEqual(int(o.next("fifofill")[1], 16), 256)
+        self.assertEqual(self._stats(o, 1), [0x90])
+        self.assertEqual(int(o.next("fifofill")[1], 16), 256, "0x000F must not empty the FIFO")
+        self.assertEqual(int(o.next("fifofill")[1], 16), 256, "0x000E must not empty the FIFO")
+        self.assertEqual(int(o.next("fifofill")[1], 16), 0, "0x0001 must empty the FIFO")
+        self.assertEqual(self._stats(o, 1), [0x88])        # empty again: 0x08
+        self.assertEqual(int(o.next("fifofill")[1], 16), 0, "0x0000 must empty the FIFO")
+        self.assertEqual(int(o.next("fifofill")[1], 16), 0, "0x000B must empty the FIFO")
+
 
 # The 150 s attract capture has 112 SOUNDIN reads; the oracle (dcs-handshake.md, "the replies the
 # game reads") splits into two kinds. The HLE-computable replies -- 0x000A after each reset, each

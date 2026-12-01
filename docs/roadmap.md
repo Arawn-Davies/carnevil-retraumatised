@@ -8,7 +8,6 @@ M0 (extraction and analysis), M1 (the recompiler) and M2 (the runtime) are compl
 
 Known open problems, in the order they will be taken:
 
-- The third level's load hangs: its sound plays but its picture never comes up. It looks like a game task left waiting; `CARNEVIL_SOUND_LOG` and `CARNEVIL_INPUT_RECORD` ([getting started](getting-started.md#playing-it-in-a-window)) record what is needed to find it and to reproduce it without playing to it again.
 - The in-level music stopping before Evil Marie (the grave pit) has not been seen in recent runs.
 - Levels after the second have not been played through, so a level may still meet something the port does not model (a `carnevil: stop:` line).
 
