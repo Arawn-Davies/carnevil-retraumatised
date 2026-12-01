@@ -27,6 +27,10 @@
  * (texcache.h), fetched texel by texel with texelFetch so the card's own addressing, its 4-bit
  * bilinear weights and its rounding are reproduced exactly. The LOD dither is not applied (a
  * display-only renderer, as the brief rules); the base LOD is the scale's (tmu_iter_start_hd).
+ * Under the smooth texture filter (u_smooth, voodoo_texfilter) a texel the card would
+ * point-sample is taken as its four bilinear taps instead (texel fills g_tap and g_w), and
+ * combine_taps replaces combine_color and the alpha test: voodoo_tmu.c's tmu_texel_taps and
+ * voodoo_pix.c's combine_taps, in the same integers.
  * Integer arithmetic throughout, as the card's: only the iterated values are floats (their
  * floor is the card's integer), and the S/T/W divide, which the CPU renderer does in double.
  *
@@ -35,6 +39,11 @@
 #include "shaders.h"
 
 #include <stdio.h>
+
+#include "../dither_filter.h"
+
+#define STR_(x) #x
+#define STR(x) STR_(x)
 
 static const char VS[] =
     "uniform vec4 u_vtx[9];\n" /* the vertices, three vec4 each (shaders.h) */
@@ -64,7 +73,12 @@ static const char FS[] =
     "uniform sampler2D u_dst, u_dstaux;\n"
     "uniform uint u_fbz, u_cp, u_alpha, u_fog, u_zacolor, u_color0, u_color1, u_chromakey;\n"
     "uniform uint u_fogcolor, u_stipple;\n"
-    "uniform int u_textured, u_texon, u_sendcfg;\n"
+    "uniform int u_textured, u_texon, u_sendcfg, u_smooth;\n"
+    /* the smooth texture filter's taps (texel() fills them where the card would point-sample;
+     * voodoo_tmu.c's tmu_texel_taps): each combined, and their 4-bit weights summing to 256 */
+    "bool g_taps = false;\n"
+    "ivec4 g_tap[4];\n"
+    "int g_w[4];\n"
     "uniform uint u_texmode;\n"
     "uniform int u_lodbase, u_lodmin, u_lodmax, u_lodbias;\n"
     "uniform uint u_lodmask;\n"
@@ -72,6 +86,11 @@ static const char FS[] =
     "uniform int u_level0, u_level1;\n"
     "uniform sampler2D u_tex;\n"
     "uniform sampler2D u_fogtab;\n"
+    /* the texture upscale: the bound texture's upscaled base level (texcache.h), and the level
+     * of it texel() reads for this sample (-1: the card's own levels) */
+    "uniform int u_upk;\n"
+    "uniform sampler2D u_uptex;\n"
+    "int g_uplv = -1;\n"
     /* MAME's s_log2_table (voodoo_tmu.c's LOG2_TABLE): log2's fraction, 0.8, top 7 bits */
     "const int LOG2[128] = int[128](\n"
     "    0, 2, 5, 8, 11, 14, 16, 19, 22, 25, 27, 30, 33, 35, 38, 40,\n"
@@ -169,6 +188,7 @@ static const char FS[] =
     "}\n"
     "ivec4 fetch(int s, int t, int ilod) {\n"
     "    if (u_texon == 0) return ivec4(0);\n"
+    "    if (g_uplv >= 0) return ivec4(round(texelFetch(u_uptex, ivec2(s, t), g_uplv) * 255.0));\n"
     "    return ivec4(round(texelFetch(u_tex, ivec2(s, t), ilod - u_level0) * 255.0));\n"
     "}\n"
     /* bilinear_filter_rgbaint (MAME's x86-64 path): X full precision, one rounding in Y */
@@ -220,24 +240,40 @@ static const char FS[] =
     "    }\n"
     "    if (bit(m, 3) && tw < 0.0) { s = 0; t = 0; }\n"
     "    lod += u_lodbias;\n"
+    "    int lodraw = lod;\n"
     "    lod = lod < u_lodmin ? u_lodmin : lod > u_lodmax ? u_lodmax : lod;\n"
     "    int ilod = lod >> 8;\n"
     "    ilod += int((~u_lodmask >> uint(ilod)) & 1u);\n"
     "    bool point = (lod == u_lodmin && !bit(m, 2)) || (lod != u_lodmin && !bit(m, 1));\n"
+    "    bool taps = point && u_smooth != 0;\n"
+    "    if (taps) point = false;\n"
     /* the cached levels are the card's LOD range; a level past it (an lodmax field past 8) the
      * card's own model does not define */
     "    ilod = clamp(ilod, u_level0, u_level1);\n"
     "    int smax = u_wmask >> ilod, tmax = u_hmask >> ilod;\n"
+    "    s >>= ilod;\n"
+    "    t >>= ilod;\n"
+    /* the texture upscale (voodoo_tmu.c's texel with tmu_up): a sample magnifying the upscaled
+     * level reads its level of factor 2^e, S and T first brought into one period or just past
+     * the clamped edges, then scaled */
+    "    if (u_upk > 0 && ilod == u_level0 && lodraw <= ilod * 256) {\n"
+    "        int e = min(((ilod * 256 - lodraw) >> 8) + 1, u_upk);\n"
+    "        if (bit(m, 6)) s = clamp(s, -512, (smax + 2) * 256); else s &= (smax + 1) * 256 - 1;\n"
+    "        if (bit(m, 7)) t = clamp(t, -512, (tmax + 2) * 256); else t &= (tmax + 1) * 256 - 1;\n"
+    "        s *= 1 << e;\n"
+    "        t *= 1 << e;\n"
+    "        smax = (smax + 1) * (1 << e) - 1;\n"
+    "        tmax = (tmax + 1) * (1 << e) - 1;\n"
+    "        g_uplv = u_upk - e;\n"
+    "    }\n"
     "    ivec4 raw;\n"
     "    if (point) {\n"
-    "        s >>= ilod + 8;\n"
-    "        t >>= ilod + 8;\n"
+    "        s >>= 8;\n"
+    "        t >>= 8;\n"
     "        if (bit(m, 6)) s = clamp(s, 0, smax);\n"
     "        if (bit(m, 7)) t = clamp(t, 0, tmax);\n"
     "        raw = fetch(s & smax, t & tmax, ilod);\n"
     "    } else {\n"
-    "        s >>= ilod;\n"
-    "        t >>= ilod;\n"
     "        s -= 0x80;\n"
     "        t -= 0x80;\n"
     "        int sf = s & 0xF0, tf = t & 0xF0;\n"
@@ -256,8 +292,22 @@ static const char FS[] =
     "        }\n"
     "        t &= tmax;\n"
     "        t1 &= tmax;\n"
-    "        raw = bilinear(fetch(s, t, ilod), fetch(s1, t, ilod), fetch(s, t1, ilod),\n"
-    "                       fetch(s1, t1, ilod), sf, tf);\n"
+    "        ivec4 c00 = fetch(s, t, ilod), c01 = fetch(s1, t, ilod), c10 = fetch(s, t1, ilod);\n"
+    "        ivec4 c11 = fetch(s1, t1, ilod);\n"
+    "        if (taps) {\n"
+    "            int u = sf >> 4, v = tf >> 4;\n"
+    "            g_tap[0] = combine_texture(c00, lod);\n"
+    "            g_tap[1] = combine_texture(c01, lod);\n"
+    "            g_tap[2] = combine_texture(c10, lod);\n"
+    "            g_tap[3] = combine_texture(c11, lod);\n"
+    "            g_w[0] = (16 - u) * (16 - v);\n"
+    "            g_w[1] = u * (16 - v);\n"
+    "            g_w[2] = (16 - u) * v;\n"
+    "            g_w[3] = u * v;\n"
+    "            g_taps = true;\n"
+    "            return g_tap[(v >= 8 ? 2 : 0) + (u >= 8 ? 1 : 0)];\n"
+    "        }\n"
+    "        raw = bilinear(c00, c01, c10, c11, sf, tf);\n"
     "    }\n"
     "    return combine_texture(raw, lod);\n"
     "}\n"
@@ -328,6 +378,37 @@ static const char FS[] =
     "    return fn == 1 ? a < ref : fn == 2 ? a == ref : fn == 3 ? a <= ref : fn == 4 ? a > ref\n"
     "         : fn == 5 ? a != ref : fn == 6 ? a >= ref : fn == 7;\n"
     "}\n"
+    /* the smooth texture filter's key-aware bilinear (voodoo_pix.c's combine_taps, the same
+     * integer arithmetic): every tap through combine_color and the alpha test, the discarded
+     * ones left out, the sample drawn when the kept taps weigh at least 128 of 256, its colour
+     * their mean by weight (the RGB also by alpha under a source-alpha or saturate blend) */
+    "bool combine_taps(ivec4 iter, int z12, float wf, out ivec4 outc) {\n"
+    "    ivec4 col[4];\n"
+    "    bool ok[4];\n"
+    "    int cov = 0, wsum = 0, sf = fld(u_alpha, 8, 4);\n"
+    "    bool pm = bit(u_alpha, 4) && (sf == 1 || sf == 15);\n"
+    "    ivec4 acc = ivec4(0);\n"
+    "    outc = ivec4(0);\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        ok[i] = combine_color(iter, g_tap[i], z12, wf, col[i]) &&\n"
+    "                (!bit(u_alpha, 0) || alpha_test(col[i].a, fld(u_alpha, 24, 8)));\n"
+    "        if (ok[i]) cov += g_w[i];\n"
+    "    }\n"
+    "    if (cov < 128) return false;\n"
+    "    for (int i = 0; i < 4; i++)\n"
+    "        if (ok[i] && pm) wsum += g_w[i] * col[i].a;\n"
+    "    if (wsum == 0) pm = false;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        if (!ok[i]) continue;\n"
+    "        int wc = pm ? g_w[i] * col[i].a : g_w[i];\n"
+    "        if (!pm) wsum += wc;\n"
+    "        acc.rgb += wc * col[i].rgb;\n"
+    "        acc.a += g_w[i] * col[i].a;\n"
+    "    }\n"
+    "    outc.rgb = (acc.rgb + wsum / 2) / wsum;\n"
+    "    outc.a = (acc.a + cov / 2) / cov;\n"
+    "    return true;\n"
+    "}\n"
     /* apply_fogging (the Voodoo 1's: no fog dither, no zones) */
     "ivec4 apply_fog(ivec4 color, int wfl, int z12, float wf, int itera) {\n"
     "    uint fog = u_fog;\n"
@@ -378,8 +459,12 @@ static const char FS[] =
     "    if (u_fast == 0 && bit(u_fbz, 4) && !depth_test(destdepth, zsrc)) discard;\n"
     "    ivec4 tx = u_textured != 0 ? texel() : ivec4(0);\n"
     "    ivec4 color;\n"
-    "    if (!combine_color(iter, tx, z12, wf, color)) discard;\n"
-    "    if (bit(u_alpha, 0) && !alpha_test(color.a, fld(u_alpha, 24, 8))) discard;\n"
+    "    if (g_taps) {\n"
+    "        if (!combine_taps(iter, z12, wf, color)) discard;\n"
+    "    } else {\n"
+    "        if (!combine_color(iter, tx, z12, wf, color)) discard;\n"
+    "        if (bit(u_alpha, 0) && !alpha_test(color.a, fld(u_alpha, 24, 8))) discard;\n"
+    "    }\n"
     "    ivec4 prefog = color;\n"
     "    if (bit(u_fog, 0)) color = apply_fog(color, wfl, z12, wf, iter.a);\n"
     "    if (u_fast == 0 && bit(u_alpha, 4)) {\n"
@@ -403,18 +488,153 @@ static const char LFB_VS[] =
     "    gl_Position = vec4(p / u_size * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
+/* The raw LFB pixels' program. Under the backdrop upscale (u_up, colour only) a sample's colour
+ * is its pixel's after voodoo_upscale.c's edge rules (modelled on xBR level 2, the same
+ * distance, thresholds and corner tests), each detected edge's line (x + y = 3/2, x + 2y = 2,
+ * 2x + y = 2 in the pixel's square, turned to the corner) drawn at the sample's own position
+ * with a ramp one sample wide across it, so the picture is resolved at the target's scale
+ * whatever it is. Only the pixels written in this flush's rectangle count as neighbours (the
+ * staging texture keeps older pixels outside it); any other neighbour is the pixel itself, so
+ * no edge is found against it. SMOOTH (u_up 2) reads the pixels the pre-filter (DF_FS) smoothed
+ * by the window's dither filter's rule (the backdrop art is 16-bit, and its rounding shows as
+ * one-step grain once magnified), takes steps under about 25 levels of luma as one colour, and
+ * mixes the base over a step of up to four times that, so the art's texture noise makes few
+ * edges and smooth gradients: in frame 3790's backdrop the corners the rules call edges fall
+ * from 9,270 to 3,261, the weak ones (under about 50 levels) from 8,312 to 2,352 and the strong
+ * ones kept (909 against 958). A threshold of 2,400 (no weak edge left) let the art's own
+ * anti-aliased outlines fall back to blocks. */
 static const char LFB_FS[] =
     "layout(location = 0) out vec4 o_color;\n"
     "layout(location = 1) out vec4 o_aux;\n"
-    "uniform int u_scale, u_aux;\n"
+    "uniform int u_scale, u_aux, u_up;\n"
+    "uniform vec4 u_rect;\n"
     "uniform sampler2D u_src;\n"
+    "vec4 g_c[25];\n"  /* the 5 x 5 neighbourhood, (dy + 2) * 5 + dx + 2 */
+    "ivec3 g_y[25];\n" /* their luma and colour differences */
+    "ivec3 yuv(vec4 c) {\n"
+    "    ivec3 v = ivec3(round(c.rgb * 255.0));\n"
+    "    int y = (77 * v.r + 150 * v.g + 29 * v.b + 128) >> 8;\n"
+    "    return ivec3(y, v.b - y, v.r - y);\n"
+    "}\n"
+    "int dist(ivec3 p, ivec3 q) { ivec3 d = abs(p - q); return 48 * d.x + 7 * d.y + 6 * d.z; }\n"
+    /* the distance under which two pixels are one colour to the edge rules: sharp's (as the
+     * texture upscaler's), or under smooth one about a 25-level luma step; the base mixes over
+     * four times it (2,400 and 4,800, written out below so sharp's arithmetic is unchanged) */
+    "int g_eq = 600;\n"
+    "bool eqc(ivec3 p, ivec3 q) { return dist(p, q) < g_eq; }\n"
+    /* the actual offset of canonical offset d for corner r (r 0 the bottom-right corner, then
+     * bottom-left, top-left, top-right), and a canonical position from an actual one */
+    "ivec2 rot(int r, ivec2 d) {\n"
+    "    return r == 0 ? d : r == 1 ? ivec2(-d.y, d.x) : r == 2 ? -d : ivec2(d.y, -d.x);\n"
+    "}\n"
+    "vec2 unrot(int r, vec2 a) {\n"
+    "    return r == 0 ? a : r == 1 ? vec2(a.y, -a.x) : r == 2 ? -a : vec2(-a.y, a.x);\n"
+    "}\n"
+    "int at(int r, int u, int v) { ivec2 d = rot(r, ivec2(u, v)); return (d.y + 2) * 5 + d.x + 2; }\n"
+    "ivec3 Y(int r, int u, int v) { return g_y[at(r, u, v)]; }\n"
+    "float ramp(float d, float w) { return clamp(d / w + 0.5, 0.0, 1.0); }\n"
+    "vec4 upscale(vec4 e, ivec2 p, vec2 pos) {\n"
+    "    ivec4 rc = ivec4(u_rect + 0.5) / u_scale;\n"
+    "    if (u_up == 2) g_eq = 1200;\n"
+    "    for (int j = 0; j < 25; j++) {\n"
+    "        ivec2 q = p + ivec2(j % 5 - 2, j / 5 - 2);\n"
+    "        vec4 c = e;\n"
+    "        if (q.x >= rc.x && q.y >= rc.y && q.x < rc.z && q.y < rc.w) {\n"
+    "            vec4 t = texelFetch(u_src, q, 0);\n"
+    "            if (t.a != 0.0) c = t;\n"
+    "        }\n"
+    "        g_c[j] = c;\n"
+    "        g_y[j] = yuv(c);\n"
+    "    }\n"
+    /* the edge-aware bilinear base (voodoo_upscale.c's base): the pixel and its three
+     * neighbours toward the sample, each neighbour's weight cut by its colour distance */
+    "    vec2 o = pos - 0.5, f = abs(o);\n"
+    "    int sx = o.x < 0.0 ? -1 : 1, sy = o.y < 0.0 ? -5 : 5;\n"
+    "    int nq[3] = int[3](12 + sx, 12 + sy, 12 + sx + sy);\n"
+    "    float wq[3] = float[3](f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);\n"
+    "    vec4 col = e;\n"
+    "    if (u_up == 2) {\n"
+    "        for (int q = 0; q < 3; q++) {\n"
+    "            float s = wq[q] * max(0.0, float(4800 - dist(g_y[12], g_y[nq[q]]))) / 4800.0;\n"
+    "            col += s * (g_c[nq[q]] - e);\n"
+    "        }\n"
+    "    } else {\n"
+    "        for (int q = 0; q < 3; q++) {\n"
+    "            float s = wq[q] * max(0.0, float(2400 - dist(g_y[12], g_y[nq[q]]))) / 2400.0;\n"
+    "            col += s * (g_c[nq[q]] - e);\n"
+    "        }\n"
+    "    }\n"
+    "    float h = 1.0 / float(u_scale);\n"
+    "    for (int r = 0; r < 4; r++) {\n"
+    "        ivec3 E = Y(r, 0, 0), F = Y(r, 1, 0), H = Y(r, 0, 1), I = Y(r, 1, 1);\n"
+    "        ivec3 B = Y(r, 0, -1), D = Y(r, -1, 0), C = Y(r, 1, -1), G = Y(r, -1, 1);\n"
+    "        ivec3 F4 = Y(r, 2, 0), I4 = Y(r, 2, 1), H5 = Y(r, 0, 2), I5 = Y(r, 1, 2);\n"
+    "        int de = dist(E, C) + dist(E, G) + dist(I, F4) + dist(I, H5) + 4 * dist(H, F);\n"
+    "        int di = dist(H, D) + dist(H, I5) + dist(F, I4) + dist(F, B) + 4 * dist(E, I);\n"
+    "        bool edge = de < di && !eqc(E, F) && !eqc(E, H) &&\n"
+    "                    ((!eqc(F, B) && !eqc(H, D)) || (eqc(E, I) && !eqc(F, I4) && !eqc(H, I5))\n"
+    "                     || eqc(E, G) || eqc(E, C));\n"
+    "        if (!edge) continue;\n"
+    "        bool sh = 2 * dist(F, G) <= dist(H, C) && !eqc(E, G) && !eqc(D, G);\n"
+    "        bool st = dist(F, G) >= 2 * dist(H, C) && !eqc(E, C) && !eqc(B, C);\n"
+    "        vec4 nb = dist(E, F) <= dist(E, H) ? g_c[at(r, 1, 0)] : g_c[at(r, 0, 1)];\n"
+    "        vec2 q = unrot(r, pos - 0.5) + 0.5;\n"
+    "        float cv;\n"
+    "        if (sh || st)\n"
+    "            cv = max(sh ? ramp(q.x + 2.0 * q.y - 2.0, 3.0 * h) : 0.0,\n"
+    "                     st ? ramp(2.0 * q.x + q.y - 2.0, 3.0 * h) : 0.0);\n"
+    "        else\n"
+    "            cv = ramp(q.x + q.y - 1.5, 2.0 * h);\n"
+    "        col = mix(col, nb, cv);\n"
+    "    }\n"
+    "    return col;\n"
+    "}\n"
     "void main() {\n"
-    "    vec4 t = texelFetch(u_src, ivec2(gl_FragCoord.xy) / u_scale, 0);\n"
+    "    ivec2 f = ivec2(gl_FragCoord.xy), p = f / u_scale;\n"
+    "    vec4 t = texelFetch(u_src, p, 0);\n"
     "    if ((u_aux == 0 ? t.a : t.g) == 0.0) discard;\n"
+    "    if (u_aux == 0 && u_up != 0)\n"
+    "        t = upscale(t, p, (vec2(f - p * u_scale) + 0.5) / float(u_scale));\n"
     "    o_color = vec4(t.rgb, 0.0);\n"
     "    o_aux = vec4(t.r, 0.0, 0.0, 0.0);\n"
     "    gl_FragDepth = t.r * (1.0 / 65536.0);\n" /* the aux blit keeps the depth in step */
     "}\n";
+
+/* The smooth backdrop's pre-filter (gpu.c's lfb_flush, before the LFB program under
+ * VHD_BD_SMOOTH): dither_filter.c's rule (its constants, dither_filter.h) on the 1x staging over
+ * the flush's rectangle (u_rect, in pixels; the vertex shader is LFB_VS's quad at 1x): each
+ * written pixel's channels the 1 2 1 / 2 4 2 / 1 2 1 weighted mean of its written neighbours
+ * within the threshold of it, the unwritten pixels left unwritten (alpha 0). The staging holds
+ * the 565 colour expanded, where green's step is 4 levels and not the 8 of the window's pens the
+ * threshold is written for, so green's threshold is half: 1.5 steps in every channel. */
+static const char DF_FS[] =
+    "layout(location = 0) out vec4 o_color;\n"
+    "uniform vec4 u_rect;\n"
+    "uniform sampler2D u_src;\n"
+    "const int DF_THRESH = " STR(DITHER_FILTER_THRESH) ";\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    ivec4 rc = ivec4(u_rect + 0.5);\n"
+    "    vec4 c = texelFetch(u_src, p, 0);\n"
+    "    if (c.a == 0.0) { o_color = vec4(0.0); return; }\n"
+    "    ivec3 v = ivec3(round(c.rgb * 255.0)), s = ivec3(0), w = ivec3(0);\n"
+    "    ivec3 th = ivec3(DF_THRESH, DF_THRESH / 2, DF_THRESH);\n"
+    "    for (int dy = -1; dy <= 1; dy++)\n"
+    "        for (int dx = -1; dx <= 1; dx++) {\n"
+    "            ivec2 q = p + ivec2(dx, dy);\n"
+    "            if (q.x < rc.x || q.y < rc.y || q.x >= rc.z || q.y >= rc.w) continue;\n"
+    "            vec4 t = texelFetch(u_src, q, 0);\n"
+    "            if (t.a == 0.0) continue;\n"
+    "            ivec3 n = ivec3(round(t.rgb * 255.0));\n"
+    "            ivec3 in3 = ivec3(lessThanEqual(abs(n - v), th));\n"
+    "            int k = (2 - abs(dx)) * (2 - abs(dy));\n"
+    "            s += in3 * k * n;\n"
+    "            w += in3 * k;\n"
+    "        }\n"
+    "    o_color = vec4(vec3((s + w / 2) / w) / 255.0, 1.0);\n"
+    "}\n";
+
+static const char *const DF_NAMES[O_COUNT] = {"u_size", "u_rect", "u_read", "u_src", "u_lut"};
 
 /* The output pass: the displayed target's samples through the clut's pens (voodoo_screen_hd's
  * rule, the 256 x 1 LUT's texel v holding the pens of channel value v in r, g and b); a sample
@@ -441,10 +661,12 @@ static const char *const NAMES[U_COUNT] = {
     "u_textured",  "u_texon",      "u_sendcfg",   "u_texmode",    "u_lodbase",  "u_lodmin",
     "u_lodmax",    "u_lodbias",    "u_lodmask",   "u_wmask",      "u_hmask",    "u_detailmax",
     "u_detailbias", "u_detailscale", "u_level0",  "u_level1",     "u_tex",      "u_fogtab",
-    "u_hasaux",    "u_dstread",    "u_dst",       "u_dstaux",   "u_fast",     "u_vtx",
+    "u_hasaux",    "u_dstread",    "u_dst",       "u_dstaux",   "u_fast",     "u_smooth",
+    "u_upk",       "u_uptex",      "u_vtx",
 };
 
-static const char *const LFB_NAMES[B_COUNT] = {"u_size", "u_scale", "u_aux", "u_src", "u_rect"};
+static const char *const LFB_NAMES[B_COUNT] = {"u_size", "u_scale", "u_aux", "u_src", "u_rect",
+                                               "u_up"};
 
 static GLuint compile(GLenum kind, const char *glsl, const char *body, char *err, size_t errlen)
 {
@@ -513,6 +735,7 @@ GLuint shaders_build(const char *glsl, GLint loc[U_COUNT], char *err, size_t err
     gl.Uniform1i(loc[U_FOGTAB], 1);
     gl.Uniform1i(loc[U_DST], 2);
     gl.Uniform1i(loc[U_DSTAUX], 3);
+    gl.Uniform1i(loc[U_UPTEX], 4);
     return prog;
 }
 
@@ -522,6 +745,15 @@ GLuint shaders_build_lfb(const char *glsl, GLint loc[B_COUNT], char *err, size_t
     if (!prog)
         return 0;
     gl.Uniform1i(loc[B_SRC], 0);
+    return prog;
+}
+
+GLuint shaders_build_dfilter(const char *glsl, GLint loc[O_COUNT], char *err, size_t errlen)
+{
+    GLuint prog = link(glsl, LFB_VS, DF_FS, DF_NAMES, O_COUNT, loc, err, errlen);
+    if (!prog)
+        return 0;
+    gl.Uniform1i(loc[O_SRC], 0);
     return prog;
 }
 

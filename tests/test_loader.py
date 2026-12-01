@@ -33,8 +33,8 @@ LOADER_SOURCES = [os.path.join(LOADER_DIR, f) for f in (
     "dev_ioasic.c", "dev_sysctrl.c", "diskslots.c")]
 HW_SOURCES = [os.path.join(HW_DIR, f) for f in (
     "bus.c", "voodoo.c", "voodoo_video.c", "voodoo_pci.c", "voodoo_fb.c", "voodoo_pix.c",
-    "voodoo_tmu.c", "voodoo_screen.c", "voodoo_hd.c", "vdraw.c", "gun.c", "misc.c", "dcs.c",
-    "adsp2115.c")]
+    "voodoo_tmu.c", "voodoo_screen.c", "voodoo_hd.c", "voodoo_upscale.c", "vdraw.c", "gun.c",
+    "misc.c", "dcs.c", "adsp2115.c")]
 SOURCES = [os.path.join(CORE, f) for f in ("call.c", "fpu.c", "clock.c", "irq.c", "exc.c")] + \
           [os.path.join(REPO, "runtime", "interp", "interp.c")] + \
           [os.path.join(DISK_DIR, f) for f in ("image.c", "fs.c", "sha256.c")] + \

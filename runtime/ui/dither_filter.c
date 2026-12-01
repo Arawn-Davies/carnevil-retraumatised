@@ -23,7 +23,7 @@
 
 #include <stddef.h>
 
-#define THRESH 12 /* 1.5 steps of 8 levels */
+#define THRESH DITHER_FILTER_THRESH /* 1.5 steps of 8 levels (dither_filter.h) */
 
 static inline int absdiff(int a, int b)
 {

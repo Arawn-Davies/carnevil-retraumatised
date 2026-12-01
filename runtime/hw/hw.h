@@ -131,6 +131,38 @@ int voodoo_screen_hd(uint32_t *xrgb, int cap, int *w, int *h);
 int vhd_shows(void);
 void vhd_gpu_shows(int on);
 void vhd_apply(void);
+/* The ENHANCED renderers' texture filter (display only: the CPU one here and the GPU backend;
+ * the card's own picture and everything the machine does never read it). VHD_TEX_AUTHENTIC
+ * samples every texture as the card does. VHD_TEX_SMOOTH samples the textures the card
+ * point-samples bilinearly instead, key-aware: the four taps each go through the combine, the
+ * chroma key, the alpha mask and the alpha test, the taps those would discard give no colour,
+ * and the sample is drawn where the kept taps weigh at least half (tmu_texel_taps,
+ * pix_draw_hd_taps). voodoo_texfilter_set: from any thread (the window's menu, at the start
+ * CARNEVIL_TEXTURE_FILTER); voodoo_texfilter: read by the render thread once a triangle. */
+#define VHD_TEX_AUTHENTIC 0
+#define VHD_TEX_SMOOTH 1
+void voodoo_texfilter_set(int filter);
+int voodoo_texfilter(void);
+/* The ENHANCED renderers' texture upscale (display only, as the texture filter): 0 off, or 2
+ * or 4, the factor every texture's base level is magnified by when it is cached, through
+ * tex_upscale (voodoo_upscale.c), before the renderers sample it (tmu_texel_up; shaders.c).
+ * voodoo_texupscale_set: from any thread (the window's menu, at the start
+ * CARNEVIL_TEXTURE_UPSCALE), anything else than 2 or 4 is 0; voodoo_texupscale: read by the
+ * render thread once a triangle. voodoo_backdrop_upscale_set / voodoo_backdrop_upscale: the GPU
+ * backend's edge-directed magnifier for the raw LFB pixels (the backdrops and movies the game
+ * writes straight into the frame buffer; the CPU renderer replicates them): VHD_BD_OFF,
+ * VHD_BD_SHARP (the magnifier alone) or VHD_BD_SMOOTH (the art's 16-bit rounding noise first
+ * smoothed by the dither filter's rule, and only stronger steps taken as edges);
+ * voodoo_backdrop_upscale_parse: CARNEVIL_BACKDROP_UPSCALE's value as one of them (off, sharp
+ * or its older name on, smooth; anything else off). */
+#define VHD_BD_OFF 0
+#define VHD_BD_SHARP 1
+#define VHD_BD_SMOOTH 2
+void voodoo_texupscale_set(int n);
+int voodoo_texupscale(void);
+void voodoo_backdrop_upscale_set(int mode);
+int voodoo_backdrop_upscale(void);
+int voodoo_backdrop_upscale_parse(const char *s);
 /* Inside the model: the clut and the pens (voodoo_screen.c). vscr_reset: the power-on clut.
  * vscr_clut_write: a clutData write. vscr_vblank: the card's retrace, at card time `at`.
  * vscr_shown_clut: the clut as last latched with the shown pens (for a VD_RESEED). */
@@ -325,6 +357,24 @@ struct pix_hd {
     uint32_t n;
 };
 int pix_draw_hd(const struct pix_hd *t, const struct pix_in *in, int sub);
+/* The four bilinear taps of a sample the smooth texture filter takes (tmu_texel_taps): n is 0
+ * when there are none (the texel is the one returned, as tmu_texel_hd's), else 4, c[i] tap i's
+ * [r, g, b, a] after the texture combine (taps (s, t), (s + 1, t), (s, t + 1), (s + 1, t + 1))
+ * and w[i] its weight, the card's 4-bit bilinear fractions per axis, so the four sum to 256. */
+struct tmu_taps {
+    int n;
+    uint8_t c[4][4];
+    uint16_t w[4];
+};
+/* pix_draw_hd_taps: pix_draw_hd with the texel given as taps (taps NULL or taps->n 0: the
+ * texel in in->texel, pix_draw_hd's draw). With taps, the combine, the chroma key, the alpha
+ * mask and the alpha test run on each tap; a tap any of them discards is left out; the sample
+ * is discarded when the taps kept weigh under 128 of the 256, and otherwise its colour is the
+ * kept taps' combined colours averaged by weight (the RGB also by alpha when the blend's source
+ * factor is the source alpha or saturate: premultiplied), the alpha by weight, and the pipeline
+ * goes on to fog, the blend and the writes as for any pixel. */
+int pix_draw_hd_taps(const struct pix_hd *t, const struct pix_in *in, int sub,
+                     const struct tmu_taps *taps);
 /* vfb_pix_setup points the pipeline at the current draw buffer (voodoo_fb.c), for a test that
  * drives pix_draw directly (tests/harness/hw_driver.c). */
 void vfb_pix_setup(void);
@@ -412,6 +462,17 @@ void tmu_iter_start_hd(struct tmu_iter *it, const struct tmu_snapshot *s, double
                        int scale);
 int tmu_texel_hd(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
                  const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y);
+/* tmu_texel_taps: tmu_texel_hd for the smooth texture filter (VHD_TEX_SMOOTH). Where the card
+ * would point-sample (its min or mag filter off for the LOD), the sample is fetched bilinearly
+ * instead, by the card's own bilinear addressing, clamp and wrap, and returned as its four
+ * taps in *taps, each through the texture combine (rgba then holds the nearest tap, the texel
+ * the card would have point-sampled); a texel the card filters itself, or the configuration
+ * word, is tmu_texel_hd's, with taps->n 0. -1 when the texel the card would sample (the
+ * nearest tap) was never written since reset; the other taps are read as the memory holds
+ * them, as the GPU's cached levels hold them. */
+int tmu_texel_taps(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
+                   const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y,
+                   struct tmu_taps *taps);
 /* tmu_decode_level: mip level `lod` (0 to 8) of the texture snapshot s describes, from the
  * texture memory tex and its written-since-reset bitmap known (a consumer's copy, ruling R11;
  * no live state is read, so any thread may call it on its own copy), as [r, g, b, a] bytes row
@@ -423,6 +484,71 @@ int tmu_texel_hd(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t
  * configuration word instead of texels. */
 int tmu_decode_level(const struct tmu_snapshot *s, const uint8_t *tex, const uint8_t *known,
                      int lod, uint8_t *rgba, int *w, int *h, uint32_t range[2]);
+/* The texture upscale (voodoo_upscale.c; display only).
+ *
+ * struct tex_up_keying: what a draw discards of a texture, as the upscaler must keep it: the
+ * chroma key's colour (0x00RRGGBB) when the draw keys the texture's colour (fbzMode bit 1, the
+ * colour combine's RGB select the texture), the alpha mask when it masks the texture's alpha
+ * (bit 13, the alpha select the texture), the alpha test's function and reference when it
+ * tests the texture's alpha (alphaMode bit 0, the alpha select the texture: a texel it fails
+ * is keyed as well), and the texture's clamp per axis (textureMode bits 6
+ * and 7: the neighbourhood clamps there, else wraps). tex_up_keying_of: a draw's, from its TMU
+ * snapshot and modes (m NULL: nothing keyed). Plain words, so it compares and hashes whole.
+ *
+ * tex_upscale: the w x h [r, g, b, a] image src (1 to 256 each way) magnified n times (2 or 4)
+ * into dst ((w n) x (h n)) by the edge-directed rules at the top of voodoo_upscale.c (modelled
+ * on xBR level 2): a texel with no edge through a corner is copied whole, an edge's line takes
+ * the area past it from the neighbour, alpha-premultiplied; a keyed texel (k) never mixes with
+ * an unkeyed one. 0, or -1 for a bad size or factor, or no memory.
+ *
+ * struct tmu_up: an upscaled texture as the sampler reads it: Voodoo LOD `lod` (the texture's
+ * base level, tex_up_base_level), w x h, held at 2^k times (lvl[0]) and, for k 2, also at 2
+ * times (lvl[1]); lvl[j] is (w << (k - j)) x (h << (k - j)) texels of [r, g, b, a].
+ * tex_up_levels: lvl[0..k-1] of a decoded base level, n 2 (k 1) or 4 (k 2); tex_up_bytes their
+ * size.
+ *
+ * tmu_texel_up: tmu_texel_taps with an upscaled texture (up NULL: tmu_texel_taps). Where the
+ * texel's level is the upscaled one and the sample magnifies it (the unclamped LOD below the
+ * level), the fetch reads the upscaled level of the largest factor 2^e (e up to k) that keeps
+ * the magnified texture at least one texel a sample, as the card's own level choice does
+ * (e = floor(magnification) + 1); the coordinates are the card's, times 2^e, through the card's
+ * own point, bilinear and smooth-filter paths, clamp and wrap. Elsewhere the card's own texel.
+ *
+ * The CPU renderer's cache of upscaled textures (vup_*; one owner thread): vup_new, vup_free;
+ * vup_clear drops every entry (a reseed); vup_write: a texture write of four bytes at addr
+ * into the memory the caller samples (entries reading it are rebuilt at their next get);
+ * vup_get: the upscaled texture for a draw (snapshot s, modes m) at factor n from the memory
+ * tex/known, built if needed, NULL when it cannot be (a texel of its base level never written,
+ * no memory, or the TMU sending its configuration word); valid until the next vup_get.
+ * At most 64 entries and 96 MB of upscaled texels, the least recently used dropped first.
+ * vup_builds: the builds so far. */
+struct tex_up_keying {
+    uint32_t chroma, key, amask, atest, afunc, aref, clamp_s, clamp_t;
+};
+void tex_up_keying_of(const struct tmu_snapshot *s, const struct pix_modes *m,
+                      struct tex_up_keying *k);
+int tex_upscale(const uint8_t *src, int w, int h, int n, const struct tex_up_keying *k,
+                uint8_t *dst);
+int tex_up_base_level(const struct tmu_snapshot *s);
+struct tmu_up {
+    int k, lod, w, h;
+    const uint8_t *lvl[2];
+};
+int tex_up_levels(const struct tmu_snapshot *s, const struct pix_modes *m, const uint8_t *base,
+                  int w, int h, int n, uint8_t *out[2]);
+size_t tex_up_bytes(int w, int h, int n);
+int tmu_texel_up(const struct tmu_snapshot *s, const uint8_t *mem, const uint8_t *known,
+                 const struct tmu_iter *it, uint8_t rgba[4], int32_t x, int32_t y,
+                 struct tmu_taps *taps, const struct tmu_up *up);
+struct vup_cache;
+struct vup_cache *vup_new(void);
+void vup_free(struct vup_cache *c);
+void vup_clear(struct vup_cache *c);
+void vup_write(struct vup_cache *c, uint32_t addr);
+const struct tmu_up *vup_get(struct vup_cache *c, const struct tmu_snapshot *s,
+                             const struct pix_modes *m, int n, const uint8_t *tex,
+                             const uint8_t *known);
+unsigned long vup_builds(const struct vup_cache *c);
 /* The sub-pixel adjustment (fbzColorPath bit 26) applied to the TMU's S, T and W starts, for
  * vfb_triangle; dxs and dys are 8 - (Ax & 15) and 8 - (Ay & 15). */
 void tmu_subpixel(int32_t dxs, int32_t dys);

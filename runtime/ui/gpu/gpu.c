@@ -47,6 +47,14 @@
  * triangle, a fastfill, a pipeline LFB write, the frame), each dirty rectangle is uploaded to a
  * 1x texture and drawn as one quad over the target at scale, every sample taking its pixel,
  * nearest, the pixels never written discarded. No arithmetic: the movie's pixels are the CPU's.
+ * Under the backdrop upscale (voodoo_backdrop_upscale, display only, scale 2 or more) the colour
+ * quad instead draws each sample through shaders.c's edge-directed magnifier over the staged
+ * pixels of the same flush (the depth stays per pixel, so the triangles drawn over the backdrop
+ * test against the card's own values); the CPU renderer has no staging and replicates them.
+ * Under its smooth setting (VHD_BD_SMOOTH) the staged rectangle is first drawn at 1x through
+ * the dither filter's rule (shaders.c's DF_FS) into lsm, which the quad then reads.
+ * Under the texture upscale (voodoo_texupscale) a triangle's texture comes with its upscaled
+ * base level (texcache_get_up) on unit 4.
  * A pipeline LFB write is one point of the triangle program over its pixel's S x S samples.
  *
  * A triangle (gpu_draw_triangle) is one draw of shaders.c's program into its colour target.
@@ -183,6 +191,10 @@ static struct {
     int ldirty[4][4];
     GLuint lprog, lcol, laux;
     GLint lloc[B_COUNT];
+    /* the smooth backdrop's pre-filter: its program, and the 1x texture (and framebuffer) of the
+     * staging's colour smoothed, which the LFB program then reads */
+    GLuint dprog, lsm, lsmfbo;
+    GLint dloc[O_COUNT];
 } g;
 
 /* gpu_open finished (main thread, release; read with acquire before anything in g, so an open
@@ -241,6 +253,10 @@ static void drop_tex(GLuint *t)
 /* The raw LFB staging and its 1x textures (lcol, laux) dropped. */
 static void drop_staging(void)
 {
+    if (g.lsmfbo)
+        gl.DeleteFramebuffers(1, &g.lsmfbo);
+    g.lsmfbo = 0;
+    drop_tex(&g.lsm);
     drop_tex(&g.lcol);
     drop_tex(&g.laux);
     for (int i = 0; i < 3; i++) {
@@ -390,6 +406,21 @@ static int build_targets(int scale, int clear, char *err, size_t errlen)
         g.lcol = make_tex((int)g.rowpixels, (int)rows, GL_RGBA8, GL_BGRA,
                           GL_UNSIGNED_INT_8_8_8_8_REV);
         g.laux = make_tex((int)g.rowpixels, (int)rows, GL_RG32F, GL_RG, GL_FLOAT);
+        g.lsm = make_tex((int)g.rowpixels, (int)rows, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+        {
+            static const GLenum draw0 = GL_COLOR_ATTACHMENT0;
+            gl.GenFramebuffers(1, &g.lsmfbo);
+            gl.BindFramebuffer(GL_FRAMEBUFFER, g.lsmfbo);
+            gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.lsm, 0);
+            gl.DrawBuffers(1, &draw0);
+            if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                snprintf(err, errlen, "the smooth backdrop's target is incomplete");
+                gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+                drop_targets();
+                return -1;
+            }
+            gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
         for (int i = 0; i < 3; i++)
             g.lst[i] = malloc((size_t)g.rowpixels * rows * sizeof *g.lst[i]);
         g.lsta = malloc((size_t)g.rowpixels * rows * 2 * sizeof *g.lsta);
@@ -676,6 +707,10 @@ static int make_program(char *err, size_t errlen)
     g.lprog = shaders_build_lfb(g.ctx.glsl, g.lloc, err, errlen);
     if (!g.lprog)
         return -1;
+    /* the smooth backdrop's pre-filter */
+    g.dprog = shaders_build_dfilter(g.ctx.glsl, g.dloc, err, errlen);
+    if (!g.dprog)
+        return -1;
     /* the output pass's program and the clut's pen LUT */
     g.oprog = shaders_build_out(g.ctx.glsl, g.oloc, err, errlen);
     if (!g.oprog)
@@ -720,9 +755,9 @@ static void dst_bind(int i, const int r[4], int reads)
     gl.ActiveTexture(GL_TEXTURE0);
 }
 
-/* The mode uniforms of a draw and its texture (tex, 0 for none) and fog table bound; the
- * program in use. */
-static void set_modes(const struct pix_modes *m, int textured, GLuint tex)
+/* The mode uniforms of a draw and its texture (tex, 0 for none; up its upscaled levels, upk of
+ * them, 0 for none) and fog table bound; the program in use. */
+static void set_modes(const struct pix_modes *m, int textured, GLuint tex, GLuint up, int upk)
 {
     gl.UseProgram(g.prog);
     gl.Uniform2f(g.loc[U_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
@@ -739,6 +774,13 @@ static void set_modes(const struct pix_modes *m, int textured, GLuint tex)
     gl.Uniform1ui(g.loc[U_STIPPLE], m->stipple);
     gl.Uniform1i(g.loc[U_TEXTURED], textured != 0);
     gl.Uniform1i(g.loc[U_TEXON], tex != 0);
+    /* the smooth texture filter: the renderer's copy of the filter bits only (shaders.c's
+     * texel and combine_taps), as the CPU renderer's (voodoo_hd.c) */
+    gl.Uniform1i(g.loc[U_SMOOTH], textured && voodoo_texfilter() == VHD_TEX_SMOOTH);
+    /* the texture upscale: the upscaled levels on unit 4, read only where u_upk says so */
+    gl.Uniform1i(g.loc[U_UPK], textured && tex && up ? upk : 0);
+    gl.ActiveTexture(GL_TEXTURE4);
+    gl.BindTexture(GL_TEXTURE_2D, textured && tex && up ? up : g.notex);
     gl.ActiveTexture(GL_TEXTURE0);
     gl.BindTexture(GL_TEXTURE_2D, tex ? tex : g.notex); /* the shader reads it only if tex */
     gl.ActiveTexture(GL_TEXTURE1);
@@ -916,8 +958,9 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
     const struct pix_modes *m = &t->m;
     int flip = (m->fbz & 0x20000u) != 0, i, sendcfg;
     float vb[3 * VERTEX_FLOATS];
-    GLuint tex = 0;
+    GLuint tex = 0, up = 0;
     int levels[2] = {0, 0}; /* the bound texture's [base, max] (none: unread, u_texon 0) */
+    int upk = 0;
     int colour = (m->fbz & 0x200u) != 0, hasaux, aux, r[4];
     if (!g.on || !g.prog)
         return;
@@ -958,9 +1001,9 @@ void gpu_draw_triangle(const struct vdraw_tri *t)
         return;
     sendcfg = (t->tmu.trexinit1 & (1u << 18)) != 0;
     gl.ActiveTexture(GL_TEXTURE0);
-    if (t->textured && !sendcfg)
-        tex = texcache_get(&t->tmu, t->tmu.tex_gen, levels); /* binds, unbinds unit 0 */
-    set_modes(m, t->textured, tex);
+    if (t->textured && !sendcfg) /* binds, unbinds unit 0 */
+        tex = texcache_get_up(&t->tmu, t->tmu.tex_gen, levels, m, voodoo_texupscale(), &up, &upk);
+    set_modes(m, t->textured, tex, up, upk);
     if (t->textured)
         tmu_uniforms(&t->tmu, levels);
     set_vertices(vb, 3);
@@ -999,7 +1042,7 @@ static void lfb_pipeline(const struct vdraw_lfb *l)
     vb[7] = (float)((double)in->w / 281474976710656.0);
     vb[8] = vb[9] = 0.0f, vb[10] = 1.0f;
     r[0] = in->x * S, r[1] = in->y * S, r[2] = r[0] + S, r[3] = r[1] + S;
-    set_modes(m, 0, 0);
+    set_modes(m, 0, 0, 0, 0);
     set_vertices(vb, 1);
     draw_pipe(i, m, GL_POINTS, 1, r, colour, aux, hasaux);
 }
@@ -1055,6 +1098,7 @@ static void lfb_flush(void)
         return;
     for (int k = 0; k < 4; k++) {
         int *d = g.ldirty[k], w = d[2] - d[0], h = d[3] - d[1];
+        int up = k < 3 && S >= 2 ? voodoo_backdrop_upscale() : VHD_BD_OFF;
         if (w <= 0 || h <= 0)
             continue;
         gl.ActiveTexture(GL_TEXTURE0);
@@ -1071,12 +1115,28 @@ static void lfb_flush(void)
                              g.lsta + 2 * ((size_t)d[1] * g.rowpixels + (size_t)d[0]));
         }
         gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        if (up == VHD_BD_SMOOTH) {
+            /* the pre-filter: the rectangle's staged colour smoothed into lsm at 1x, which the
+             * LFB program reads instead */
+            gl.UseProgram(g.dprog);
+            gl.Uniform2f(g.dloc[O_SIZE], (GLfloat)g.rowpixels, (GLfloat)g.rows);
+            gl.Uniform4f(g.dloc[O_RECT], (GLfloat)d[0], (GLfloat)d[1], (GLfloat)d[2],
+                         (GLfloat)d[3]);
+            gl.BindFramebuffer(GL_FRAMEBUFFER, g.lsmfbo);
+            gl.Viewport(0, 0, (GLsizei)g.rowpixels, (GLsizei)g.rows);
+            gl.BindVertexArray(g.vao);
+            gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            gl.BindTexture(GL_TEXTURE_2D, g.lsm);
+        }
         gl.UseProgram(g.lprog);
         gl.Uniform4f(g.lloc[B_RECT], (GLfloat)(d[0] * S), (GLfloat)(d[1] * S),
                      (GLfloat)(d[2] * S), (GLfloat)(d[3] * S));
         gl.Uniform2f(g.lloc[B_SIZE], (GLfloat)g.tw, (GLfloat)g.th);
         gl.Uniform1i(g.lloc[B_SCALE], S);
         gl.Uniform1i(g.lloc[B_AUX], k == 3);
+        /* the backdrop upscale (display only): colour only, and only where there are samples
+         * to draw an edge in; the depth stays the card's pixel in every sample */
+        gl.Uniform1i(g.lloc[B_UP], up);
         gl.BindFramebuffer(GL_FRAMEBUFFER, g.col[k < 3 ? k : 0].fbo);
         gl.Viewport(0, 0, g.tw, g.th);
         gl.ColorMaski(0, k < 3, k < 3, k < 3, k < 3);
@@ -1508,6 +1568,11 @@ void gpu_draw_paths(unsigned long out[2])
     out[0] = g.paths[0], out[1] = g.paths[1];
 }
 
+void gpu_upscale_stats(unsigned long out[5])
+{
+    texcache_up_stats(out);
+}
+
 void gpu_texture_age(uint64_t writes)
 {
     texcache_age(writes);
@@ -1535,6 +1600,8 @@ void gpu_close(void)
             gl.DeleteTextures(1, &g.notex);
         if (g.lprog)
             gl.DeleteProgram(g.lprog);
+        if (g.dprog)
+            gl.DeleteProgram(g.dprog);
         if (g.oprog)
             gl.DeleteProgram(g.oprog);
         if (g.out.fbo)

@@ -165,6 +165,9 @@ static void set_mouse_grab(int on)
 }
 
 static int render(void);
+static int texfilter(void);
+static int texup(void);
+static int bdup(void);
 static void gpu_start(void);
 
 int ui_open(int scale, int fullscreen, char *err, size_t errlen)
@@ -172,6 +175,9 @@ int ui_open(int scale, int fullscreen, char *err, size_t errlen)
     int pixels, hidden, pos;
     Uint32 flags;
     (void)render(); /* CARNEVIL_RENDER: the renderer the machine starts with */
+    (void)texfilter(); /* CARNEVIL_TEXTURE_FILTER: the renderers' texture filter */
+    (void)texup();     /* CARNEVIL_TEXTURE_UPSCALE and CARNEVIL_BACKDROP_UPSCALE */
+    (void)bdup();
     /* carnevil.c owns the signals (its handlers end the run cleanly); the window's own quit is the
      * close button / Cmd-Q (SDL_QUIT). Escape is a pause toggle, not a quit. Nearest-neighbour. */
     cheats_from_env();
@@ -503,7 +509,8 @@ static int text_w(const char *str, int s)
 
 /* --- the Esc options menu ------------------------------------------------------------------ */
 enum { MI_RESUME, MI_FREEPLAY, MI_AUTOFIRE, MI_RATE, MI_XHAIR, MI_PADSPEED, MI_CHEATS,
-       MI_DITHER, MI_SCALING, MI_RENDER, MI_FULLSCREEN, MI_QUIT, MI_COUNT };
+       MI_DITHER, MI_SCALING, MI_TEXFILTER, MI_TEXUPSCALE, MI_BDUPSCALE, MI_RENDER,
+       MI_FULLSCREEN, MI_QUIT, MI_COUNT };
 
 /* RENDERER (display only): ACCURATE shows the card's own 16-bit, dithered frame; 2X and 4X the
  * ENHANCED shadow renderer's (runtime/hw/voodoo_hd.c), drawn at that many samples a pixel each
@@ -734,6 +741,84 @@ static int dither_filter_on(void)
     }
     return dither_on;
 }
+
+/* TEXTURE FILTER (display only, the ENHANCED renderers: 2X, 4X and the GPU modes; the
+ * ACCURATE picture and the machine never see it): AUTHENTIC samples every texture as the card
+ * does; SMOOTH samples the textures the game point-samples (the HUD's sprites and digits, much
+ * of the scenery) bilinearly, key-aware, so their texels no longer show as hard blocks and the
+ * chroma-keyed and alpha-tested edges follow the filtered shape instead of the texel staircase
+ * (voodoo_texfilter, runtime/hw/voodoo_hd.c). CARNEVIL_TEXTURE_FILTER=authentic|smooth sets the
+ * start (default smooth). UI thread only; the renderers take a change at their next triangle. */
+static const char *const TEXFILTER_NAMES[2] = {"AUTHENTIC", "SMOOTH"};
+static int texfilter_mode = -1;
+static int texfilter(void)
+{
+    if (texfilter_mode < 0) {
+        const char *s = getenv("CARNEVIL_TEXTURE_FILTER");
+        texfilter_mode = VHD_TEX_SMOOTH;
+        if (s && SDL_strcasecmp(s, "authentic") == 0)
+            texfilter_mode = VHD_TEX_AUTHENTIC;
+        voodoo_texfilter_set(texfilter_mode);
+    }
+    return texfilter_mode;
+}
+
+static void texfilter_set(int smooth)
+{
+    texfilter_mode = smooth ? VHD_TEX_SMOOTH : VHD_TEX_AUTHENTIC;
+    voodoo_texfilter_set(texfilter_mode);
+}
+
+/* TEXTURE UPSCALE (display only, the ENHANCED renderers): OFF, or every texture's base level
+ * magnified 2 or 4 times by the edge-directed upscaler (runtime/hw/voodoo_upscale.c, modelled
+ * on xBR) when it is cached, so a texture magnified on screen keeps sharp, anti-aliased edges
+ * instead of blurring its texels (voodoo_texupscale). BACKDROP UPSCALE (the GPU modes): the
+ * pixels the game writes straight into the frame buffer (the level backdrops, the movies) drawn
+ * through the same rules at the target's resolution instead of as blocks (gpu.c): SHARP, or
+ * SMOOTH, which first smooths the art's 16-bit rounding noise by the dither filter's rule and
+ * takes only stronger steps as edges. Starts from CARNEVIL_TEXTURE_UPSCALE=off|2x|4x and
+ * CARNEVIL_BACKDROP_UPSCALE=off|sharp|smooth (on: sharp; both default off).
+ * UI thread only; the renderers take a change at their next triangle or raw-pixel pass. */
+static const int TEXUP_N[3] = {0, 2, 4};
+static const char *const TEXUP_NAMES[3] = {"OFF", "2X", "4X"};
+static const char *const BDUP_NAMES[3] = {"OFF", "SHARP", "SMOOTH"}; /* by VHD_BD_* */
+static int texup_mode = -1, bdup_mode = -1;
+static int texup(void)
+{
+    if (texup_mode < 0) {
+        const char *s = getenv("CARNEVIL_TEXTURE_UPSCALE");
+        texup_mode = 0;
+        if (s && SDL_strcasecmp(s, "2x") == 0)
+            texup_mode = 1;
+        else if (s && SDL_strcasecmp(s, "4x") == 0)
+            texup_mode = 2;
+        voodoo_texupscale_set(TEXUP_N[texup_mode]);
+    }
+    return texup_mode;
+}
+
+static void texup_set(int mode)
+{
+    texup_mode = mode;
+    voodoo_texupscale_set(TEXUP_N[texup_mode]);
+}
+
+static int bdup(void)
+{
+    if (bdup_mode < 0) {
+        const char *s = getenv("CARNEVIL_BACKDROP_UPSCALE");
+        bdup_mode = voodoo_backdrop_upscale_parse(s);
+        voodoo_backdrop_upscale_set(bdup_mode);
+    }
+    return bdup_mode;
+}
+
+static void bdup_set(int mode)
+{
+    bdup_mode = mode;
+    voodoo_backdrop_upscale_set(bdup_mode);
+}
+
 /* The CHEATS page: BACK returns to the options; each other item toggles one UI_CHEAT_* bit. */
 enum { CI_BACK, CI_HEALTH, CI_AMMO, CI_RELOAD, CI_COUNT };
 static const unsigned CHEAT_BIT[CI_COUNT] = {0, UI_CHEAT_HEALTH, UI_CHEAT_AMMO, UI_CHEAT_RELOAD};
@@ -770,6 +855,9 @@ static void menu_item_text(int i, char *buf, size_t n)
     case MI_CHEATS:     snprintf(buf, n, "CHEATS >"); break;
     case MI_DITHER:     snprintf(buf, n, "DITHER FILTER: %s", dither_filter_on() ? "ON" : "OFF"); break;
     case MI_SCALING:    snprintf(buf, n, "SCALING: < %s >", SCALE_NAMES[scaling()]); break;
+    case MI_TEXFILTER:  snprintf(buf, n, "TEXTURE FILTER: %s", TEXFILTER_NAMES[texfilter()]); break;
+    case MI_TEXUPSCALE: snprintf(buf, n, "TEXTURE UPSCALE: < %s >", TEXUP_NAMES[texup()]); break;
+    case MI_BDUPSCALE:  snprintf(buf, n, "BACKDROP UPSCALE: < %s >", BDUP_NAMES[bdup()]); break;
     case MI_RENDER:     snprintf(buf, n, "RENDERER: < %s >", RENDER_LABELS[render()]); break;
     case MI_FULLSCREEN: snprintf(buf, n, "FULLSCREEN: %s", is_fullscreen() ? "ON" : "OFF"); break;
     default:            snprintf(buf, n, "QUIT"); break;
@@ -784,6 +872,8 @@ static void draw_menu(void)
     SDL_Rect full, panel, bar;
     SDL_GetRendererOutputSize(w.ren, &ow, &oh);
     s = oh / 200;
+    if (11 * s * (MI_COUNT + 5) > oh) /* the options page must fit the output's height */
+        s = oh / (11 * (MI_COUNT + 5));
     if (s < 2)
         s = 2;
     lh = 11 * s;
@@ -1413,6 +1503,9 @@ static void menu_change(int dir)
         break;
     case MI_DITHER: dither_on = !dither_filter_on(); break;
     case MI_SCALING: scale_mode = (scaling() + (fwd ? 1 : SCALE_COUNT - 1)) % SCALE_COUNT; break;
+    case MI_TEXFILTER: texfilter_set(!texfilter()); break;
+    case MI_TEXUPSCALE: texup_set((texup() + (fwd ? 1 : 2)) % 3); break;
+    case MI_BDUPSCALE: bdup_set((bdup() + (fwd ? 1 : 2)) % 3); break;
     case MI_RENDER: render_step(fwd); break;
     case MI_FULLSCREEN:
         if (w.win && !win_hidden)

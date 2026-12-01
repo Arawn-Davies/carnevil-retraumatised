@@ -7,6 +7,7 @@ Start here.
 - [How it works](how-it-works.md): what static recompilation is, how it differs from emulation (MAME), and how this port is put together.
 - [The source tree](source-tree.md): what each folder holds and how the parts connect, with diagrams of the build, the running program and one sound command end to end.
 - [Getting started](getting-started.md): going from your own CHD to a working folder, the game translated to C and built, playing it in a window (controls, options menu), and running the tools and tests.
+- [Display modes](display-modes.md): every renderer and display option on the same frame, from the card's own picture to GPU NATIVE with the texture and backdrop upscalers, with 1:1 crops and what each costs.
 - [Tools reference](tools.md): every command in `carnevil_tools`, what it reads and what it writes.
 - [The arcade hardware](hardware.md): what is on the Seattle board and how the port deals with each part.
 - [Roadmap and status](roadmap.md): the milestones, what is done, and what has been learned so far.

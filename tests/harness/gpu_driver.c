@@ -74,6 +74,13 @@
  *         bias), the depth and alpha writes, clipping and the colour write off, as stacks of
  *         two or three triangles a cell (build_depth)
  *   census  the blend scenario's nine census cells alone (the fast path's census check)
+ *   sprites  point-sampled textured sprites (build_sprites): chroma-keyed, alpha-tested and
+ *         alpha-blended edges, compared as the stacked scenarios, with `spritecover`, `fringe`
+ *         and `reshaped` (sprites_report); run under CARNEVIL_TEXTURE_FILTER=smooth for the
+ *         smooth texture filter's key-aware edges
+ *   lfbup the backdrop upscale (CARNEVIL_BACKDROP_UPSCALE, the GPU only): a one-step noise
+ *         field and a hard diagonal edge as raw LFB writes (scene_lfbup), measured on the GPU
+ *         frame: `noise`, `edge` and `hash` (lfbup_report); the CPU frame replicates them
  *   lfb   raw LFB colour and depth writes, pipeline LFB writes over them (depth-tested,
  *         blended), a fastfill between; compared pixel for pixel, as fill and seed are
  *
@@ -83,6 +90,12 @@
  * here, checked against the CPU frame) DISC_EPS around it (not compared: a texel or mip
  * boundary, a bilinear weight step, an alpha threshold, where float32 and double may part);
  * else compared for coverage and, more than one sample inside every edge, for colour.
+ *
+ * CARNEVIL_TEXTURE_FILTER=smooth runs both renderers, and the driver's replicas of the CPU's, on
+ * the smooth texture filter (voodoo_texfilter); unset or anything else, the authentic one.
+ * CARNEVIL_TEXTURE_UPSCALE=2x|4x likewise runs them on the texture upscale (voodoo_texupscale,
+ * the replicas through a vup cache of their own; `upscaled N` counts the replica samples that
+ * took an upscaled texture); unset or anything else, none.
  *
  * Output, one line each:
  *   no GL context: <reason>             (exit 3) gpu_open failed
@@ -251,6 +264,81 @@ static void latch_swap(void)
 static void scene_lfb(void);
 
 /* The scenario's frame (number 1), for the CPU renderer (gpu 0) or the GPU backend. */
+/* lfbup: a field of one-step noise (a flat colour dithered between two neighbouring 565
+ * values, a checker: red and blue 0x80 and 0x88, green 0x80 and 0x84) at columns [20, 180),
+ * rows [20, 120), and a hard diagonal edge (white where x - 220 <= y - 20,
+ * black past it) at columns [220, 380), rows [20, 120), over a fill, all raw LFB writes */
+#define NOISE_X0 20
+#define NOISE_X1 180
+#define EDGE_X0 220
+#define EDGE_X1 380
+#define UP_Y0 20
+#define UP_Y1 120
+static void scene_lfbup(void)
+{
+    fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x600u, 0, 0x203040u);
+    for (uint32_t y = UP_Y0; y < UP_Y1; y++)
+        for (uint32_t x = NOISE_X0; x < NOISE_X1; x++) {
+            uint32_t k = (x ^ y) & 1u;
+            lfb_raw(y * ROWPIX + x, 0, (0x80u + k * 8u) << 16 | (0x80u + k * 4u) << 8 |
+                                           (0x80u + k * 8u));
+        }
+    for (uint32_t y = UP_Y0; y < UP_Y1; y++)
+        for (uint32_t x = EDGE_X0; x < EDGE_X1; x++)
+            lfb_raw(y * ROWPIX + x, 0, x - EDGE_X0 <= y - UP_Y0 ? 0xFFFFFFu : 0x000000u);
+}
+
+/* lfbup's measures of the GPU frame (identity pens): `noise SPREAD`, the largest spread of a
+ * channel over the noise field's samples three pixels in from its border; `edge WIDTH MID DEV`,
+ * over the edge's rows three pixels in from the field's border: the most samples of a row
+ * neither black nor white (the pens 0 and 254: past 8 from both), the samples in between over
+ * the field (anti-aliasing), and the
+ * largest distance (samples, x100) of a row's half-grey crossing from the ideal line through
+ * the staircase's step midpoints; `hash H`, an FNV-1a of the whole GPU frame. */
+static void lfbup_report(void)
+{
+    int S = scale, lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0}, width = 0, dev = 0;
+    long mid = 0;
+    uint64_t hash = 0xCBF29CE484222325ull;
+    for (int Y = (UP_Y0 + 3) * S; Y < (UP_Y1 - 3) * S; Y++)
+        for (int X = (NOISE_X0 + 3) * S; X < (NOISE_X1 - 3) * S; X++) {
+            uint32_t p = gpu_px[(size_t)Y * (size_t)gpu_w + (size_t)X];
+            for (int c = 0; c < 3; c++) {
+                int v = (int)(p >> (16 - 8 * c) & 0xFFu);
+                lo[c] = v < lo[c] ? v : lo[c], hi[c] = v > hi[c] ? v : hi[c];
+            }
+        }
+    for (int Y = (UP_Y0 + 3) * S; Y < (UP_Y1 - 3) * S; Y++) {
+        const uint32_t *row = gpu_px + (size_t)Y * (size_t)gpu_w;
+        int m = 0;
+        double ideal = EDGE_X0 * S + (Y + 0.5) - UP_Y0 * S + S / 2.0, cross = -1;
+        for (int X = EDGE_X0 * S; X < EDGE_X1 * S; X++) {
+            int g = (int)(row[X] >> 8 & 0xFFu);
+            m += g > 8 && g < 246;
+        }
+        for (int X = EDGE_X0 * S; X + 1 < EDGE_X1 * S; X++) {
+            double a = row[X] >> 8 & 0xFFu, b = row[X + 1] >> 8 & 0xFFu;
+            if (a >= 127.5 && b < 127.5) {
+                cross = X + 0.5 + (a - 127.5) / (a - b);
+                break;
+            }
+        }
+        if (cross >= 0) {
+            int d = (int)(100 * (cross > ideal ? cross - ideal : ideal - cross) + 0.5);
+            dev = d > dev ? d : dev;
+        }
+        width = m > width ? m : width;
+        mid += m;
+    }
+    for (size_t i = 0; i < (size_t)gpu_w * (size_t)gpu_h; i++)
+        hash = (hash ^ gpu_px[i]) * 0x100000001B3ull;
+    for (int c = 1; c < 3; c++)
+        hi[0] - lo[0] < hi[c] - lo[c] ? (void)(hi[0] = hi[c], lo[0] = lo[c]) : (void)0;
+    printf("noise %d\n", hi[0] - lo[0]);
+    printf("edge %d %ld %d\n", width, mid, dev);
+    printf("hash %016llX\n", (unsigned long long)hash);
+}
+
 static void scene(int gpu)
 {
     if (strcmp(scenario, "restage") == 0)
@@ -262,6 +350,8 @@ static void scene(int gpu)
         fill(0, (int32_t)ROWPIX, 0, (int32_t)(BUFPIX / ROWPIX), 0x600u, 0, 0x336699);
     } else if (strcmp(scenario, "lfb") == 0) {
         scene_lfb();
+    } else if (strcmp(scenario, "lfbup") == 0) {
+        scene_lfbup();
     } else if (strcmp(scenario, "restage") == 0) {
         restage_writes();
     } else {
@@ -676,7 +766,7 @@ static int n_pairs, n_census, n_planes, n_fogdst, n_funcs[8], n_zfloat, n_wbufd,
 static int stacked(void)
 {
     return strcmp(scenario, "blend") == 0 || strcmp(scenario, "depth") == 0 ||
-           strcmp(scenario, "census") == 0;
+           strcmp(scenario, "census") == 0 || strcmp(scenario, "sprites") == 0;
 }
 
 /* A new case in the cell being built. */
@@ -894,6 +984,165 @@ static void build_depth(void)
     }
 }
 
+/* --- the sprites scenario: the smooth texture filter's keyed and alpha-tested edges -------- */
+
+#define TEXKEY 0x100000u   /* sprites: the chroma-keyed RGB 565 sheet (level 0 only) */
+#define TEXAI 0x140000u    /* the alpha sheet, format 13 (alpha, intensity) */
+#define SPRITE_565 0x2E8Bu /* the keyed sheet's one sprite colour */
+#define KEY_565 0xF81Fu    /* its key colour, 0xFF00FF expanded */
+#define KEY_RGB 0xFF00FFu
+#define SPRITE_I 200u      /* the alpha sheet's intensity where its alpha passes the test */
+static int sprite_kind[MAXCELLS]; /* sprites: each cell's kind (build_sprites) */
+static int n_kinds[4];
+
+/* The sheets' shape: on a 32-texel grid, discs and diamonds (the curved and diagonal edges
+ * point sampling turns into a texel staircase), as the distance inside the edge, in texels. */
+static double sprite_inside(uint32_t s, uint32_t t)
+{
+    double ds = (double)(s % 32u) - 15.5, dt = (double)(t % 32u) - 15.5;
+    if ((s / 32u + t / 32u) % 2u)
+        return 11.0 - (fabs(ds) + fabs(dt)) * 0.70710678;
+    return 11.0 - sqrt(ds * ds + dt * dt);
+}
+
+/* Both sheets, 256 x 256 at level 0, through the card's texture writes: the keyed one the
+ * sprite colour inside and the key outside; the alpha one alpha 128 + 48 a texel inside the
+ * edge (clamped), intensity SPRITE_I where that alpha passes the test (over 0x80) and a dark 40
+ * elsewhere (a halo plain bilinear would smear into the edge). */
+static uint32_t sprite_texel(int sheet, uint32_t s, uint32_t t)
+{
+    double d = sprite_inside(s, t), a = 128.0 + 48.0 * d;
+    uint32_t al = a < 0 ? 0u : a > 255 ? 255u : (uint32_t)a;
+    if (!sheet)
+        return d > 0 ? SPRITE_565 : KEY_565;
+    return al << 8 | (al > 0x80u ? SPRITE_I : 40u);
+}
+
+static void upload_sprites(void)
+{
+    for (int sheet = 0; sheet < 2; sheet++) {
+        tmu_reg_write(REG_TEXMODE, (sheet ? 13u : 10u) << 8);
+        tmu_reg_write(REG_TLOD, tlod_range(0, 0));
+        tmu_reg_write(REG_TEXBASE, (sheet ? TEXAI : TEXKEY) >> 3);
+        for (uint32_t tt = 0; tt < 256; tt++)
+            for (uint32_t ws = 0; ws < 128; ws++)
+                tmu_tex_write((tt << 7 | ws) << 2, sprite_texel(sheet, 2 * ws, tt) |
+                                                       sprite_texel(sheet, 2 * ws + 1, tt) << 16);
+    }
+}
+
+/* sprites: 64 cells (8 x 8 of 50 x 32), each a point-sampled textured triangle over most of
+ * the cell, magnified and turned (S and T 0.2 to 0.6 texels a pixel, kind 3 1.1 to 1.6), as the
+ * game draws its HUD sprites and digits, of four kinds by i % 4:
+ *   0 the keyed sheet, chroma key on (key 0xFF00FF), the texel straight through;
+ *   1 the alpha sheet, alpha-tested (alpha > 0x80), the texel straight through;
+ *   2 the alpha sheet alpha-blended (source alpha, 1 - source alpha) over an opaque triangle;
+ *   3 the keyed sheet, keyed, the texel scaled by color0 (the census's 0x0C002435), minified.
+ * Some cells flipped about the y origin. */
+static void build_sprites(void)
+{
+    const uint8_t *k, *m;
+    double kk = 4294967296.0;
+    tmu_reset();
+    upload_sprites();
+    m = tmu_memory(&k);
+    memcpy(tex, m, sizeof tex);
+    memcpy(known, k, sizeof known);
+    lcg = 31337;
+    for (int i = 0; i < 64; i++) {
+        int col = i % 8, row = i / 8, flip = i % 5 == 0, kind = i % 4;
+        double g = kind == 3 ? frand(1.1, 1.6) : frand(0.2, 0.6), an = frand(0, 6.283185307);
+        struct tri_case *c;
+        struct vdraw_tri *t;
+        uint32_t format = kind == 1 || kind == 2 ? 13u : 10u;
+        if (kind == 2) { /* the opaque triangle under the blended sprite */
+            c = stack_push();
+            c->t.yorigin = flip ? 255u : 0u;
+            place_big(c, col, row, flip);
+            common_target(&c->t);
+            shade(&c->t, 1.0, 0.0);
+            c->t.m.fbz = 0x200u | (flip ? 0x20000u : 0);
+            push_tri(c);
+        }
+        c = stack_push();
+        t = &c->t;
+        t->yorigin = flip ? 255u : 0u;
+        place_big(c, col, row, flip);
+        common_target(t);
+        shade(t, 0.0, 0.0);
+        t->m.fbz = 0x200u | (flip ? 0x20000u : 0) | (kind == 0 || kind == 3 ? 0x2u : 0);
+        t->m.chromakey = KEY_RGB;
+        t->m.cp = kind == 3 ? 0x0C002435u : 0x08000005u;
+        t->m.color0 = 0xFF000000u | (rnd() & 0xFFFFFFu);
+        if (kind == 1)
+            t->m.alpha = 1u | 4u << 1 | 0x80u << 24;
+        if (kind == 2)
+            t->m.alpha = 0x10u | 1u << 8 | 5u << 12;
+        t->sw = (int64_t)1 << 31;
+        t->textured = 1;
+        tmu_reg_write(REG_TEXMODE, 0x08241000u | format << 8); /* point sampled, the texel */
+        tmu_reg_write(REG_TLOD, tlod_range(0, 0));
+        tmu_reg_write(REG_TEXBASE, (format == 10 ? TEXKEY : TEXAI) >> 3);
+        tmu_snapshot(&t->tmu);
+        t->tmu.starts = (int64_t)(frand(0, 256) * kk);
+        t->tmu.startt = (int64_t)(frand(0, 256) * kk);
+        t->tmu.startw = (int64_t)1 << 32;
+        t->tmu.dsdx = (int64_t)(g * cos(an) * kk), t->tmu.dtdx = (int64_t)(g * sin(an) * kk);
+        t->tmu.dsdy = (int64_t)(-g * sin(an) * kk), t->tmu.dtdy = (int64_t)(g * cos(an) * kk);
+        c->mem = tex, c->known = known;
+        push_tri(c);
+        sprite_kind[ncells] = kind;
+        n_kinds[kind]++;
+        end_cell();
+    }
+}
+
+/* sprites' checks over the kinds whose sprite texels are one colour (0 and 1): `fringe CPU
+ * GPU`, the drawn samples of either frame whose pen is neither the background's nor that
+ * colour's (a tap the key or the test discards leaking colour into the edge: 0 expected), and
+ * `reshaped N`, the samples whose coverage under the filter in force differs from the
+ * authentic filter's (the stack replica both ways: under smooth, the edges that moved). */
+static uint32_t pen_of(uint32_t c);
+static uint32_t stack_sample(int k, double xs, double ys, int32_t X, int32_t Y, uint32_t *aux);
+
+static void sprites_report(void)
+{
+    long fr_cpu = 0, fr_gpu = 0, reshaped = 0;
+    int S = scale, f = voodoo_texfilter();
+    uint32_t bg = pen_of(BG);
+    for (int kc = 0; kc < ncells; kc++) {
+        const struct tri_case *c0 = &tc[cell_first[kc]];
+        uint32_t want;
+        int flip = (c0->t.m.fbz & 0x20000u) != 0;
+        if (sprite_kind[kc] > 1)
+            continue;
+        if (sprite_kind[kc] == 0) {
+            uint32_t r5 = SPRITE_565 >> 11, g6 = (SPRITE_565 >> 5) & 0x3Fu;
+            uint32_t b5 = SPRITE_565 & 0x1Fu;
+            want = pen_of((r5 << 3 | r5 >> 2) << 16 | (g6 << 2 | g6 >> 4) << 8 |
+                          (b5 << 3 | b5 >> 2));
+        } else {
+            want = pen_of(SPRITE_I * 0x010101u);
+        }
+        for (int32_t Yd = c0->row * CELL_H * S; Yd < (c0->row + 1) * CELL_H * S; Yd++)
+            for (int32_t X = c0->col * CELL_W * S; X < (c0->col + 1) * CELL_W * S; X++) {
+                size_t at = (size_t)Yd * (size_t)cpu_w + (size_t)X;
+                int32_t Y = flip ? ((int32_t)c0->t.yorigin + 1) * S - 1 - Yd : Yd;
+                uint32_t a, b;
+                fr_cpu += cpu_px[at] != bg && cpu_px[at] != want;
+                fr_gpu += gpu_px[at] != bg && gpu_px[at] != want;
+                a = stack_sample(kc, X + 0.5, Y + 0.5, X, Y, NULL);
+                voodoo_texfilter_set(VHD_TEX_AUTHENTIC);
+                b = stack_sample(kc, X + 0.5, Y + 0.5, X, Y, NULL);
+                voodoo_texfilter_set(f);
+                reshaped += (a == bg) != (b == bg);
+            }
+    }
+    printf("spritecover %d %d %d %d\n", n_kinds[0], n_kinds[1], n_kinds[2], n_kinds[3]);
+    printf("fringe %ld %ld\n", fr_cpu, fr_gpu);
+    printf("reshaped %ld\n", reshaped);
+}
+
 /* --- the LFB scenario --------------------------------------------------------------------- */
 
 static void lfb_raw(uint32_t p, int depth, uint32_t v)
@@ -1019,10 +1268,32 @@ static int64_t sample_pixel(const struct vdraw_tri *t, int32_t X, int32_t Y, uin
     return (int64_t)base + (int64_t)*row * t->rowpixels + *x;
 }
 
+/* The texture upscale's texture for a case's draw, as hd_triangle takes it (vup_get on the
+ * renderer's own cache): the replicas' own cache, emptied whenever the memory they read moves
+ * to another copy (texdraw's rewrite). NULL with the upscale off. */
+static long n_upscaled; /* replica samples that read an upscaled texture's draw */
+static const struct tmu_up *replica_up(const struct tri_case *c)
+{
+    static struct vup_cache *cache;
+    const struct tmu_up *up;
+    static const uint8_t *mem;
+    int n = voodoo_texupscale();
+    if (!n || !c->t.textured)
+        return NULL;
+    if (!cache)
+        cache = vup_new();
+    if (mem != c->mem)
+        vup_clear(cache), mem = c->mem;
+    up = vup_get(cache, &c->t.tmu, &c->t.m, n, c->mem, c->known);
+    n_upscaled += up != NULL;
+    return up;
+}
+
 /* hd_triangle's sample, by its own rules, at fine screen position (xs, ys) of sample (X, Y)
  * (screen fine coordinates, before the flip), through pix_draw_hd on the scratch samples (one a
  * pixel) with the triangle's aux buffer (aux 1) or none: pix_draw_hd's result, 0 also for an
- * unwritten texel or a pixel outside the memory. */
+ * unwritten texel or a pixel outside the memory. Under the smooth texture filter
+ * (voodoo_texfilter, as hd_triangle reads it) the texel is taken as its taps. */
 static int pipe_sample(const struct tri_case *c, double xs, double ys, int32_t X, int32_t Y,
                        int aux)
 {
@@ -1035,6 +1306,7 @@ static int pipe_sample(const struct tri_case *c, double xs, double ys, int32_t X
     struct pix_in in = {0};
     struct pix_hd target = {&t->m, t->rgb_base, aux ? t->aux_base : VFB_NO_BUFFER, t->rowpixels,
                             scratch, 1};
+    struct tmu_taps taps, *tp = voodoo_texfilter() == VHD_TEX_SMOOTH ? &taps : NULL;
     int64_t o = sample_pixel(t, X, Y, t->rgb_base, &x, &row);
     in.x = x, in.y = row;
     in.r = vfb_iter_clamp((int32_t)((uint32_t)d2i(t->sr + dy * t->drdy + dx * t->drdx) << 8), cp);
@@ -1048,14 +1320,14 @@ static int pipe_sample(const struct tri_case *c, double xs, double ys, int32_t X
         struct tmu_iter it;
         uint8_t rgba[4];
         tmu_iter_start_hd(&it, &t->tmu, dx, dy, S);
-        if (tmu_texel_hd(&t->tmu, c->mem, c->known, &it, rgba, x, row) != 0)
+        if (tmu_texel_up(&t->tmu, c->mem, c->known, &it, rgba, x, row, tp, replica_up(c)) != 0)
             return 0;
         memcpy(in.texel, rgba, 4);
         in.has_texel = 1;
     }
     if (o < 0 || o >= (int64_t)VFB_PIXELS)
         return 0;
-    return pix_draw_hd(&target, &in, 0);
+    return pix_draw_hd_taps(&target, &in, 0, t->textured ? tp : NULL);
 }
 
 /* One triangle's sample alone (tris, texdraw): 1 with its pen in *out, or 0 if the pipeline
@@ -1082,6 +1354,24 @@ static int chan_diff(uint32_t a, uint32_t b)
         d = e > d ? e : d;
     }
     return d;
+}
+
+/* Under the texture upscale, a sample (X, Y) the probes find continuous (a step of 2 or less
+ * within DISC_EPS) whose GPU pen gpx differs from the CPU's by diff: the least difference from
+ * the CPU's pens DISC_EPS around it. The upscaled textures are finer than any other, so their
+ * steps are dense; the GPU evaluates a sample's position in float32, the CPU in double, so the
+ * GPU's sample can fall on either side of such a step, and the CPU's value on the other side is
+ * its own value at the GPU's position. The bar stays 2: the steps over 2 are excluded as
+ * discontinuities already; this compares the smaller ones with the side the GPU took. */
+static int near_diff(const struct tri_case *c, int32_t X, int32_t Y, uint32_t gpx, int diff)
+{
+    static const double P[4][2] = {{DISC_EPS, 0}, {-DISC_EPS, 0}, {0, DISC_EPS}, {0, -DISC_EPS}};
+    for (int i = 0; i < 4; i++) {
+        uint32_t q;
+        if (replica(c, X + 0.5 + P[i][0], Y + 0.5 + P[i][1], X, Y, &q) && chan_diff(q, gpx) < diff)
+            diff = chan_diff(q, gpx);
+    }
+    return diff;
 }
 
 /* Whether the CPU pipeline is discontinuous at sample (X, Y): probed DISC_EPS around its centre,
@@ -1175,6 +1465,8 @@ static void compare_tri(const struct tri_case *c, struct tri_stats *st)
                 st->disc++;
                 continue;
             }
+            if (diff > 2 && voodoo_texupscale())
+                diff = near_diff(c, X, Y, gpx, diff);
             st->exact += diff == 0;
             st->maxdiff = diff > st->maxdiff ? diff : st->maxdiff;
             if (diff > 2) {
@@ -1289,12 +1581,17 @@ static void compare_stack(int k, struct tri_stats *st)
             if (dmin > 1.0 && aux_ok == 0)
                 compare_aux(k, X, Yd, Y, raux, st);
             diff = chan_diff(cpx, gpx);
-            if ((cpx == bg) != (gpx == bg) || diff > 2)
-                for (int i = 0; i < 4 && !disc; i++) {
-                    uint32_t q = stack_sample(k, X + 0.5 + P[i][0], Y + 0.5 + P[i][1], X, Y,
-                                              NULL);
-                    disc = (q == bg) != (rp == bg) || chan_diff(q, rp) > 2;
+            if ((cpx == bg) != (gpx == bg) || diff > 2) {
+                uint32_t q[4];
+                for (int i = 0; i < 4; i++) {
+                    q[i] = stack_sample(k, X + 0.5 + P[i][0], Y + 0.5 + P[i][1], X, Y, NULL);
+                    disc |= (q[i] == bg) != (rp == bg) || chan_diff(q[i], rp) > 2;
                 }
+                /* under the texture upscale, a step of 2 or less within DISC_EPS: held to the
+                 * CPU's value on either side of it (near_diff's reason) */
+                for (int i = 0; i < 4 && !disc && voodoo_texupscale(); i++)
+                    diff = chan_diff(q[i], gpx) < diff ? chan_diff(q[i], gpx) : diff;
+            }
             if (disc) {
                 st->disc++;
                 continue;
@@ -1424,6 +1721,9 @@ static int tris_report(void)
         all.auxmax = s.auxmax > all.auxmax ? s.auxmax : all.auxmax;
     }
     print_stats("all", &all);
+    printf("upscaled %ld\n", n_upscaled);
+    if (strcmp(scenario, "sprites") == 0)
+        sprites_report();
     if (stacked())
         printf("aux %d %ld %ld %ld %d\n", aux_ok, all.auxcmp, all.auxdisc, all.auxexact,
                all.auxmax);
@@ -1833,15 +2133,29 @@ int main(int argc, char **argv)
                       strcmp(argv[1], "cpuswitch") != 0 && strncmp(argv[1], "tex", 3) != 0 &&
                       strcmp(argv[1], "tris") != 0 && strcmp(argv[1], "blend") != 0 &&
                       strcmp(argv[1], "depth") != 0 && strcmp(argv[1], "lfb") != 0 &&
+                      strcmp(argv[1], "lfbup") != 0 &&
                       strcmp(argv[1], "census") != 0 && strcmp(argv[1], "forcefail") != 0 &&
-                      strcmp(argv[1], "restage") != 0)) {
-        fprintf(stderr, "usage: gpu_driver fill|seed|swap|lfb|restage|cpuswitch|forcefail|tris|"
-                        "texdraw|blend|depth|texdecodeF|texrewrite|texage|texpalette|texncc|"
-                        "texlru|texlevels SCALE\n");
+                      strcmp(argv[1], "restage") != 0 && strcmp(argv[1], "sprites") != 0)) {
+        fprintf(stderr, "usage: gpu_driver fill|seed|swap|lfb|lfbup|restage|cpuswitch|forcefail|tris|"
+                        "texdraw|blend|depth|sprites|texdecodeF|texrewrite|texage|texpalette|"
+                        "texncc|texlru|texlevels SCALE\n");
         return 2;
     }
     scenario = argv[1];
     scale = atoi(argv[2]);
+    {
+        /* CARNEVIL_TEXTURE_FILTER=smooth: both renderers (and the replicas) take the smooth
+         * texture filter; else the authentic one, every scenario's reference */
+        const char *f = getenv("CARNEVIL_TEXTURE_FILTER");
+        voodoo_texfilter_set(f && strcmp(f, "smooth") == 0 ? VHD_TEX_SMOOTH : VHD_TEX_AUTHENTIC);
+        /* CARNEVIL_TEXTURE_UPSCALE=2x|4x: both renderers (and the replicas) sample upscaled
+         * textures; else none, every scenario's reference */
+        f = getenv("CARNEVIL_TEXTURE_UPSCALE");
+        voodoo_texupscale_set(f && strcmp(f, "2x") == 0 ? 2 : f && strcmp(f, "4x") == 0 ? 4 : 0);
+        /* CARNEVIL_BACKDROP_UPSCALE=off|sharp|on|smooth: the GPU's raw LFB pass (lfbup) */
+        f = getenv("CARNEVIL_BACKDROP_UPSCALE");
+        voodoo_backdrop_upscale_set(voodoo_backdrop_upscale_parse(f));
+    }
     if (strcmp(scenario, "forcefail") == 0)
         return forcefail_main();
     if (strncmp(scenario, "tex", 3) == 0 && !tris_scenario())
@@ -1850,7 +2164,8 @@ int main(int argc, char **argv)
         uint32_t v = i * 255u / 32u, rr = v * v / 255u, gg = 255u - v, bb = (v + 64u) % 256u;
         clut[i] = i << 24 | rr << 16 | gg << 8 | bb;
         clut2[i] = i << 24 | (255u - rr) << 16 | (v / 2u) << 8 | (v * 3u) % 256u;
-        if (tris_scenario()) { /* the identity but at the top: pens never widen a difference */
+        if (tris_scenario() || strcmp(scenario, "lfbup") == 0) { /* the identity but at the top:
+                                                                * pens never widen a difference */
             v = i * 8u > 255u ? 255u : i * 8u;
             clut[i] = i << 24 | v << 16 | v << 8 | v;
         }
@@ -1869,6 +2184,8 @@ int main(int argc, char **argv)
             build_blend();
         else if (strcmp(scenario, "depth") == 0)
             build_depth();
+        else if (strcmp(scenario, "sprites") == 0)
+            build_sprites();
         else
             build_texdraw();
     }
@@ -1925,6 +2242,8 @@ int main(int argc, char **argv)
                first / (size_t)cpu_w, (unsigned)cpu_px[first], (unsigned)gpu_px[first]);
     else
         printf("mismatch 0\n");
+    if (strcmp(scenario, "lfbup") == 0)
+        lfbup_report();
     if (strcmp(scenario, "swap") == 0) {
         /* the pixels where the CPU frame is not buffer 0's seed through clut2: a renderer that
          * kept showing buffer 0 would match there */

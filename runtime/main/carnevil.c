@@ -918,6 +918,14 @@ static void frame_stats_end(void)
             "%zu over 18.5 ms\n", fstats.n, fstats.ms100[fstats.n / 2] / 100.0,
             fstats.ms100[fstats.n * 9 / 10] / 100.0, fstats.ms100[fstats.n * 99 / 100] / 100.0,
             fstats.ms100[fstats.n - 1] / 100.0, over);
+    {
+        unsigned long u[5]; /* the GPU's texture upscale, when it upscaled anything */
+        gpu_upscale_stats(u);
+        if (u[0])
+            fprintf(stderr, "carnevil: texture upscale: %lu textures upscaled in %lu ms "
+                    "(longest %lu us), %lu given up to the budget, %lu MB held\n", u[0], u[3],
+                    u[4], u[1], u[2]);
+    }
 }
 
 static void frame_stats_tick(uint64_t slept_ns)

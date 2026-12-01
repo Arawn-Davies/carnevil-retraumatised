@@ -5,6 +5,11 @@
 
 #include <stdint.h>
 
+/* The rule's constants, shared with the GPU backend's smooth backdrop (gpu/shaders.c): a 3 x 3
+ * weighted mean, 1 2 1 / 2 4 2 / 1 2 1, of the neighbours within DITHER_FILTER_THRESH levels of
+ * the centre, per channel, in the 8-bit values one dither step (8 levels) apart. */
+#define DITHER_FILTER_THRESH 12
+
 /* Filter `src` (width x height, 0x00RRGGBB, rows packed) into `dst` (same size, not `src`). */
 void dither_filter(const uint32_t *src, uint32_t *dst, int width, int height);
 

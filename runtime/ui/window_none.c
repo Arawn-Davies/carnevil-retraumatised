@@ -109,6 +109,12 @@ int gpu_failed(void)
     return 0;
 }
 
+void gpu_upscale_stats(unsigned long out[5])
+{
+    for (int i = 0; i < 5; i++)
+        out[i] = 0;
+}
+
 void gpu_close(void)
 {
 }

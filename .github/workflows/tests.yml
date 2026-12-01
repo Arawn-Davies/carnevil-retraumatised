@@ -203,8 +203,10 @@ jobs:
               make test-parallel CARNEVIL_WORK="$RUNNER_TEMP/work"
           else
             # CARNEVIL_GPU_HEAVY_TESTS=0: the GPU blend and depth stacks (tests/test_gpu.py's
-            # GpuBlendDepthTest) skip here. The runner has no GPU, so Apple's software renderer
-            # draws them on its CPUs: about 210 s, most of this job. The Linux job runs them.
+            # GpuBlendDepthTest) and the sprite and upscaled-tris comparisons of the texture
+            # filter and upscale skip here. The runner has no GPU, so Apple's software renderer
+            # draws them on its CPUs: about 210 s and 370 s, most of this job. The Linux job
+            # runs them.
             CARNEVIL_GPU_HEAVY_TESTS=0 make test-parallel CARNEVIL_WORK="$RUNNER_TEMP/work"
           fi
         env:
