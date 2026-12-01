@@ -20,7 +20,8 @@ The checks:
   test, the depth and alpha writes (the aux target read back), clipping and the write masks as
   stacks of triangles against the CPU renderer's, and the LFB writes pixel for pixel, with the
   destination read both ways the backend has (texture barrier, copy). CARNEVIL_GPU_HEAVY_TESTS=0
-  skips it (the macOS CI job: about 210 s on Apple's software renderer; Linux CI runs it).
+  skips it (the macOS CI job: about 210 s on Apple's software renderer; Linux CI runs it), and
+  the sprites and upscaled-tris tests of GpuTextureFilterTest and GpuTextureUpscaleTest.
 - GpuTextureFilterTest (the same driver, tris and its sprites scenario, under
   CARNEVIL_TEXTURE_FILTER=smooth and authentic): the smooth texture filter's key-aware bilinear
   on point-sampled textures, GPU against CPU, chroma-keyed, alpha-tested and blended edges.
@@ -476,7 +477,13 @@ def dst_reads(exact=True):
 # s test_gpu on a runner with no GPU, where Apple's software renderer draws every stack on the
 # runner's CPUs. The Linux CI job runs it on every change (llvmpipe, CARNEVIL_REQUIRE_GL=1, so
 # a GL skip there fails), and a local run on a real GPU runs it unless the variable is set.
+# It skips as well the sprites comparisons under the smooth filter and the texture upscale
+# and the upscaled tris (measured on Apple's software renderer, the runner's, on an M1 Pro:
+# upscaled sprites 187 s, smooth sprites 101 s, upscaled tris 58 s, authentic sprites 28 s;
+# with them the macOS job's test_gpu took 710 s). Their cheap checks stay: the smooth tris
+# (11 s) and the backdrop upscale's (26 s).
 HEAVY = os.environ.get("CARNEVIL_GPU_HEAVY_TESTS") != "0"
+HEAVY_SKIP = "CARNEVIL_GPU_HEAVY_TESTS=0: the long GPU comparisons run on the Linux CI job"
 
 
 @unittest.skipUnless(HEAVY, "CARNEVIL_GPU_HEAVY_TESTS=0: the blend and depth stacks run on the "
@@ -764,6 +771,7 @@ class GpuTextureFilterTest(unittest.TestCase):
                 outs.append(out)
         return outs
 
+    @unittest.skipUnless(HEAVY, HEAVY_SKIP)
     def test_smooth_sprite_edges_match_cpu(self):
         """sprites under smooth at 2x and 4x: the chroma-keyed edge (kinds 0 and 3), the
         alpha-tested one (1) and the blended one (2) the same on the GPU as on the CPU; the keyed
@@ -773,6 +781,7 @@ class GpuTextureFilterTest(unittest.TestCase):
             for out in self.run_sprites(scale, SMOOTH):
                 self.assertGreater(int(out["reshaped"]), 100 * scale)
 
+    @unittest.skipUnless(HEAVY, HEAVY_SKIP)
     def test_authentic_sprites_unchanged(self):
         """sprites under the authentic filter (the default of gpu_driver, as of every other
         equivalence test): the GPU matches the CPU as for any point-sampled draw, and nothing is
@@ -792,6 +801,7 @@ class GpuTextureUpscaleTest(unittest.TestCase):
     assert_equivalent_quad_lod = GpuTriangleTest.assert_equivalent_quad_lod
     run_sprites = GpuTextureFilterTest.run_sprites
 
+    @unittest.skipUnless(HEAVY, HEAVY_SKIP)
     def test_upscaled_tris_match_cpu(self):
         """tris at 2x under each factor, authentic and smooth: the magnified triangles read the
         upscaled levels on both renderers, which agree as without the upscale."""
@@ -811,6 +821,7 @@ class GpuTextureUpscaleTest(unittest.TestCase):
                         self.assert_equivalent(s, " ".join(firsts[0][1:]) if firsts else "")
                     self.assertGreater(s["interior"], 40000)
 
+    @unittest.skipUnless(HEAVY, HEAVY_SKIP)
     def test_upscaled_sprites_match_cpu(self):
         """sprites (chroma-keyed, alpha-tested, blended; point-sampled and magnified) under the
         upscale at 2x and 4x, smooth and authentic: GPU equal to CPU within the tolerances and
