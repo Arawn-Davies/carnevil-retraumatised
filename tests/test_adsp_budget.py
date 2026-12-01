@@ -19,6 +19,7 @@ ADSP_HZ = 16_000_000            # the DCS ADSP-2115 clock: instructions/second n
 MARGIN = 3.0                    # shared-thread headroom: the machine thread also runs the MIPS
 FLOOR_IPS = ADSP_HZ * MARGIN    # instr/s the slower loop must clear
 BENCH_INSTRS = 20_000_000
+RUN_ALONE = True                # tools/run_tests.py runs this alone, first: it measures the host
 
 
 def rates_from_driver(exe, n=BENCH_INSTRS):
