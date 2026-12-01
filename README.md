@@ -34,8 +34,8 @@ game runs headless into its attract mode) are done; see the
 - **Input record and replay:** a window run's input can be recorded and replayed headless,
   frame for frame, so a bug far into a game can be reproduced without playing to it again.
 
-Levels 1 and 2 play through. Known open problem: the third level's load hangs (its sound plays
-but its picture never comes up). See
+Levels 1 and 2 play through, and the hang at a level's load (its sound played but its picture
+never came up) is fixed; levels after the second have not been played through yet. See
 `docs/superpowers/specs/` for the design and `docs/superpowers/plans/` for the plans.
 
 M2 put a runtime under the translated code: native stand-ins for the boot ROM's loader

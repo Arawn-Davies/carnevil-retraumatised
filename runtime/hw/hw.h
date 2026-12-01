@@ -665,8 +665,8 @@ uint64_t dcs_instr_done(void);
  * tests/harness/dcs_driver.c. The live `carnevil --disk` path (dev_ioasic.c -> dcs_ioctl) still
  * runs the synthesised stub above, so the 150 s trace is unchanged until Task 9 switches it.
  *
- * dcs_host_soundctl: SOUNDCTL (reset_w + the no-guess measured-value gate 0x0000/0x0001/0x000F);
- * returns the reason to stop on, or NULL. dcs_host_data_w: SOUNDOUT. dcs_host_data_r: SOUNDIN.
+ * dcs_host_soundctl: SOUNDCTL (bit 0 to the board's reset_w; bit 2 clear empties the sound FIFO,
+ * the IOASIC's fifo_reset_w); takes any value and returns NULL. dcs_host_data_w: SOUNDOUT. dcs_host_data_r: SOUNDIN.
  * dcs_host_ack: the SOUNDIN acknowledge (0x6911). dcs_host_soundstat / dcs_host_intstat: the
  * derived status words. dcs_host_fifo_write / dcs_host_fifo_read / dcs_host_fifo_fill: the
  * drainable sound FIFO. dcs_host_irq2: the ADSP IRQ2 line state. The latch is reset by

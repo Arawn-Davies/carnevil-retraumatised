@@ -662,7 +662,7 @@ the stand-ins and devices by the stop tests named in their sections.
 A stop is therefore the expected result of driving the game anywhere attract mode with a
 blank NVRAM and no input did not go in MAME: the operator menus, a long run whose later
 states were never measured. Attract mode and levels 1 and 2 have been run through without
-one; the third level's load hangs rather than stopping. The message names what to model next.
+one, and on to the next level's load. The message names what to model next.
 
 ## Reading a trace
 

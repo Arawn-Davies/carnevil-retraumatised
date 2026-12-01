@@ -190,7 +190,7 @@ Pacing maps the game's clock onto real time: when the machine gets more than 100
 
 Closing the window, or *quit* in the menu, ends the run the same clean way a signal does — the NVRAM is saved, the overlay flushed, the trace closed — but with exit status 0 (an interactive window's quit is not an error). In `--window` mode `Ctrl-C` (and `SIGTERM`, `SIGHUP`) also end it with status 0, for the same reason; headless they still exit 130.
 
-**Known problems.** Under WSL2 (WSLg) it can crackle: WSLg's audio goes to Windows over remote desktop, which is jittery. The program keeps about 100 ms of sound queued before it plays (`CARNEVIL_AUDIO_LATENCY_MS` changes it), which helps but does not cure it. The third level's load hangs: its sound plays but its picture never comes up. (The music stopping before Evil Marie in Rickety Town has not been seen in recent runs.)
+**Known problems.** Under WSL2 (WSLg) it can crackle: WSLg's audio goes to Windows over remote desktop, which is jittery. The program keeps about 100 ms of sound queued before it plays (`CARNEVIL_AUDIO_LATENCY_MS` changes it), which helps but does not cure it. (The music stopping before Evil Marie in Rickety Town has not been seen in recent runs.)
 
 **Diagnostics.** These print to stderr and change nothing in the game:
 
@@ -212,6 +212,8 @@ With your files in place, some tests still skip, and their skips are expected:
 - `test_contiguous_extraction_reported_as_mis_extracted` reads `part0_files_contiguous_wrong/GAME.EXE`, a copy extracted the wrong way (contiguously) on purpose, which only the developer keeps.
 - The boot tests (`tests/test_boot.py`) need your raw image at `$CARNEVIL_WORK/carnevil.raw` and the M2 captures under `$CARNEVIL_WORK/mame/m2-facts/`; they build `carnevil`, run it for 150 seconds of game time into a temporary folder (overlay, NVRAM and trace included) and compare its console output, file opens, tasks and first loader calls with MAME's.
 - The tests that compare with MAME read captures made in MAME, under `$CARNEVIL_WORK/mame/`: `test_game_exe_matches_loader` and the smoke test read `mame/dumps/ram-at-game-entry.bin` (`tools/mame/handoff.lua`), the first-loader-call test reads `mame/dumps/ram-at-first-loader-call.bin` (`tools/mame/firstcall.lua`), and the replay test reads the function captures in `mame/replay/` (`tools/mame/funcreplay.lua`). Each skip message names the missing file. To make the captures, run those scripts in MAME 0.276 with the `carnevil` set and your CHD; [tools/mame/README.md](../tools/mame/README.md) has the command lines and where each output goes. The captures hold game RAM, so they stay in your work folder.
+
+- The level-load test (`tests/test_level_load.py`) replays a recorded game from its saves, with your sound EPROM, to the second level's load; it reads `replays/level-load-hang/input.txt`, `start.nvram` and `start.overlay` under `$CARNEVIL_WORK` (the recording and the saves it started from) and runs for a few minutes.
 
 The boot-ROM tests skip unless `CARNEVIL_BOOT_ROM` is set (step 3).
 
