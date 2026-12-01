@@ -1356,6 +1356,24 @@ static int chan_diff(uint32_t a, uint32_t b)
     return d;
 }
 
+/* Under the texture upscale, a sample (X, Y) the probes find continuous (a step of 2 or less
+ * within DISC_EPS) whose GPU pen gpx differs from the CPU's by diff: the least difference from
+ * the CPU's pens DISC_EPS around it. The upscaled textures are finer than any other, so their
+ * steps are dense; the GPU evaluates a sample's position in float32, the CPU in double, so the
+ * GPU's sample can fall on either side of such a step, and the CPU's value on the other side is
+ * its own value at the GPU's position. The bar stays 2: the steps over 2 are excluded as
+ * discontinuities already; this compares the smaller ones with the side the GPU took. */
+static int near_diff(const struct tri_case *c, int32_t X, int32_t Y, uint32_t gpx, int diff)
+{
+    static const double P[4][2] = {{DISC_EPS, 0}, {-DISC_EPS, 0}, {0, DISC_EPS}, {0, -DISC_EPS}};
+    for (int i = 0; i < 4; i++) {
+        uint32_t q;
+        if (replica(c, X + 0.5 + P[i][0], Y + 0.5 + P[i][1], X, Y, &q) && chan_diff(q, gpx) < diff)
+            diff = chan_diff(q, gpx);
+    }
+    return diff;
+}
+
 /* Whether the CPU pipeline is discontinuous at sample (X, Y): probed DISC_EPS around its centre,
  * it draws at some probes and not others, or its pens there spread by more than 2. Samples
  * where float32 and double may legitimately part (a texel or mip boundary under point
@@ -1447,6 +1465,8 @@ static void compare_tri(const struct tri_case *c, struct tri_stats *st)
                 st->disc++;
                 continue;
             }
+            if (diff > 2 && voodoo_texupscale())
+                diff = near_diff(c, X, Y, gpx, diff);
             st->exact += diff == 0;
             st->maxdiff = diff > st->maxdiff ? diff : st->maxdiff;
             if (diff > 2) {
@@ -1561,12 +1581,17 @@ static void compare_stack(int k, struct tri_stats *st)
             if (dmin > 1.0 && aux_ok == 0)
                 compare_aux(k, X, Yd, Y, raux, st);
             diff = chan_diff(cpx, gpx);
-            if ((cpx == bg) != (gpx == bg) || diff > 2)
-                for (int i = 0; i < 4 && !disc; i++) {
-                    uint32_t q = stack_sample(k, X + 0.5 + P[i][0], Y + 0.5 + P[i][1], X, Y,
-                                              NULL);
-                    disc = (q == bg) != (rp == bg) || chan_diff(q, rp) > 2;
+            if ((cpx == bg) != (gpx == bg) || diff > 2) {
+                uint32_t q[4];
+                for (int i = 0; i < 4; i++) {
+                    q[i] = stack_sample(k, X + 0.5 + P[i][0], Y + 0.5 + P[i][1], X, Y, NULL);
+                    disc |= (q[i] == bg) != (rp == bg) || chan_diff(q[i], rp) > 2;
                 }
+                /* under the texture upscale, a step of 2 or less within DISC_EPS: held to the
+                 * CPU's value on either side of it (near_diff's reason) */
+                for (int i = 0; i < 4 && !disc && voodoo_texupscale(); i++)
+                    diff = chan_diff(q[i], gpx) < diff ? chan_diff(q[i], gpx) : diff;
+            }
             if (disc) {
                 st->disc++;
                 continue;

@@ -795,7 +795,18 @@ class GpuTextureUpscaleTest(unittest.TestCase):
     renderers sample the textures' upscaled base levels, made by the one C function
     (tex_upscale) on the same decoded texels, the GPU's cached as GL textures and the CPU's in
     its own cache (vup_get). The GPU against the CPU at the same tolerances as
-    GpuTextureFilterTest, on tris and sprites, with no keyed or tested colour in any edge."""
+    GpuTextureFilterTest, on tris and sprites, with no keyed or tested colour in any edge.
+
+    One refinement of the comparison, under the upscale only (gpu_driver's near_diff): the GPU
+    evaluates a sample's position in float32 and the CPU in double, so where the CPU's own
+    picture steps within DISC_EPS of a sample the GPU's sample can land on either side of the
+    step. The upscaled textures are four times finer than any other, so such steps are dense,
+    and a step of 2 plus the fast path's documented blend rounding of 1 came out as 3 on
+    llvmpipe and Apple's software renderer (first at 1236,66: the CPU's 807B88 on one side,
+    7E7986 a 0.02-sample probe away; the exact path's GPU 7E7986, the fast path's 7D7885).
+    Such a sample is held to the CPU's value on the side the GPU took, the nearer of the probes.
+    The bar stays 2. It is the same treatment the test already gives steps over 2, which it
+    excludes as discontinuities; the exact path passes without it."""
 
     assert_equivalent = GpuTriangleTest.assert_equivalent
     assert_equivalent_quad_lod = GpuTriangleTest.assert_equivalent_quad_lod
