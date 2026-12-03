@@ -214,7 +214,8 @@ $(MAIN_OBJS): C_FLAGS += -I "$(GENERATED)"
 # holds the short commit hash, the build date and the port's version. It is regenerated on every
 # make but rewritten only when its text changes, so carnevil.o rebuilds only for a new commit or
 # a new day. Outside a git checkout the commit is UNKNOWN.
-CARNEVIL_VERSION ?= 1.0.4
+# Semantic versioning: MAJOR.MINOR.PATCH, one release tag (vX.Y.Z) per release.
+CARNEVIL_VERSION ?= 1.1.1
 $(BUILD)/buildinfo.h: FORCE
 	@mkdir -p "$(BUILD)"
 	@{ printf '#define BUILD_COMMIT "%s"\n' \
