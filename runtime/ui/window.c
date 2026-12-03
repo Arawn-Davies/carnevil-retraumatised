@@ -206,7 +206,7 @@ int ui_open(int scale, int fullscreen, char *err, size_t errlen)
     else if (fullscreen)
         flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
     pos = hidden ? -30000 : (int)SDL_WINDOWPOS_CENTERED;
-    w.win = SDL_CreateWindow("CarnEvil", pos, pos, BASE_W * scale, BASE_H * scale, flags);
+    w.win = SDL_CreateWindow("CarnEvil Retraumatised", pos, pos, BASE_W * scale, BASE_H * scale, flags);
     if (!w.win) {
         snprintf(err, errlen, "--window: cannot create the window (%s)", SDL_GetError());
         SDL_Quit();

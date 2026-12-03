@@ -1,4 +1,8 @@
-# Return to CarnEvil
+# CarnEvil Retraumatised
+
+An unofficial fan project, not affiliated with or endorsed by Midway Games or Warner Bros.
+Interactive Entertainment. CarnEvil is their trademark. This repository contains no game code
+or data: you bring your own copy of the game.
 
 A native port of CarnEvil (Midway, 1998, Seattle arcade hardware) by static recompilation:
 the game's own MIPS code is translated to C ahead of time and linked against a runtime that
